@@ -1,0 +1,90 @@
+name: fone
+
+services:
+  fone:
+    build:
+      context: .
+      args:
+        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.85}
+    image: fone:${FONE_IMAGE_TAG:-local}
+    container_name: ${FONE_CONTAINER_NAME:-fone}
+    # .env jest opcjonalny: bez niego działają defaults z config.json i obrazu.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # W kontenerze dane muszą trafiać na volume, a nasłuch musi być publiczny
+      # wewnątrz sieci Dockera (na zewnątrz publikujemy tylko loopback).
+      FONE_DATA_DIR: /data
+      FONE_HOST: 0.0.0.0
+      FONE_PORT: "8080"
+    ports:
+      - "${FONE_PUBLISH_ADDR:-127.0.0.1}:${FONE_PUBLISH_PORT:-8080}:8080"
+    volumes:
+      - fone-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+      interval: 15s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+        reservations:
+          cpus: "0.25"
+          memory: 256m
+    # Opcjonalne utwardzenie (odkomentuj świadomie):
+    # security_opt:
+    #   - no-new-privileges:true
+    # read_only: true  # wymaga tmpfs dla /tmp; /data pozostaje volume
+
+volumes:
+  fone-data:
+    name: ${FONE_VOLUME_NAME:-fone-data}
+
+# ── Reverse proxy z TLS (przykład, nieaktywny) ────────────────────────────
+# Publikuj fone tylko na loopback (domyślne FONE_PUBLISH_ADDR=127.0.0.1) i
+# postaw przed nim nginx/Caddy/Traefik z certyfikatem TLS. Przykład nginx:
+#
+#   server {
+#       listen 443 ssl;
+#       server_name fone.example.com;
+#       ssl_certificate     /etc/letsencrypt/live/fone.example.com/fullchain.pem;
+#       ssl_certificate_key /etc/letsencrypt/live/fone.example.com/privkey.pem;
+#
+#       location / {
+#           proxy_pass http://127.0.0.1:8080;
+#           proxy_http_version 1.1;
+#           proxy_set_header Host $host;
+#           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#           proxy_set_header X-Forwarded-Proto $scheme;
+#       }
+#
+#       # Legacy SSE (buforowany replay): bez buforowania proxy.
+#       # Joby v1 są odpytywane przez GET /v1/jobs/{id}.
+#       location = /prompt/stream {
+#           proxy_pass http://127.0.0.1:8080;
+#           proxy_buffering off;
+#           proxy_cache off;
+#           proxy_read_timeout 3600s;
+#       }
+#   }
+#
+# W .env ustaw wtedy:
+#   FONE_PROXY_HEADERS=true
+#   FONE_FORWARDED_ALLOW_IPS=127.0.0.1
+#   # 127.0.0.1/localhost potrzebne dla HEALTHCHECK.
+#   FONE_TRUSTED_HOSTS=fone.example.com,127.0.0.1,localhost
+#   FONE_CORS_ORIGINS=https://twoja-aplikacja.example.com
+#   FONE_API_KEYS=<klucz1>,<klucz2>   # nigdy nie commituj wartości
+#
+# Nie publikuj portu na 0.0.0.0 bez TLS i bez FONE_API_KEYS.

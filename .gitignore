@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Środowisko wirtualne
+venv/
+.venv/
+
+# Sekrety i konfiguracja lokalna
+.env
+.env.*
+!.env.example
+
+# Dane runtime
+data/
+backups/
+app.log
+*.log
+
+# Systemowe
+.DS_Store

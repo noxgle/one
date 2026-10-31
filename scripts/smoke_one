@@ -1,0 +1,58 @@
+#!/usr/bin/env python3
+"""Wrapper `one` dla smoke'a Dockera — uruchamia deterministyczny fake RPC.
+
+Obraz produkcyjny nie zawiera testów ani poświadczeń modelu, więc smoke nie
+może wysłać prawdziwego promptu. Ten wrapper jest montowany jako ``/smoke/one``
+i udaje CLI `one`: ignoruje ``--mode rpc`` (oraz ``--mode=<...>``), a pozostałe
+argumenty (np. ``--session <path>`` przekazywane przez ``SessionWorker``)
+przekazuje do ``tests/fake_one.py``.
+
+Konfiguracja przez env:
+
+- ``SMOKE_FAKE_ONE`` — ścieżka do ``fake_one.py`` (default ``/smoke/fake_one.py``),
+- ``SMOKE_ONE_SCENARIO`` — scenariusz fixture'ów (default ``happy``),
+- ``SMOKE_ONE_DELAY_MS`` — opóźnienie między eventami w ms (default ``0``).
+"""
+from __future__ import annotations
+
+import os
+import sys
+
+
+def _strip_mode(argv: list[str]) -> list[str]:
+    """Usuń parę ``--mode <tryb>`` / ``--mode=<tryb>`` z argumentów CLI."""
+    result: list[str] = []
+    index = 0
+    while index < len(argv):
+        arg = argv[index]
+        if arg == "--mode":
+            index += 2  # pomiń także wartość trybu
+            continue
+        if arg.startswith("--mode="):
+            index += 1
+            continue
+        result.append(arg)
+        index += 1
+    return result
+
+
+def main() -> None:
+    fake_one = os.environ.get("SMOKE_FAKE_ONE", "/smoke/fake_one.py")
+    scenario = os.environ.get("SMOKE_ONE_SCENARIO", "happy")
+    delay_ms = os.environ.get("SMOKE_ONE_DELAY_MS", "0")
+
+    argv = _strip_mode(sys.argv[1:])
+    if not any(arg == "--scenario" or arg.startswith("--scenario=") for arg in argv):
+        argv.extend(["--scenario", scenario])
+    if delay_ms and delay_ms != "0":
+        if not any(arg == "--delay-ms" or arg.startswith("--delay-ms=") for arg in argv):
+            argv.extend(["--delay-ms", delay_ms])
+
+    # Podmień proces (exec), żeby w ``/proc/*/cmdline`` był widoczny
+    # ``fake_one.py`` — smoke liczy procesy po tej nazwie. Dzięki execowi
+    # nie zostaje też dodatkowy proces-wrappera.
+    os.execv(sys.executable, [sys.executable, fake_one, *argv])
+
+
+if __name__ == "__main__":
+    main()

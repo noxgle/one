@@ -1,0 +1,78 @@
+# Changelog
+
+Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
+[Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
+zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
+
+## [1.0.0] — 2026-10-31
+
+Pierwsze wydanie v1: serwis HTTP/SSE przed agentem `one` w trybie RPC.
+Wydanie zamyka fazy 0–8 z `TODO.md` i jest punktem cutover z legacy mostu
+RPC na API jobów.
+
+### Added
+
+- API v1 sesji: `POST/GET /v1/sessions`, `GET/DELETE /v1/sessions/{id}`.
+- Joby promptów: `POST /v1/sessions/{id}/prompts` (202) + polling
+  `GET /v1/jobs/{id}` i `GET /v1/jobs`; transkrypty przez
+  `?include_transcript=true`.
+- Idempotencja `POST` przez nagłówek `Idempotency-Key` (retencja
+  `FONE_IDEMPOTENCY_TTL`).
+- Sterowanie sesją: `steer`, `follow-up`, `abort`, `messages`,
+  `pending-questions`.
+- Upload załączników PNG/JPEG/WebP (`multipart files[]`) i przekazywanie
+  ich w promptach przez `attachments`.
+- Trwałość SQLite (WAL): sesje, joby, eventy, transkrypty i klucze
+  idempotencji; recovery po restarcie (joby `running` → `interrupted`).
+- Pula procesów `one`: jeden worker na sesję, restart z backoffem, idle
+  eviction i wznawianie historii przez `--session`.
+- `GET /health` (liveness, publiczny), `GET /ready` (readiness: DB, proces
+  `one`, best-effort model), `GET /metrics` (Prometheus) i `GET /status`
+  (legacy most RPC).
+- Logi JSON z korelacją `request_id` / `session_id` / `job_id` i redakcją
+  sekretów; `FONE_LOG_FORMAT=text` tylko do pracy lokalnej.
+- Bezpieczeństwo HTTP: Bearer auth, rate limit, CORS allow-lista,
+  trusted hosts, limit body, nagłówki bezpieczeństwa.
+- Obraz Docker non-root (UID/GID 10001) z pinem `one-agent`, compose z
+  wolumenem `fone-data` i healthcheckiem; `scripts/docker_smoke.sh`.
+
+### Changed
+
+- **Breaking:** w trybie produkcyjnym wymagany jest `FONE_API_KEYS`.
+  Wszystkie endpointy poza `GET/HEAD /health` zwracają 401 bez ważnego
+  nagłówka `Authorization: Bearer <klucz>`.
+- **Breaking:** legacy `POST /prompt` jest teraz shimem nad kolejką jobów.
+  Pole `events` zawiera znormalizowane ramki protokołu (`SessionEvent`),
+  a nie surowe linie RPC; odpowiedź dostaje `job_id`, `session_id`,
+  `job_status` i `event_count`. Status `awaiting_input` jest mapowany na
+  legacy `completed`.
+- **Breaking:** błędy mają jednolity kształt
+  `{"success": false, "error": {"code": "...", "message": "..."}}`.
+  Kody: `unauthorized`, `forbidden`, `not_found`, `conflict`,
+  `session_limit`, `queue_full`, `rate_limited`, `validation`, `timeout`,
+  `upstream_error`, `internal`.
+- **Breaking:** `POST /prompt/stream` nie strumieniuje zdarzeń na żywo.
+  Zachowany jest buforowany replay SSE po zakończeniu tury (event
+  `complete`); nowe integracje powinny używać jobów v1.
+- Domyślne logi są w formacie JSON; format tekstowy jest opt-in.
+- Konfiguracja jest walidowana fail-fast: `FONE_*` env > `config.json` >
+  defaults; błędna wartość zatrzymuje start komunikatem
+  `Configuration error: ...`.
+
+### Deprecated
+
+- `POST /prompt`, `POST /prompt/stream`, `POST /abort` i `GET /status` są
+  oznaczone jako `deprecated` w OpenAPI i mają tag `legacy`. Pozostają
+  dostępne w serii 1.x jako okres przejściowy; planowane usunięcie w 2.0.
+- Nowe integracje powinny korzystać wyłącznie z `/v1/*`, `/health`,
+  `/ready` i `/metrics`.
+
+### Fixed
+
+- Parser RPC odrzuca poprawny JSON, który nie jest obiektem, czytelnym
+  `ValueError` zamiast `AttributeError`.
+- `HEAD /health` działa bez duplikatu `operationId` w OpenAPI.
+- Recovery nie duplikuje jobów przy powtórzonym `Idempotency-Key` po
+  restarcie.
+- `kill -9` procesu `one` kończy job jako `interrupted`, restartuje workera
+  i pozwala przyjąć kolejny prompt.
