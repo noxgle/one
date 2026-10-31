@@ -200,7 +200,7 @@ class QuestionRequest(BaseModel):
 class HealthResponse(BaseModel):
     """Odpowiedź z endpointu /health (liveness)."""
     status: str = Field(default="ok", description="Stan procesu HTTP: ok.")
-    version: str = Field(default="1.0.0", description="Wersja bridge.")
+    version: str = Field(default="1.0.1", description="Wersja bridge.")
 
 
 class ReadyResponse(BaseModel):
@@ -213,7 +213,7 @@ class ReadyResponse(BaseModel):
     reasons: list[str] = Field(
         default_factory=list, description="Czytelne powody degradacji."
     )
-    version: str = Field(default="1.0.0", description="Wersja bridge.")
+    version: str = Field(default="1.0.1", description="Wersja bridge.")
 
 
 # ── Session API v1 models ────────────────────────────────────────────────

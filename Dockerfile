@@ -5,7 +5,7 @@
 # Podmiana pinu wymaga uruchomienia testów integracyjnych z realnym `one`.
 
 ARG PYTHON_VERSION=3.12
-ARG ONE_AGENT_VERSION=0.1.85
+ARG ONE_AGENT_VERSION=0.1.106
 
 # ── Stage 1: zależności runtime w osobnym venv ───────────────────────────
 FROM python:${PYTHON_VERSION}-slim AS builder

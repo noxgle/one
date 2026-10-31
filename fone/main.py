@@ -149,7 +149,7 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="One RPC Bridge",
     description="FastAPI proxy HTTP ↔ JSON-lines stdio for `one --mode rpc`",
-    version="1.0.0",
+    version="1.0.1",
     lifespan=lifespan,
 )
 

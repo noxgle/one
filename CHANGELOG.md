@@ -4,6 +4,32 @@ Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
 [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
 zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [1.0.1] — 2026-10-31
+
+Aktualizacja zależności agenta: `one-agent` 0.1.85 → 0.1.106.
+
+### Changed
+
+- Pin `one-agent` w `Dockerfile`, `compose.yml` i `.env.example` podniesiony
+  do **0.1.106** (wydanie z 2026-10-26).
+- Protokół RPC używany przez fone pozostaje kompatybilny wstecz: ramki
+  `turn_end`/`agent_end`/`message_*`/`tool_call_*` nie zmieniły kształtu.
+  Nowe wydanie dodaje addytywnie pole `preset` w odpowiedzi `get_state`
+  oraz komendy `list_presets`/`set_preset`; fone ich nie wymaga, ale
+  kontrakt live je weryfikuje.
+- Obraz zawiera nowe zależności runtime `one` (`beautifulsoup4`, `lxml`,
+  `markdownify`) używane przez narzędzie `web_connect`.
+
+### Verified
+
+- `pytest tests/test_rpc_contract.py -q` z `one` 0.1.106 w `PATH`:
+  **14 passed** (live `get_state`, `get_messages`,
+  `get_pending_questions`, `list_presets`).
+- E2E: fone + realny `one` 0.1.106 + lokalny OpenAI-compatible backend
+  (bez zewnętrznego modelu): dwa prompty w jednej sesji → `succeeded`,
+  `result_text=ok`, transkrypt z `turn_end`/`agent_end`, historia
+  wiadomości dostępna przez API.
+
 ## [1.0.0] — 2026-10-31
 
 Pierwsze wydanie v1: serwis HTTP/SSE przed agentem `one` w trybie RPC.

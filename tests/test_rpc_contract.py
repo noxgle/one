@@ -287,6 +287,9 @@ def test_live_rpc_response_contract(tmp_path: Path) -> None:
         RpcCommand(id="contract-state", type="get_state"),
         RpcCommand(id="contract-messages", type="get_messages"),
         RpcCommand(id="contract-questions", type="get_pending_questions"),
+        # `one-agent` 0.1.106 dodaje presety; pole jest addytywne, a komenda
+        # pozwala wykryć dryf protokołu przed wdrożeniem nowego pinu.
+        RpcCommand(id="contract-presets", type="list_presets"),
     ]
     payload = "".join(f"{command.to_json_line()}\n" for command in commands)
     env = {
@@ -342,6 +345,14 @@ def test_live_rpc_response_contract(tmp_path: Path) -> None:
         f"{_DRIFT}: get_state bez sessionId"
     )
     assert isinstance(state.get("model"), dict), f"{_DRIFT}: get_state bez model"
+    preset = state.get("preset")
+    assert isinstance(preset, dict), f"{_DRIFT}: get_state bez preset"
+    assert isinstance(preset.get("id"), str) and preset["id"], (
+        f"{_DRIFT}: get_state.preset bez id"
+    )
+    assert isinstance(preset.get("name"), str) and preset["name"], (
+        f"{_DRIFT}: get_state.preset bez name"
+    )
 
     messages = responses["contract-messages"].data
     assert isinstance(messages.get("messages"), list), (
@@ -352,3 +363,12 @@ def test_live_rpc_response_contract(tmp_path: Path) -> None:
     assert isinstance(questions.get("questions"), list), (
         f"{_DRIFT}: get_pending_questions bez listy questions"
     )
+
+    presets = responses["contract-presets"].data
+    assert isinstance(presets.get("presets"), list) and presets["presets"], (
+        f"{_DRIFT}: list_presets bez niepustej listy presets"
+    )
+    assert all(
+        isinstance(item, dict) and item.get("id") and item.get("name")
+        for item in presets["presets"]
+    ), f"{_DRIFT}: list_presets zwraca wpis bez id/name"

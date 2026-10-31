@@ -38,7 +38,7 @@ def test_health_is_liveness_and_public(client: TestClient) -> None:
     """/health odpowiada 200 i nie zależy od procesu `one`."""
     response = client.get("/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": "1.0.0"}
+    assert response.json() == {"status": "ok", "version": "1.0.1"}
 
     head = client.head("/health")
     assert head.status_code == 200
