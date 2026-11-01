@@ -20,6 +20,7 @@ Najważniejsze cechy:
 
 ```
 .
+├── README.md                 # Instalacja, konfiguracja, API, troubleshooting
 ├── AGENTS.md                 # Ten plik — instrukcje dla agentów
 ├── CHANGELOG.md              # Historia zmian i breaking changes
 ├── Dockerfile                # Multi-stage, non-root, pin one-agent
