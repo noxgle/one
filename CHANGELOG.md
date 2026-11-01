@@ -4,6 +4,29 @@ Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
 [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
 zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [Unreleased]
+
+### Added
+
+- `Dockerfile.test` i `scripts/docker_integration.sh`: testy integracyjne
+  w izolowanym kontenerze (własny `HOME`, tymczasowy `one-home`, brak
+  zależności od hostowego `~/.config/one`).
+- Test abortu czeka na event `agent_start`, zanim wyśle abort — `one` 0.1.106
+  resetuje `_abort_requested` na starcie tury, więc abort wysłany w luce
+  między `202 Accepted` a startem tury był gubiony.
+
+### Fixed
+
+- Startupowy ping workera używa `accept_timeout` (zamiast `command_timeout`).
+  `send_command` przyjmuje opcjonalny `timeout`; dotyczy to `_spawn_and_ping`
+  i weryfikacji liveness w `ensure_ready`.
+
+### Verified
+
+- Docker: pełny suite jednostkowy **378 passed** w `fone:integration-test`.
+- Docker + realny `one` 0.1.106 + llama.cpp: **8 passed** testów integracyjnych
+  (`scripts/docker_integration.sh`).
+
 ## [1.0.1] — 2026-10-31
 
 Aktualizacja zależności agenta: `one-agent` 0.1.85 → 0.1.106.

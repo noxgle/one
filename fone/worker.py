@@ -320,7 +320,8 @@ class SessionWorker:
         )
         await self._bridge.start()
         await asyncio.wait_for(
-            self._ping(), timeout=self._accept_timeout
+            self._ping(timeout=self._accept_timeout),
+            timeout=self._accept_timeout,
         )
 
     async def ensure_ready(self, timeout: float = 30.0) -> None:
@@ -337,7 +338,8 @@ class SessionWorker:
                 # śmierci procesu (reader nie przetworzył jeszcze EOF).
                 try:
                     await asyncio.wait_for(
-                        self._ping(), timeout=self._accept_timeout
+                        self._ping(timeout=self._accept_timeout),
+                        timeout=self._accept_timeout,
                     )
                     return
                 except Exception as exc:
@@ -612,15 +614,16 @@ class SessionWorker:
         questions = (data or {}).get("questions") if isinstance(data, dict) else None
         return questions if isinstance(questions, list) else []
 
-    async def _ping(self) -> dict[str, Any]:
+    async def _ping(self, *, timeout: float | None = None) -> dict[str, Any]:
         """Wewnętrzny ping liveness — wysyła get_state przez bridge.
 
         Bez locka i bez ensure_ready. Przechwytuje sessionFile/sessionId
-        z odpowiedzi i aktualizuje stan workera.
+        z odpowiedzi i aktualizuje stan workera. Startup i weryfikacja
+        gotowości przekazują ``accept_timeout``.
         """
         assert self._bridge is not None
         cmd = RpcCommand(id=f"{self._session_id}:ping", type="get_state")
-        result = await self._bridge.send_command(cmd)
+        result = await self._bridge.send_command(cmd, timeout=timeout)
         self._refresh_session_info(result)
         return result
 

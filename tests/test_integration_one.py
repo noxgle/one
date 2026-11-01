@@ -145,24 +145,6 @@ def _job(client: TestClient, job_id: str) -> dict:
     return response.json()
 
 
-def _wait_status(
-    client: TestClient,
-    job_id: str,
-    expected: str,
-    *,
-    timeout: float = 60.0,
-) -> dict:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        data = _job(client, job_id)
-        if data["status"] == expected:
-            return data
-        time.sleep(0.05)
-    raise AssertionError(
-        f"job {job_id} did not reach {expected!r}: {_job(client, job_id)}"
-    )
-
-
 def _wait_terminal(
     client: TestClient,
     job_id: str,
@@ -176,6 +158,36 @@ def _wait_terminal(
             return data
         time.sleep(0.05)
     raise AssertionError(f"job {job_id} did not finish: {_job(client, job_id)}")
+
+
+def _wait_event(
+    client: TestClient,
+    job_id: str,
+    event_type: str,
+    *,
+    timeout: float = 60.0,
+) -> dict:
+    """Czekaj, aż w transkrypcie joba pojawi się event danego typu.
+
+    Status ``running`` jest ustawiany przed startem procesu `one`. Abort
+    wysłany w tej luce jest gubiony przez `one` 0.1.106: ``prompt()`` resetuje
+    ``_abort_requested`` na początku tury. Czekanie na ``agent_start``
+    gwarantuje, że tura już trwa.
+    """
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        response = client.get(f"/v1/jobs/{job_id}?include_transcript=true")
+        assert response.status_code == 200, response.text
+        data = response.json()
+        transcript = data.get("transcript") or []
+        if any(event.get("type") == event_type for event in transcript):
+            return data
+        if data["status"] not in ("queued", "running"):
+            return data
+        time.sleep(0.05)
+    raise AssertionError(
+        f"job {job_id} did not emit {event_type!r}: {_job(client, job_id)}"
+    )
 
 
 # ── Scenariusze ──────────────────────────────────────────────────────────
@@ -203,7 +215,8 @@ def test_steer_during_running_turn(tmp_path: Path) -> None:
         job_id = _submit(
             client, session_id, "Napisz krotki akapit o Pythonie."
         )
-        _wait_status(client, job_id, "running", timeout=30.0)
+        started = _wait_event(client, job_id, "agent_start", timeout=30.0)
+        assert started["status"] == "running", started
 
         response = client.post(
             f"/v1/sessions/{session_id}/steer",
@@ -225,7 +238,8 @@ def test_abort_running_job(tmp_path: Path) -> None:
             session_id,
             "Wypisz liczby od 1 do 300, kazda w nowej linii.",
         )
-        _wait_status(client, job_id, "running", timeout=30.0)
+        started = _wait_event(client, job_id, "agent_start", timeout=30.0)
+        assert started["status"] == "running", started
 
         response = client.post(f"/v1/jobs/{job_id}/abort")
         assert response.status_code == 202, response.text

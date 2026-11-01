@@ -636,21 +636,63 @@ docker compose up -d --force-recreate  # po zmianie .env
 
 ## Testy
 
+### Testy jednostkowe (host)
+
 ```bash
 ./venv/bin/python -m compileall -q fone tests
 ./venv/bin/python -m pytest tests/ -q
 ```
 
 Domyślnie testy `integration` są pomijane (`pytest.ini`: `-m "not integration"`).
-Testy integracyjne wymagają realnego `one` w wersji zgodnej z pinem. Część z nich
-potrzebuje osiągalnego modelu (i wtedy jest pomijana, gdy go brak), a test
-`tests/test_integration_local_provider.py` używa lokalnego backendu
-OpenAI-compatible i nie wymaga zewnętrznego modelu:
+
+### Testy integracyjne w Dockerze (zalecane)
+
+Testy z realnym `one` i modelem uruchamiaj w izolowanym kontenerze — nie używają
+hostowego `~/.config/one`, a narzędzia agenta działają tylko wewnątrz kontenera:
+
+```bash
+FONE_TEST_LLAMA_URL=http://adres-backendu:8089 \
+  bash scripts/docker_integration.sh
+```
+
+Skrypt:
+
+1. buduje obraz bazowy z aktualnego źródła (ten sam `one-agent` co produkcja),
+2. buduje `Dockerfile.test` (runtime + pytest),
+3. generuje tymczasowy `one-home` z `models.json` i `settings.json`,
+4. uruchamia `pytest -m integration` z własnym `HOME` i `/tmp`,
+5. usuwa konfigurację po zakończeniu — adres backendu nie trafia do repo.
+
+Wymagana jest tylko `FONE_TEST_LLAMA_URL`. Opcjonalnie:
+
+| Zmienna | Domyślnie | Znaczenie |
+|---|---|---|
+| `FONE_TEST_LLAMA_MODEL` | `local` | `id` modelu w `one-home` |
+| `FONE_TEST_LLAMA_CONTEXT` | `8192` | `contextWindow` modelu |
+| `FONE_TEST_LLAMA_REASONING` | `true` | Czy model wspiera reasoning |
+| `FONE_TEST_DOCKER_ARGS` | puste | Dodatkowe argumenty `docker run` (np. `--network host`) |
+| `FONE_TEST_ALLOW_SKIPS` | `0` | `1` = nie traktuj pominiętych testów jako błędu |
+
+Pełny suite jednostkowy w tym samym obrazie:
+
+```bash
+docker run --rm -e HOME=/home/appuser fone:integration-test \
+  -m "not integration" tests/ -q -p no:cacheprovider
+```
+
+### Testy integracyjne na hoście (development)
+
+Wymagają realnego `one` w wersji zgodnej z pinem oraz konfiguracji w
+`~/.config/one`. Część testów potrzebuje osiągalnego modelu (i wtedy jest
+pomijana, gdy go brak), a `tests/test_integration_local_provider.py` używa
+lokalnego backendu OpenAI-compatible i nie wymaga zewnętrznego modelu:
 
 ```bash
 PATH=/opt/one-0.1.106/bin:$PATH \
   ./venv/bin/python -m pytest -m integration tests/ -q
 ```
+
+### Smoke obrazu Docker
 
 Smoke obrazu Docker (fake `one`, bez poświadczeń modelu):
 
@@ -702,6 +744,7 @@ Więcej: [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 | `fone/auth.py`, `fone/ratelimit.py`, `fone/http_hardening.py` | Bezpieczeństwo HTTP |
 | `fone/logging_conf.py`, `fone/metrics.py`, `fone/redact.py` | Logi, metryki, redakcja |
 | `Dockerfile`, `compose.yml` | Obraz non-root i uruchomienie kontenera |
+| `Dockerfile.test`, `scripts/docker_integration.sh` | Izolowane testy integracyjne w Dockerze |
 | `docs/DEPLOY.md`, `docs/RUNBOOK.md` | Wdrożenie i procedury operacyjne |
 | `tests/` | Testy jednostkowe, kontrakt RPC, chaos, integracyjne |
 

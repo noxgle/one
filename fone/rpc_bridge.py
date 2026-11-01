@@ -392,10 +392,21 @@ class OneRPCBridge:
         except (BrokenPipeError, ConnectionResetError, ConnectionError) as exc:
             raise ProcessDiedError(self.exit_code) from exc
 
-    async def send_command(self, command: RpcCommand) -> dict[str, Any]:
+    async def send_command(
+        self,
+        command: RpcCommand,
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any]:
+        """Wyślij komendę RPC i czekaj na odpowiedź.
+
+        ``timeout`` pozwala nadpisać ``command_timeout`` dla konkretnej
+        komendy — startupowy ping używa ``accept_timeout``.
+        """
         if not self._running:
             raise RuntimeError("Bridge is not running. Call start() first.")
 
+        wait_timeout = self.command_timeout if timeout is None else timeout
         loop = asyncio.get_event_loop()
         future: asyncio.Future = loop.create_future()
         self._pending[command.id] = future
@@ -405,12 +416,12 @@ class OneRPCBridge:
         await self._write_line(line)
 
         try:
-            result = await asyncio.wait_for(future, timeout=self.command_timeout)
+            result = await asyncio.wait_for(future, timeout=wait_timeout)
             return result.model_dump(by_alias=True)
         except asyncio.TimeoutError:
             self._pending.pop(command.id, None)
             raise TimeoutError(
-                f"Timeout ({self.command_timeout}s) waiting for response to {command.id}"
+                f"Timeout ({wait_timeout}s) waiting for response to {command.id}"
             )
 
     # --- Prompt with barrier pattern ---

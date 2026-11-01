@@ -24,6 +24,8 @@ Najważniejsze cechy:
 ├── AGENTS.md                 # Ten plik — instrukcje dla agentów
 ├── CHANGELOG.md              # Historia zmian i breaking changes
 ├── Dockerfile                # Multi-stage, non-root, pin one-agent
+├── Dockerfile.test           # Obraz testów: runtime + pytest
+├── Dockerfile.test.dockerignore
 ├── compose.yml               # Serwis fone + wolumen fone-data
 ├── .env.example              # Szablon env (bez sekretów)
 ├── .dockerignore
@@ -33,6 +35,7 @@ Najważniejsze cechy:
 │   └── RUNBOOK.md            # Awarie i procedury operacyjne
 ├── scripts/
 │   ├── docker_smoke.sh       # Smoke obrazu: health/ready + 20 jobów
+│   ├── docker_integration.sh # Izolowane testy integracyjne w Dockerze
 │   └── smoke_one             # Wrapper fake `one` dla smoke'a
 ├── fone/
 │   ├── main.py               # FastAPI, routing, lifespan, entrypoint
@@ -246,14 +249,19 @@ docker compose logs -f fone
 ./venv/bin/python -m compileall -q fone tests
 ./venv/bin/python -m pytest tests/ -q
 
-# Testy integracyjne z realnym `one` (wymagają modelu/poświadczeń):
-./venv/bin/python -m pytest -m integration tests/ -q
+# Testy integracyjne w izolowanym kontenerze (wymaga backendu modelu):
+FONE_TEST_LLAMA_URL=http://adres-backendu:8089 \
+  bash scripts/docker_integration.sh
+
+# Pełny suite jednostkowy w obrazie testowym:
+docker run --rm -e HOME=/home/appuser fone:integration-test \
+  -m "not integration" tests/ -q -p no:cacheprovider
 
 # Smoke obrazu Docker (fake `one`, bez modelu; health/ready + 20 jobów):
 bash scripts/docker_smoke.sh
 ```
 
-`pytest.ini` domyślnie deselectuje marker `integration`. Suite musi być zielony przed każdą zmianą zachowania. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
+`pytest.ini` domyślnie deselectuje marker `integration`. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
 
 ---
 
