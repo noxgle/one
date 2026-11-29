@@ -109,6 +109,12 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
                 result["evidenceUnavailable"] = True
         return result
 
+    if event_type == "tool_call_progress":
+        # Transient streaming progress: only the tool name and the size of the
+        # argument fragment that just arrived.  No argument content crosses here.
+        result.update(_fields(event, ("tool", "chars")))
+        return result
+
     if event_type in {"message_update", "text_delta"}:
         result.update(_fields(event, _IDENTITY_FIELDS + ("text", "delta", "value")))
         nested = event.get("assistantMessageEvent")

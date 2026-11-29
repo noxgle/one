@@ -466,6 +466,7 @@ class CodexResponsesAdapter(ProviderAdapter):
         headers: dict[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_delta: Callable[[str, str], None] | None = None,
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
@@ -562,6 +563,12 @@ class CodexResponsesAdapter(ProviderAdapter):
                 call["id"] = str(call_id)
             if delta is not None:
                 call["arguments"] += delta
+                if delta:
+                    try:
+                        if on_tool_call_delta:
+                            on_tool_call_delta(str(call.get("name") or ""), delta)
+                    except Exception:
+                        pass
             elif final_arguments and "arguments" in value and value.get("arguments") is not None:
                 # Final item payload is authoritative and contains the complete
                 # arguments, rather than another streamed fragment.

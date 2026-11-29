@@ -134,6 +134,7 @@ class GeminiAdapter(ProviderAdapter):
         headers: dict[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_delta: Callable[[str, str], None] | None = None,
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
@@ -304,7 +305,18 @@ class GeminiAdapter(ProviderAdapter):
                     for part in parts:
                         if isinstance(part, dict) and isinstance(part.get("functionCall"), dict):
                             fn = part["functionCall"]
-                            calls.append({"id": str(fn.get("id") or ""), "name": str(fn.get("name") or ""), "arguments": fn.get("args") if isinstance(fn.get("args"), dict) else ""})
+                            fn_name = str(fn.get("name") or "")
+                            fn_args = fn.get("args") if isinstance(fn.get("args"), dict) else ""
+                            calls.append({"id": str(fn.get("id") or ""), "name": fn_name, "arguments": fn_args})
+                            # Gemini delivers a functionCall as a single complete part, not
+                            # incremental deltas, so this fires once with the full args JSON.
+                            # That still advances the watchdog and shows progress; do not
+                            # "fix" it to expect fragments.
+                            try:
+                                if on_tool_call_delta:
+                                    on_tool_call_delta(fn_name, json.dumps(fn_args) if isinstance(fn_args, dict) else "")
+                            except Exception:
+                                pass
                         if not isinstance(part, dict) or not part.get("text"):
                             continue
                         piece = str(part["text"])

@@ -338,6 +338,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         headers: dict[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_delta: Callable[[str, str], None] | None = None,
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
@@ -468,7 +469,14 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         fn = call_delta.get("function") or {}
                         if isinstance(fn, dict):
                             call["name"] = str(fn.get("name") or call["name"])
-                            call["arguments"] += str(fn.get("arguments") or "")
+                            fragment = str(fn.get("arguments") or "")
+                            if fragment:
+                                call["arguments"] += fragment
+                                try:
+                                    if on_tool_call_delta:
+                                        on_tool_call_delta(call["name"], fragment)
+                                except Exception:
+                                    pass
                     piece = delta.get("content")
                     if piece:
                         text_parts.append(str(piece))

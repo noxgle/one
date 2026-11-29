@@ -113,6 +113,13 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   manually, then save the model URL and defaults. Opening setup does not contact a
   server or download models; malformed configuration and conflicting project defaults
   are preserved and reported for review.
+- **TUI shows native tool-call streaming progress** — while a native tool call's
+  argument fragments are still arriving, the TUI now shows a transient
+  `streaming <tool> (N chars)` indicator in the waiting footer instead of a
+  bare spinner, and the fragments keep the streaming watchdog alive so long
+  tool arguments no longer trip the idle timeout. The indicator clears when the
+  tool block appears at `tool_call_start`. No argument content crosses the
+  runtime boundary; only the tool name and fragment size are surfaced.
 
 ### Fixed
 

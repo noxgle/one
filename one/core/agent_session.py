@@ -3914,6 +3914,35 @@ class AgentSession:
             # Emit exact original delta — no whitespace stripping.
             stream_emit({"type": "thinking_delta", "delta": delta})
 
+        # Native tool-call argument fragments keep the streaming watchdog alive
+        # and surface a throttled progress event so the UI can show activity
+        # before the tool block appears at tool_call_start. The emitted `chars`
+        # is the cumulative total for the current tool call.
+        tool_progress_last_emit = 0.0
+        tool_progress_chars = 0
+        tool_progress_total = 0
+        tool_progress_name = ""
+
+        def _on_tool_call_delta(name: str, fragment: str) -> None:
+            nonlocal stream_activity_generation, tool_progress_last_emit, tool_progress_chars
+            nonlocal tool_progress_total, tool_progress_name
+            if not fragment:
+                return
+            stream_activity_generation += 1
+            stream_activity.set()
+            self._report_activity("provider_tool_call")
+            if name != tool_progress_name:
+                tool_progress_name = name
+                tool_progress_total = 0
+                tool_progress_chars = 0
+            tool_progress_total += len(fragment)
+            tool_progress_chars += len(fragment)
+            now = self._elapsed_clock()
+            if now - tool_progress_last_emit >= 0.25 or tool_progress_chars >= 512:
+                tool_progress_last_emit = now
+                tool_progress_chars = 0
+                stream_emit({"type": "tool_call_progress", "tool": name, "chars": tool_progress_total})
+
         chat_kwargs = {
             "api_key": auth["apiKey"],
             "model": self.model.id,
@@ -4016,6 +4045,8 @@ class AgentSession:
         # result without emitting assistant/thinking UI events.
         if allow_live_stream and "on_thinking_delta" in sig.parameters:
             chat_kwargs["on_thinking_delta"] = _on_thinking_delta
+        if is_streaming and "on_tool_call_delta" in sig.parameters:
+            chat_kwargs["on_tool_call_delta"] = _on_tool_call_delta
 
         provider_timeout = self.settings_manager.get_provider_timeout_sec()
         # The adapters retain a finite read/connect/write safeguard.  Keep it
