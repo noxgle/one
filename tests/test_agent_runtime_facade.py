@@ -27,6 +27,17 @@ def test_compaction_failure_projection_rejects_diagnostics():
     assert "private" not in str(projected)
 
 
+def test_tool_call_progress_projection_keeps_only_tool_and_chars():
+    """tool_call_progress is transient: only tool and chars cross the facade."""
+    projected = _event_projection({"type": "tool_call_progress", "tool": "read", "chars": 512,
+                                  "args": {"path": "/private/secret"}, "raw": {"secret": "x"}})
+    assert projected == {"type": "tool_call_progress", "tool": "read", "chars": 512}
+    # A missing/invalid chars must not leak a non-scalar value.
+    assert _event_projection({"type": "tool_call_progress", "tool": "read"}) == {
+        "type": "tool_call_progress", "tool": "read"
+    }
+
+
 class _Session:
     def __init__(self) -> None:
         self.listeners: list[Any] = []

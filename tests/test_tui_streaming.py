@@ -1300,6 +1300,56 @@ async def test_tui_spinner_cleared_on_turn_end(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_tui_tool_call_progress_shown_in_waiting_footer(tmp_path: Path):
+    """A native tool call streaming its arguments shows transient footer progress
+    before the tool block appears at tool_call_start, then clears it."""
+    from textual.widgets import Static
+
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        status_widget = app.query_one("#waiting_status", Static)
+
+        # Native tool call begins streaming argument fragments.
+        app._handle_session_event({"type": "tool_call_progress", "tool": "read", "chars": 512})
+        assert app._tool_progress_tool == "read"
+        assert app._tool_progress_chars == 512
+
+        # Arm waiting so the footer renders the transient progress.
+        app._turn_active = True
+        app._last_delta_ts = 0.0
+        app._tick_waiting()
+        await pilot.pause()
+        rendered = str(status_widget.render())
+        assert "streaming read" in rendered
+        assert "512 chars" in rendered
+
+        # The tool block appears at tool_call_start; the footer progress clears.
+        app._handle_session_event({"type": "tool_call_start", "tool": "read", "args": {}})
+        assert app._tool_progress_tool == ""
+        assert app._tool_progress_chars == 0
+
+
+@pytest.mark.asyncio
+async def test_tui_tool_call_progress_cleared_on_turn_end(tmp_path: Path):
+    """The transient tool-call footer progress is cleared when the turn ends."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._handle_session_event({"type": "tool_call_progress", "tool": "write", "chars": 128})
+        assert app._tool_progress_tool == "write"
+        app._handle_session_event({"type": "turn_end", "ok": True})
+        assert app._tool_progress_tool == ""
+        assert app._tool_progress_chars == 0
+
+
+@pytest.mark.asyncio
 async def test_tui_thinking_two_segments_separated_by_tool(tmp_path: Path):
     """A->tool1 start/end->B->answer: exactly 2 Thinking: labels and 2 _THINKING_TEXT_MARK lines."""
     from one.modes.tui_mode import _THINKING_TEXT_MARK, _OneTextualApp

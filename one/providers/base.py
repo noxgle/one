@@ -101,6 +101,7 @@ class ProviderAdapter:
         headers: dict[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_delta: Callable[[str, str], None] | None = None,
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",

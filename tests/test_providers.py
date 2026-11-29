@@ -679,6 +679,116 @@ async def test_streaming_native_tool_calls_are_classified(adapter: OpenAICompati
     assert result.had_native_tool_call is True
 
 
+@pytest.mark.asyncio
+async def test_on_tool_call_delta_receives_argument_fragments(adapter: OpenAICompatibleAdapter):
+    """Native tool-call argument fragments are surfaced via on_tool_call_delta."""
+    tool_deltas: list[tuple[str, str]] = []
+    sse_lines = _sse(
+        {"choices": [{"delta": {"role": "assistant", "tool_calls": [
+            {"index": 0, "id": "call_1", "type": "function", "function": {"name": "read", "arguments": ""}},
+        ]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '{"path":"a'}},
+        ]}}]},
+        {"choices": [{"delta": {"tool_calls": [
+            {"index": 0, "function": {"arguments": '.txt"}'}},
+        ]}, "finish_reason": "tool_calls"}]},
+    )
+    stream_ctx = _StreamContext(sse_lines)
+    with patch.object(httpx, "AsyncClient") as MockClient:
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.stream = lambda *a, **k: stream_ctx
+        MockClient.return_value = mock_client
+        result = await adapter.chat(
+            api_key="key",
+            model="qwen-test",
+            messages=[{"role": "user", "content": "hello"}],
+            thinking_level="medium",
+            on_delta=lambda d: None,
+            on_tool_call_delta=lambda name, fragment: tool_deltas.append((name, fragment)),
+        )
+    assert result.had_native_tool_call is True
+    assert tool_deltas == [("read", '{"path":"a'), ("read", '.txt"}')]
+
+
+@pytest.mark.asyncio
+async def test_anthropic_streaming_tool_call_delta():
+    """Anthropic input_json_delta fragments are surfaced via on_tool_call_delta."""
+    tool_deltas: list[tuple[str, str]] = []
+    sse_lines = _sse(
+        {"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "t1", "name": "read"}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '{"path":"a'}},
+        {"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": '.txt"}'}},
+        {"type": "message_delta", "delta": {"stop_reason": "tool_use"}},
+    )
+    stream_ctx = _StreamContext(sse_lines)
+    with patch.object(httpx, "AsyncClient") as MockClient:
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.stream = lambda *a, **k: stream_ctx
+        MockClient.return_value = mock_client
+        result = await AnthropicAdapter().chat(
+            "key", "claude-test", [{"role": "user", "content": "hello"}], "medium",
+            on_delta=lambda d: None,
+            on_tool_call_delta=lambda name, fragment: tool_deltas.append((name, fragment)),
+        )
+    assert result.had_native_tool_call is True
+    assert tool_deltas == [("read", '{"path":"a'), ("read", '.txt"}')]
+
+
+@pytest.mark.asyncio
+async def test_codex_streaming_tool_call_delta():
+    """Codex function_call_arguments deltas are surfaced via on_tool_call_delta."""
+    tool_deltas: list[tuple[str, str]] = []
+    sse_lines = _sse(
+        {"type": "response.output_item.added", "item": {"type": "function_call", "id": "fc_1", "name": "read", "arguments": ""}},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '{"path":"a'},
+        {"type": "response.function_call_arguments.delta", "item_id": "fc_1", "delta": '.txt"}'},
+        {"type": "response.output_item.done", "item": {"type": "function_call", "call_id": "call_1", "name": "read", "arguments": '{"path":"a.txt"}'}},
+        {"type": "response.completed", "response": {"status": "completed"}},
+    )
+    stream_ctx = _StreamContext(sse_lines)
+    with patch.object(httpx, "AsyncClient") as MockClient:
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.stream = lambda *a, **k: stream_ctx
+        MockClient.return_value = mock_client
+        result = await CodexResponsesAdapter().chat(
+            "key", "gpt-test", [{"role": "user", "content": "hello"}], "medium",
+            on_delta=lambda d: None,
+            on_tool_call_delta=lambda name, fragment: tool_deltas.append((name, fragment)),
+        )
+    assert result.had_native_tool_call is True
+    assert tool_deltas == [("read", '{"path":"a'), ("read", '.txt"}')]
+
+
+@pytest.mark.asyncio
+async def test_gemini_streaming_tool_call_delta():
+    """Gemini functionCall parts are surfaced via on_tool_call_delta."""
+    tool_deltas: list[tuple[str, str]] = []
+    sse_lines = _sse(
+        {"candidates": [{"content": {"parts": [{"functionCall": {"id": "fc_1", "name": "read", "args": {"path": "a.txt"}}}]}, "finishReason": "STOP"}]},
+    )
+    stream_ctx = _StreamContext(sse_lines)
+    with patch.object(httpx, "AsyncClient") as MockClient:
+        mock_client = AsyncMock()
+        mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+        mock_client.__aexit__ = AsyncMock(return_value=False)
+        mock_client.stream = lambda *a, **k: stream_ctx
+        MockClient.return_value = mock_client
+        result = await GeminiAdapter().chat(
+            "key", "gemini-test", [{"role": "user", "content": "hello"}], "medium",
+            on_delta=lambda d: None,
+            on_tool_call_delta=lambda name, fragment: tool_deltas.append((name, fragment)),
+        )
+    assert result.had_native_tool_call is True
+    assert tool_deltas == [("read", '{"path": "a.txt"}')]
+
+
 # ── Phase 24: on_thinking_delta ──────────────────────────────────────────────
 
 @pytest.mark.asyncio

@@ -2726,6 +2726,10 @@ if TEXTUAL_AVAILABLE:
             self._rendered_stream_revision = -1
             self._thinking_frame = 0
             self._thinking_active = False
+            # Transient tool-call streaming progress shown in the waiting footer
+            # before the tool block appears at tool_call_start.
+            self._tool_progress_tool = ""
+            self._tool_progress_chars = 0
             self._thinking_label_shown = False
             self._thinking_buffer: str = ""
             self._thinking_line_idx: int | None = None
@@ -2966,6 +2970,8 @@ if TEXTUAL_AVAILABLE:
                 self._pending_assistant_deltas = ""
                 self._ui_flush_wakeup_pending = False
                 self._last_delta_ts = 0.0
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
             self._sidebar_generation += 1
             self._sidebar_cwd = ""
             if callable(self._off_listener):
@@ -4667,6 +4673,12 @@ if TEXTUAL_AVAILABLE:
                 self._thinking_frame = advance_thinking_frame(self._thinking_frame)
                 frame = _THINKING_FRAMES[self._thinking_frame]
                 line = f"[{self._theme.info}]{frame} Ctrl+C \u2014 abort[/]"
+                if self._tool_progress_tool or self._tool_progress_chars:
+                    label = self._tool_progress_tool or "tool call"
+                    line += (
+                        f" [{self._theme.info}]streaming {label} "
+                        f"({self._tool_progress_chars} chars)[/]"
+                    )
             try:
                 self.query_one("#waiting_status", Static).update(Content.from_markup(line))
             except Exception:
@@ -8903,6 +8915,9 @@ if TEXTUAL_AVAILABLE:
                 # drained after the previous turn), which never pass through
                 # on_input_submitted.
                 self._turn_active = True
+                # Reset transient tool-call progress from any prior turn.
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
                 # Retries preserve the agent/turn id and provider totals.
                 if event.get("turnId") and event.get("turnId") != self._turn_timing_id:
                     self._reset_turn_timing()
@@ -8939,8 +8954,18 @@ if TEXTUAL_AVAILABLE:
                 elif event.get("aborted"):
                     self._write("Compaction aborted.", "warn")
                 self._refresh_sidebar()
+            elif et == "tool_call_progress":
+                # Transient streaming progress for a native tool call whose
+                # argument fragments are still arriving.  Shown in the waiting
+                # footer until the tool block appears at tool_call_start.
+                self._tool_progress_tool = str(event.get("tool") or "")
+                chars = event.get("chars")
+                self._tool_progress_chars = int(chars) if isinstance(chars, (int, float)) else 0
             elif et == "tool_call_start":
                 tool_name = str(event.get("tool") or "tool")
+                # The tool block is now visible; stop the transient footer progress.
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
                 # The detached facade never sends raw argument dictionaries.
                 # It supplies a redacted literal operation summary instead.
                 args_text = str(event.get("displayArgs") or json.dumps(event.get("args", {}), ensure_ascii=False))
@@ -9110,6 +9135,8 @@ if TEXTUAL_AVAILABLE:
                 self._retry_state = "idle"
                 self._turn_active = False
                 self._assistant_stream_open = False
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
                 self._finalize_thinking_block()
                 self._remove_thinking_line()
                 self._schedule_stream_render()
@@ -9117,11 +9144,15 @@ if TEXTUAL_AVAILABLE:
                     err = str(event.get("error") or "Unknown error").strip()
                     self._write(f"[error] {err}", "error")
             elif et == "agent_end":
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
                 self._write_turn_timing_summary(event)
             elif et == "auto_retry_end":
                 self._retry_state = "idle"
                 self._turn_active = False
                 self._assistant_stream_open = False
+                self._tool_progress_tool = ""
+                self._tool_progress_chars = 0
                 self._remove_thinking_line()
                 self._schedule_stream_render()
             elif et == "auto_retry_start":

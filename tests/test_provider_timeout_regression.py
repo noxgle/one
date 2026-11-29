@@ -98,6 +98,34 @@ class _StreamingProvider:
             raise
 
 
+class _ToolCallStreamingProvider:
+    """Fake provider that streams native tool-call argument fragments.
+
+    Models a large native tool call whose argument JSON arrives in fragments
+    with no text or reasoning in between.  The streaming idle watchdog must be
+    advanced by these fragments, otherwise a large tool call times out.
+    """
+
+    def __init__(self, fragments: list[tuple[float, str]], finish_delay: float = 0) -> None:
+        self.fragments = fragments
+        self.finish_delay = finish_delay
+        self.cancelled = False
+
+    async def chat(self, messages: list[dict[str, Any]], *, on_delta: Any = None,
+                   on_thinking_delta: Any = None, on_tool_call_delta: Any = None,
+                   **kwargs: Any) -> ChatResult:
+        try:
+            for delay, fragment in self.fragments:
+                await asyncio.sleep(delay)
+                if on_tool_call_delta is not None:
+                    on_tool_call_delta("read", fragment)
+            await asyncio.sleep(self.finish_delay)
+            return ChatResult(text="", raw={}, usage={}, stop_reason="stop")
+        except asyncio.CancelledError:
+            self.cancelled = True
+            raise
+
+
 def _short_idle(agent: AgentSession, seconds: float = 0.05) -> None:
     agent.settings_manager.get_provider_timeout_sec = lambda: seconds  # type: ignore[method-assign]
 
@@ -111,6 +139,68 @@ async def test_streaming_activity_extends_idle_window_and_cleans_up(tmp_path: Pa
 
     await agent._invoke_provider([])
 
+    assert not agent._active_chat_tasks
+
+
+@pytest.mark.asyncio
+async def test_tool_call_fragments_extend_idle_window_and_emit_progress(tmp_path: Path) -> None:
+    """Native tool-call argument fragments advance the streaming idle watchdog
+    and surface a throttled tool_call_progress event, so a large tool call does
+    not falsely time out."""
+    agent = _mk_agent(tmp_path)
+    _short_idle(agent)
+    # Four 300-char fragments arrive 0.04s apart, under the 0.05s idle window,
+    # with no text or reasoning in between. Without on_tool_call_delta advancing
+    # the watchdog, the gap between fragments would trip the idle timeout. The
+    # 512-char throttle forces an emit after the second fragment, so the first
+    # emitted value must be the cumulative 600 (not the last fragment's 300).
+    fragment = "x" * 300
+    provider = _ToolCallStreamingProvider(
+        [(0.04, fragment), (0.04, fragment), (0.04, fragment), (0.04, fragment)], 0.01
+    )
+    agent.providers = {"openai": provider}
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent._invoke_provider([])
+
+    assert not agent._active_chat_tasks
+    progress = [e for e in events if e["type"] == "tool_call_progress"]
+    assert progress, "expected at least one tool_call_progress event"
+    assert all(e["tool"] == "read" for e in progress)
+    assert all(isinstance(e["chars"], int) and e["chars"] > 0 for e in progress)
+    # The emitted `chars` is the cumulative total for the current tool call, so
+    # each value must be a running prefix sum of the fragments and monotonic
+    # non-decreasing. At least one emit must exceed a single fragment's length,
+    # proving the value is cumulative rather than the last fragment's length.
+    chars = [e["chars"] for e in progress]
+    assert chars == sorted(chars), "emitted chars must be monotonic non-decreasing"
+    assert any(value > len(fragment) for value in chars), (
+        "at least one emit must be cumulative (greater than one fragment)"
+    )
+    prefix_sums: set[int] = set()
+    running = 0
+    for _, frag in provider.fragments:
+        running += len(frag)
+        prefix_sums.add(running)
+    assert all(value in prefix_sums for value in chars), (
+        "each emitted chars value must be a cumulative prefix sum of the fragments"
+    )
+
+
+@pytest.mark.asyncio
+async def test_tool_call_fragments_do_not_suppress_real_idle_timeout(tmp_path: Path) -> None:
+    """A genuinely stalled tool-call stream (no fragments) still times out."""
+    agent = _mk_agent(tmp_path)
+    _short_idle(agent)
+    # One fragment, then a long stall with no further activity.
+    provider = _ToolCallStreamingProvider([(0.01, '{"path":"')], finish_delay=1)
+    agent.providers = {"openai": provider}
+
+    with pytest.raises(RuntimeError, match=r"provider timed out after 0.05s"):
+        await agent._invoke_provider([])
+
+    assert provider.cancelled
     assert not agent._active_chat_tasks
 
 

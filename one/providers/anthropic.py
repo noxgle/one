@@ -164,6 +164,7 @@ class AnthropicAdapter(ProviderAdapter):
         headers: dict[str, str] | None = None,
         on_delta: Callable[[str], None] | None = None,
         on_thinking_delta: Callable[[str], None] | None = None,
+        on_tool_call_delta: Callable[[str, str], None] | None = None,
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
@@ -359,7 +360,14 @@ class AnthropicAdapter(ProviderAdapter):
                         delta_obj = chunk.get("delta") or {}
                         if delta_obj.get("type") == "input_json_delta":
                             block = tool_blocks.setdefault(int(chunk.get("index", 0)), {"id": "", "name": "", "arguments": ""})
-                            block["arguments"] += str(delta_obj.get("partial_json") or "")
+                            fragment = str(delta_obj.get("partial_json") or "")
+                            if fragment:
+                                block["arguments"] += fragment
+                                try:
+                                    if on_tool_call_delta:
+                                        on_tool_call_delta(block["name"], fragment)
+                                except Exception:
+                                    pass
                         delta = delta_obj.get("thinking") if delta_obj.get("type") == "thinking_delta" else delta_obj.get("text")
                         if delta:
                             delta_s = str(delta)
