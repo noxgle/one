@@ -1549,6 +1549,56 @@ async def test_tui_deferred_tail_follow_coalesces_and_respects_user_scroll(tmp_p
 
 
 @pytest.mark.asyncio
+async def test_tui_deferred_tail_follow_survives_downward_drift(tmp_path: Path):
+    """A queued tail intent must still follow when the viewport drifted down.
+
+    During a long run the sampled follow position can be above the current
+    scroll_y: a previous frame's scroll_end, layout growth, or a coalesced
+    non-follow intent moves the viewport downward. The old symmetric distance
+    guard rejected that still-valid tail intent, so follow stayed lost for the
+    rest of the run and the newest output stopped appearing until a resize
+    forced a fresh render.
+    """
+    from textual.containers import VerticalScroll
+
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        app._stream_lines.extend(f"history-{index}" for index in range(120))
+        app._render_stream()
+        await pilot.pause()
+        container = app.query_one("#stream_container", VerticalScroll)
+        # Viewport sits a few rows below the sampled follow position but still
+        # well above the tail, matching the observed long-run state.
+        container.scroll_to(y=13, animate=False, immediate=True)
+        await pilot.pause()
+        assert container.scroll_y < container.max_scroll_y
+
+        app._stream_render_generation += 1
+        app._deferred_stream_viewport = {
+            "session_generation": app._session_listener_generation,
+            "render_generation": app._stream_render_generation,
+            "container": container,
+            "follow": True,
+            "scroll_y": 10.0,
+            "max_scroll_y": 23,
+            "target_y": 10.0,
+            "anchor": None,
+            "front_trim_count": 0,
+            "user_scroll_generation": app._stream_user_scroll_generation,
+            "follow_layout_reconciles": 0,
+        }
+        app._stream_viewport_callback_pending = True
+        app._stream_viewport_callback_token += 1
+        app._reconcile_stream_viewport(app._stream_viewport_callback_token)
+        await pilot.pause()
+
+        assert container.scroll_y == container.max_scroll_y
+
+
+@pytest.mark.asyncio
 async def test_tui_deferred_history_restore_respects_later_user_scroll(tmp_path: Path):
     """A queued trim anchor must not restore an older reading position."""
     from textual import events
