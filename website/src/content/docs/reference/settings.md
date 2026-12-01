@@ -88,7 +88,8 @@ See [configuration and security](../guides/configuration-security.md).
   "tui": {
     "infoPanel": "top",
     "manualBashMode": "strict",
-    "toolResultPreviewLines": 100
+    "toolResultPreviewLines": 100,
+    "transcriptBufferLines": 500
   },
   "defaultMode": "tui",
   "quietStartup": false,

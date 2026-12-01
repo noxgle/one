@@ -56,7 +56,12 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "image": {"autoResize": True, "blockImages": False},
     "sessionDir": None,
     "theme": "hacker",
-    "tui": {"infoPanel": "top", "manualBashMode": "strict", "toolResultPreviewLines": 100},
+    "tui": {
+        "infoPanel": "top",
+        "manualBashMode": "strict",
+        "toolResultPreviewLines": 100,
+        "transcriptBufferLines": 500,
+    },
     "defaultMode": "tui",
     "quietStartup": False,
     "steeringMode": "interrupt",
@@ -305,6 +310,18 @@ class SettingsManager:
         value = tui.get("toolResultPreviewLines", 100) if isinstance(tui, dict) else 100
         # bool is an int subclass but is never a valid configuration value.
         return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 1000 else 100
+
+    def get_tui_transcript_buffer_lines(self) -> int:
+        """Return the logical-line budget for the active TUI transcript window.
+
+        This is a presentation limit only: it never bounds durable session
+        history, evidence, or the model context.  Older history remains
+        available through on-demand paging.
+        """
+        tui = self.merged().get("tui", {})
+        value = tui.get("transcriptBufferLines", 500) if isinstance(tui, dict) else 500
+        # bool is an int subclass but is never a valid configuration value.
+        return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 10000 else 500
 
     def get_default_mode(self) -> str:
         mode = str(self.merged().get("defaultMode") or "tui").lower()

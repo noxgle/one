@@ -10,6 +10,18 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Scrollable transcript window with on-demand history paging** — the TUI now
+  bounds the active transcript to `tui.transcriptBufferLines` logical lines
+  (default `500`, range 1–10000) instead of relying on a message count. The
+  currently streaming message is never truncated by the viewport budget, and
+  durable session history, evidence, and model context are unaffected. Scrolling
+  to the top of the window loads older messages in bounded pages while
+  preserving the reader's scroll position, so long sessions stay responsive
+  without loading the whole history into memory. A metadata-only `/diagnostics`
+  command reports TTFT, inter-token timing, render/frame cost, queue depth, and
+  window/cache sizes for attributing latency to the model, runtime, queue, or
+  renderer.
+
 - **Compaction works in single-turn agentic sessions** — a session with one
   user message and dozens of tool steps used to be structurally uncompactable:
   the whole history counted as the "latest exchange", so every attempt returned

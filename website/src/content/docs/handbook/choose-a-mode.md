@@ -95,7 +95,7 @@ and links become unavailable after a session change or unavailable evidence.
 Configure the startup information panel in `settings.json`:
 
 ```json
-{"tui": {"infoPanel": "top", "toolResultPreviewLines": 100}}
+{"tui": {"infoPanel": "top", "toolResultPreviewLines": 100, "transcriptBufferLines": 500}}
 ```
 
 `top` is the default minimal layout with no right sidebar; `sidebar` enables the
@@ -103,6 +103,11 @@ detailed right sidebar. These startup settings retain their existing semantics.
 `toolResultPreviewLines` controls the positive 1–1000 logical-line limit for
 tool-result previews (default `100`); larger results retain a safe `[view]`
 action when durable evidence is available.
+`transcriptBufferLines` (default `500`, range 1–10000) bounds the number of
+logical lines kept in the active transcript window. It is a presentation limit
+only: it never truncates the currently streaming message, durable session
+history, evidence, or the model context. Scrolling to the top of the window
+loads older history on demand in bounded pages, preserving your scroll position.
 At runtime, the information layouts are mutually exclusive:
 
 - `/layout compact` shows the top status panel and hides the detailed sidebar.

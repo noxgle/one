@@ -178,6 +178,9 @@ class SettingsCheck(DoctorCheck):
                 preview = tui.get("toolResultPreviewLines", 100)
                 if type(preview) is not int or not 1 <= preview <= 1000:
                     invalid = True
+                buffer_lines = tui.get("transcriptBufferLines", 500)
+                if type(buffer_lines) is not int or not 1 <= buffer_lines <= 10000:
+                    invalid = True
                 if scope == "project" and "manualBashMode" in tui:
                     issues.append(DoctorIssue("settings.manual_bash_ignored", "info", scope, ""))
             for name, validator, error in (("runBudget", RunLimits.from_config, ValueError),
