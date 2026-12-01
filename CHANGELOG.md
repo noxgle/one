@@ -123,6 +123,17 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **TUI keeps following new output during long runs** — the deferred tail-follow
+  reconcile used a symmetric distance guard against the sampled scroll position.
+  During a long agent run the viewport legitimately drifts downward (a previous
+  frame's `scroll_end`, layout growth, or a coalesced non-follow intent), so the
+  guard rejected a still-valid tail intent and follow stayed lost for the rest
+  of the run: the newest output stopped appearing even after scrolling to the
+  bottom, and only a terminal resize (which forces a fresh render) recovered it.
+  Tail follow now rejects only upward movement (real user intent) and rebases
+  the retained intent onto the tail it just reached, so continued output keeps
+  following while a deliberate scroll-up still wins.
+
 - **TUI shows the compaction result** — the TUI handled `compaction_start` (a
   separator) but never `compaction_end`, so the summary and token counts never
   appeared and the next thinking block followed immediately. The runtime facade

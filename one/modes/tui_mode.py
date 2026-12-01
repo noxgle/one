@@ -4108,26 +4108,37 @@ if TEXTUAL_AVAILABLE:
             try:
                 # Both tail follow and retained-history anchoring are merely
                 # stale snapshots of viewer intent. A later wheel event must
-                # always win. The position/target guard also covers scrollbar
-                # drags and keyboard scrolling, which don't produce a wheel
-                # event on the app.
+                # always win. The per-branch position/target guards below also
+                # cover scrollbar drags and keyboard scrolling, which don't
+                # produce a wheel event on the app.
                 if pending["user_scroll_generation"] != self._stream_user_scroll_generation:
-                    return
-                if (
-                    abs(container.scroll_y - pending["scroll_y"]) > _STREAM_FOLLOW_TOLERANCE
-                    or abs(container.scroll_target_y - pending["target_y"]) > _STREAM_FOLLOW_TOLERANCE
-                ):
                     return
                 if pending["follow"]:
                     # Do not snap back when wheel/scrollbar input moved upward
                     # after scheduling. target_y catches an in-flight animated
                     # user scroll before scroll_y has reached that target.
+                    # Only upward movement is user intent here. Downward drift
+                    # is expected: a previous frame's scroll_end, layout growth,
+                    # or a coalesced non-follow intent can move scroll_y past
+                    # the sampled value. A symmetric distance guard therefore
+                    # discarded a still-valid tail intent and follow stayed lost
+                    # for the rest of a long run (only a resize forced a fresh
+                    # render), so the newest output stopped appearing.
                     if (
                         container.scroll_y < pending["scroll_y"] - _STREAM_FOLLOW_TOLERANCE
                         or container.scroll_target_y < pending["target_y"] - _STREAM_FOLLOW_TOLERANCE
                     ):
                         return
                     container.scroll_end(animate=False, immediate=True)
+                    # Rebase the retained intent onto the tail we just reached.
+                    # Keeping the original sample would make the next settling
+                    # pass compare against a stale position: our own scroll_end
+                    # (or layout growth) moves scroll_y downward, and a later
+                    # user scroll would then be indistinguishable from that
+                    # drift. With the refreshed reference, upward movement is
+                    # still rejected while continued tail growth keeps following.
+                    pending["scroll_y"] = container.scroll_y
+                    pending["target_y"] = container.scroll_target_y
                     # Textual may finish wrapping/layout after this refresh
                     # callback. Retain only the latest tail intent for bounded
                     # post-layout checks, so a later user scroll still wins
@@ -4140,6 +4151,11 @@ if TEXTUAL_AVAILABLE:
                         self._stream_viewport_callback_token += 1
                         next_token = self._stream_viewport_callback_token
                         self.call_after_refresh(lambda: self._reconcile_stream_viewport(next_token))
+                    return
+                if (
+                    abs(container.scroll_y - pending["scroll_y"]) > _STREAM_FOLLOW_TOLERANCE
+                    or abs(container.scroll_target_y - pending["target_y"]) > _STREAM_FOLLOW_TOLERANCE
+                ):
                     return
                 anchor = pending["anchor"]
                 if anchor is not None:
