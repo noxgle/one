@@ -69,6 +69,13 @@ class PresetDefinition:
     sandboxes: tuple[str, ...] = ()
     content_hash: str = ""
     mcp_servers: tuple[str, ...] | None = None
+    # ``builtin`` for packaged presets, ``user`` for files under the configured
+    # agent directory.  This is provenance only; it never grants authority.
+    origin: str = "user"
+
+    @property
+    def is_builtin(self) -> bool:
+        return self.origin == "builtin"
 
 
 def validate_preset_overrides(value: Any) -> dict[str, dict[str, Any]]:
@@ -197,27 +204,88 @@ def _files(root: Path) -> list[Path]:
     return out
 
 
+def _read_preset_file(path: Path) -> str:
+    try:
+        # Bound the actual read, not only a preceding stat which can race a
+        # replacement file.  Decode failures are preset errors, never leaked
+        # file contents or platform diagnostics.
+        with path.open("rb") as stream:
+            raw = stream.read(_MAX_FILE + 1)
+        if len(raw) > _MAX_FILE:
+            raise PresetError("preset file exceeds 256 KiB")
+        return raw.decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PresetError("cannot read preset file") from exc
+
+
 def discover_presets(agent_dir: str | None = None) -> dict[str, PresetDefinition]:
+    """Return every valid preset, keyed by stable ID.
+
+    Packaged presets are loaded first, then user presets.  A malformed user
+    definition is reported through :func:`preset_diagnostics` and skipped so it
+    cannot block unrelated valid presets.  A user file that collides with a
+    packaged ID is rejected explicitly (never silently shadowed) and the
+    packaged definition is retained.
+    """
     packaged = Path(__file__).parent.parent / "resources" / "presets"
-    roots = [packaged, Path(agent_dir or get_agent_dir()) / "presets"]
+    roots = [(packaged, "builtin"), (Path(agent_dir or get_agent_dir()) / "presets", "user")]
     found: dict[str, PresetDefinition] = {}
-    for root in roots:
+    # Diagnostics describe the current pass only; stale entries from an earlier
+    # discovery must not linger in UI/RPC output.
+    clear_preset_diagnostics()
+    for root, origin in roots:
         for path in _files(root):
             try:
-                # Bound the actual read, not only a preceding stat which can
-                # race a replacement file.  Decode failures are preset errors,
-                # never leaked file contents or platform diagnostics.
-                with path.open("rb") as stream:
-                    raw = stream.read(_MAX_FILE + 1)
-                if len(raw) > _MAX_FILE:
-                    raise PresetError("preset file exceeds 256 KiB")
-                content = raw.decode("utf-8")
-            except (OSError, UnicodeDecodeError) as exc:
-                raise PresetError("cannot read preset file") from exc
-            definition = parse_preset(content, str(path))
-            if path.stem != definition.id:
-                raise PresetError(f"preset filename must match id: {path.name}")
+                definition = parse_preset(_read_preset_file(path), str(path))
+                if path.stem != definition.id:
+                    raise PresetError(f"preset filename must match id: {path.name}")
+            except PresetError as exc:
+                if origin == "builtin":
+                    # A broken packaged preset is a packaging bug, not user data.
+                    raise
+                _record_preset_error(definition_id=path.stem, source=str(path), error=str(exc))
+                continue
             if definition.id in found:
+                if origin == "user" and found[definition.id].is_builtin:
+                    _record_preset_error(
+                        definition_id=definition.id,
+                        source=str(path),
+                        error=f"reserved preset id cannot be overridden: {definition.id}",
+                    )
+                    continue
+                if origin == "user":
+                    # Two user files claiming the same ID: report and skip the
+                    # later one so it cannot block unrelated presets.
+                    _record_preset_error(
+                        definition_id=definition.id,
+                        source=str(path),
+                        error=f"duplicate preset id: {definition.id}",
+                    )
+                    continue
                 raise PresetError(f"duplicate preset id: {definition.id}")
-            found[definition.id] = definition
+            found[definition.id] = replace(definition, origin=origin)
     return found
+
+
+# Per-discovery diagnostics are process-local and bounded.  They are advisory
+# metadata for UI/RPC; they never grant or remove capability.
+_PRESET_DIAGNOSTICS: list[dict[str, str]] = []
+_MAX_PRESET_DIAGNOSTICS = 64
+
+
+def _record_preset_error(*, definition_id: str, source: str, error: str) -> None:
+    _PRESET_DIAGNOSTICS.append({
+        "id": definition_id[:128],
+        "source": source[:512],
+        "error": error[:512],
+    })
+    del _PRESET_DIAGNOSTICS[:-_MAX_PRESET_DIAGNOSTICS]
+
+
+def preset_diagnostics() -> list[dict[str, str]]:
+    """Return bounded diagnostics from the most recent discovery pass."""
+    return list(_PRESET_DIAGNOSTICS)
+
+
+def clear_preset_diagnostics() -> None:
+    _PRESET_DIAGNOSTICS.clear()

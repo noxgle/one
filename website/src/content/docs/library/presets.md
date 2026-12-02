@@ -91,7 +91,9 @@ become accessible later, including after MCP refresh or reconnect, within those
 ceilings. Prefer explicit names when future access would be undesirable.
 
 `default`, `readonly`, and `explore` are packaged reserved IDs. User files may
-not replace any of these IDs; a collision makes preset discovery fail. Default retains the normal
+not replace any of these IDs. A user file whose ID collides with a packaged ID
+is rejected explicitly and reported as a discovery diagnostic; the packaged
+definition is retained and is never silently shadowed. Default retains the normal
 dynamic prompt, project guidance, skills, and current model settings. Readonly
 allows inspection, HTTP(S) GET via `web_connect`, evidence reads, completion,
 and cooperation-gated questions; it denies shell and editing tools at dispatch
@@ -133,6 +135,63 @@ use `{"type":"set_preset","id":"request-7","presetId":"readonly"}`
 `--system-prompt`. Subagents may request `preset`; explicit child model/tools win
 over configuration, while parent and CLI capability ceilings always intersect.
 Preset files are data, not templates.
+
+### Active preset vs. effective capabilities
+
+The active preset is only a *request*: its role, model, thinking, temperature,
+and tool/MCP selection. The runtime capabilities actually available are the
+intersection of the inherited ceiling (CLI and parent), the preset request, and
+any session restrictions. A preset can narrow authority but never widen it.
+`list_presets`/`preset_list` report each preset's `source` (`builtin` or `user`)
+and whether it is `current`; `set_preset` and `get_state` report the effective
+settings, the inherited `ceiling`, and the extension lifecycle.
+
+### Multiple user presets
+
+Any number of user presets may coexist under `$ONE_CODING_AGENT_DIR/presets/`
+(or the XDG agent directory). Each file is validated independently: a malformed
+definition is reported with its ID and source and skipped, so it does not block
+other valid presets. A user preset may define role instructions, model,
+thinking, temperature, tools, and MCP servers, subject to the same validation
+and inherited ceilings as built-in presets. A user preset named `my-readonly`
+is not equivalent to the reserved `readonly`; only the reserved ID carries the
+special Readonly contract.
+
+### Switching semantics and the transition reminder
+
+Switching is allowed only while the session is idle (not streaming, compacting,
+running a tool or Bash command, waiting on a question, or running a subagent).
+Each change is transactional: the candidate is resolved and validated, the
+effective capabilities are computed, the snapshot is persisted, and only then
+is the new state committed. A failure at any step leaves the previous state
+unchanged and emits no success event.
+
+After a committed change, the next request receives a bounded, system-level
+`# Active Preset Transition` section stating that the previous mode ended, the
+new preset is active, and the *effective* tools and inherited ceilings. Only the
+last transition is described, so repeated switching does not grow the prompt
+without bound. Editing or deleting the active preset file does not change a
+running session; the saved snapshot is authoritative until the preset is
+explicitly reapplied. If the active preset is deleted, the next activation
+fails with a clear error rather than silently falling back to another preset.
+
+### Extension lifecycle
+
+Extension state is tracked explicitly: `not_loaded`, `loaded`, `executed`,
+`shutdown`, `disabled_by_preset`, and `requires_clean_session`. Once extension
+code has executed, the state is sticky: disposing hooks cannot prove that side
+effects (processes, files, network) were undone. Activating `readonly` or
+`explore` after execution is therefore rejected with a clear reason; start a
+clean session with extensions disabled to use those presets safely. This is a
+truthful fail-closed contract, not a claim of process isolation.
+
+### Snapshots, resume, and fork
+
+Preset snapshots are versioned. Version 2 adds provenance (`origin`), the
+extension lifecycle, and the last transition; version 1 snapshots remain
+readable. Resume and fork restore the saved effective snapshot rather than
+re-reading a changed or deleted preset file, and migration never widens
+capabilities. Corrupt or contradictory snapshots are rejected fail-closed.
 
 ### Subagent metadata header
 
