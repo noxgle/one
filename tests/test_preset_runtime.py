@@ -76,12 +76,17 @@ def test_discovery_rejects_oversized_invalid_utf8_and_symlink_files(tmp_path: Pa
         from one.core.presets import discover_presets
         discover_presets(str(tmp_path))
     (presets / "outside.md").unlink()
+    # A malformed user file is isolated: it is reported and skipped rather than
+    # aborting discovery for every other preset.
+    from one.core.presets import clear_preset_diagnostics, discover_presets, preset_diagnostics
     (presets / "bad.md").write_bytes(b"\xff")
-    with pytest.raises(PresetError, match="cannot read"):
-        discover_presets(str(tmp_path))
+    clear_preset_diagnostics()
+    assert "bad" not in discover_presets(str(tmp_path))
+    assert any("cannot read" in item["error"] for item in preset_diagnostics())
     (presets / "bad.md").write_bytes(b"x" * (256 * 1024 + 1))
-    with pytest.raises(PresetError, match="exceeds"):
-        discover_presets(str(tmp_path))
+    clear_preset_diagnostics()
+    assert "bad" not in discover_presets(str(tmp_path))
+    assert any("exceeds" in item["error"] for item in preset_diagnostics())
 
 
 @pytest.mark.asyncio
@@ -369,7 +374,9 @@ async def test_rpc_set_preset_keeps_correlation_id_separate(tmp_path: Path, monk
 
     monkeypatch.setattr(builtins, "input", fake_input)
     await run_rpc_mode(_Host(session))
-    responses = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    # ``preset_changed`` is an additive event; correlate only response lines.
+    responses = [item for item in (json.loads(line) for line in capsys.readouterr().out.splitlines())
+                 if item.get("type") == "response"]
     assert [(item["id"], item["success"]) for item in responses] == [(42, True), ("corr", True), ("missing", False)]
     assert session.preset_id == "default"
 

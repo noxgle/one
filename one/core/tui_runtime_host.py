@@ -639,6 +639,10 @@ class TuiRuntimeHost:
             "presetName": str(getattr(session, "preset_name", "Default")),
             "presetModified": bool(getattr(session, "preset_modified", False)),
             "presetEffective": getattr(session, "preset_effective_settings", {}),
+            "presetSource": "builtin" if getattr(getattr(session, "_preset", None), "is_builtin", False) else "user",
+            "extensionLifecycle": str(getattr(session, "extension_lifecycle", "not_loaded")),
+            "extensionAvailability": str(getattr(session, "extension_availability", "not_loaded")),
+            "presetTransition": getattr(session, "_preset_transition", None),
             "streaming": bool(session.is_streaming),
             "compacting": bool(getattr(session, "is_compacting", False)),
             "bashOutput": bool(session.settings_manager.get_bash_show_output()),
@@ -1444,10 +1448,13 @@ class TuiRuntimeHost:
         if operation == "skills":
             return self._json(session.resource_loader.get_skills())
         if operation == "preset_list":
-            from one.core.presets import discover_presets, preset_model_details
+            from one.core.presets import discover_presets, preset_diagnostics, preset_model_details
             presets = discover_presets(getattr(session.resource_loader, "agent_dir", None))
             return {"presets": [{"id": p.id, "name": p.name, "description": p.description or "",
-                                 **preset_model_details(p, session.settings_manager)} for p in presets.values()]}
+                                 "source": "builtin" if p.is_builtin else "user",
+                                 "current": p.id == session.preset_id,
+                                 **preset_model_details(p, session.settings_manager)} for p in presets.values()],
+                    "diagnostics": preset_diagnostics()}
         if operation == "set_preset":
             session.activate_preset(str(payload["id"]), getattr(session.resource_loader, "agent_dir", None))
             return self._snapshot()

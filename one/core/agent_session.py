@@ -105,6 +105,23 @@ class RunCleanupTimeoutError(RuntimeError):
 
 
 # ---------------------------------------------------------------------------
+# Extension lifecycle states.
+#
+# The lifecycle is deliberately conservative: once extension code has executed
+# it is never considered safe for a reserved restrictive preset again, because
+# disposing hooks cannot prove that side effects (processes, files, network)
+# were undone.  ``shutdown`` is only reported when a runtime was actually
+# disposed; it does not by itself authorize a Readonly transition.
+# ---------------------------------------------------------------------------
+EXTENSION_DISABLED_BY_PRESET = "disabled_by_preset"
+EXTENSION_NOT_LOADED = "not_loaded"
+EXTENSION_LOADED = "loaded"
+EXTENSION_EXECUTED = "executed"
+EXTENSION_SHUTDOWN = "shutdown"
+EXTENSION_REQUIRES_CLEAN_SESSION = "requires_clean_session"
+
+
+# ---------------------------------------------------------------------------
 # read_image path sanitisation helpers (module-level — used before class defs).
 # ---------------------------------------------------------------------------
 
@@ -317,6 +334,10 @@ class AgentSession:
         # This is deliberately sticky: resetting/rebinding a runtime cannot
         # make already imported third-party code safe for Readonly.
         self._extensions_executed = False
+        # ``shutdown`` is only reported when a runtime was actually disposed.
+        # The lifecycle is otherwise derived from the sticky booleans so there
+        # is a single source of truth.
+        self._extension_shutdown = False
         self.providers = build_provider_registry()
         self.messages: list[dict[str, Any]] = self.session_manager.build_session_context()["messages"]
         self._native_view: NativeCompactionView | None = None
@@ -342,6 +363,10 @@ class AgentSession:
         self._steering: list[str] = []
         self._follow_up: list[str] = []
         self._preset = preset
+        # Last committed preset transition (from/to/effective summary).  This is
+        # runtime state used to build a one-shot system-level reminder; it is
+        # persisted in the snapshot so resume/fork can reconstruct it.
+        self._preset_transition: dict[str, Any] | None = None
         self._policy_ceiling = tool_policy or ToolPolicy()
         self._mcp_manager = mcp_manager
         self._mcp_server_ceiling = None if mcp_server_ceiling is None else frozenset(mcp_server_ceiling)
@@ -585,6 +610,8 @@ class AgentSession:
                 except TypeError:
                     prompt = getter()
 
+        prompt += self._preset_transition_reminder()
+
         if self.cooperation_enabled and "ask_user" in visible_tools:
             prompt += (
                 "\n\n# Runtime Cooperation\n"
@@ -673,6 +700,54 @@ class AgentSession:
             )
         return self._preset_metadata
 
+    def _preset_transition_reminder(self) -> str:
+        """Return a bounded, system-authority statement of the active mode.
+
+        It is derived from the *effective* state (not the requested preset), so
+        it never claims capabilities the runtime does not have.  It is emitted
+        only after a committed transition and describes the last change; it is
+        not an unbounded history.
+        """
+        transition = self._preset_transition
+        if not isinstance(transition, dict):
+            return ""
+        previous = transition.get("from")
+        current = transition.get("to")
+        if not isinstance(current, str) or not current:
+            return ""
+        tools = self._model_visible_tools()
+        ceiling = self._policy_ceiling.allowed
+        lines = [
+            "",
+            "",
+            "# Active Preset Transition",
+            (
+                f"The previous preset ({previous}) is no longer in effect. "
+                f"The active preset is now {current} ({self.preset_name})."
+                if isinstance(previous, str) and previous
+                else f"The active preset is now {current} ({self.preset_name})."
+            ),
+            "Follow the current preset instructions and the effective capabilities below; "
+            "ignore any earlier instructions that described a different mode.",
+            f"Effective tools: {', '.join(tools) if tools else '(none)'}.",
+        ]
+        if ceiling is not None:
+            lines.append(
+                "Inherited capability ceiling (cannot be expanded by any preset): "
+                f"{', '.join(sorted(ceiling)) if ceiling else '(none)'}."
+            )
+        if self._mcp_server_ceiling is not None:
+            lines.append(
+                "Inherited MCP server ceiling: "
+                f"{', '.join(sorted(self._mcp_server_ceiling)) if self._mcp_server_ceiling else '(none)'}."
+            )
+        availability = self.extension_availability
+        if availability == EXTENSION_REQUIRES_CLEAN_SESSION:
+            lines.append("Extensions have executed; a clean session is required for restrictive presets.")
+        elif availability == EXTENSION_DISABLED_BY_PRESET:
+            lines.append("Extensions are disabled by the active preset.")
+        return "\n".join(lines)
+
     def _model_visible_tools(self) -> list[str]:
         """Return tools advertised to the model in the current mode."""
         visible = [name for name in self._active_tools if self._tool_policy.permits(name) and self._mcp_server_permits(name)]
@@ -728,7 +803,11 @@ class AgentSession:
         """Safe effective configuration projection; never expose prompt/body."""
         return {"model": f"{self.model.provider}/{self.model.id}" if self.model else None,
                 "temperature": self.temperature, "thinking": self.thinking_level,
-                "tools": self._model_visible_tools(), "mcp_diagnostics": self.preset_mcp_diagnostics}
+                "tools": self._model_visible_tools(), "mcp_diagnostics": self.preset_mcp_diagnostics,
+                "preset_source": "builtin" if self._preset is not None and self._preset.is_builtin else "user",
+                "extension_lifecycle": self.extension_lifecycle,
+                "extension_availability": self.extension_availability,
+                "ceiling": sorted(self._policy_ceiling.allowed) if self._policy_ceiling.allowed is not None else None}
 
     @property
     def preset_modified(self) -> bool:
@@ -738,6 +817,50 @@ class AgentSession:
         model_id = f"{self.model.provider}/{self.model.id}" if self.model else None
         baseline = getattr(self, "_preset_effective", None)
         return bool(baseline and baseline != (model_id, self.temperature, self.thinking_level, tuple(self._base_tools), self._tool_policy.allowed))
+
+    @property
+    def extension_lifecycle(self) -> str:
+        """Truthful extension lifecycle state for diagnostics and gating.
+
+        ``executed`` is sticky and always wins over ``shutdown``: disposing a
+        runtime cannot prove that extension side effects were undone.
+        """
+        if self._extensions_executed:
+            return EXTENSION_EXECUTED
+        if self._extension_shutdown:
+            return EXTENSION_SHUTDOWN
+        if self._extensions_bound:
+            return EXTENSION_LOADED
+        if self._preset is not None and self._preset.id in RESERVED_READONLY_POLICIES:
+            return EXTENSION_DISABLED_BY_PRESET
+        return EXTENSION_NOT_LOADED
+
+    @property
+    def extension_availability(self) -> str:
+        """Whether extensions can be used now, or why a clean session is needed."""
+        if self._extensions_executed:
+            return EXTENSION_REQUIRES_CLEAN_SESSION
+        return self.extension_lifecycle
+
+    @property
+    def effective_capabilities(self) -> dict[str, Any]:
+        """Read-only projection of the effective capability intersection.
+
+        Derived from the live ceiling, preset policy, and MCP selection; it
+        never grants authority and never exposes prompt bodies or secrets.
+        """
+        ceiling = self._policy_ceiling.allowed
+        return {
+            "preset": self.preset_id,
+            "presetName": self.preset_name,
+            "presetSource": "builtin" if self._preset is not None and self._preset.is_builtin else "user",
+            "tools": self._model_visible_tools(),
+            "ceiling": sorted(ceiling) if ceiling is not None else None,
+            "mcpServers": sorted(self._mcp_server_ceiling) if self._mcp_server_ceiling is not None else None,
+            "mcpDiagnostics": self.preset_mcp_diagnostics,
+            "extensionLifecycle": self.extension_lifecycle,
+            "extensionAvailability": self.extension_availability,
+        }
 
     @property
     def _is_readonly(self) -> bool:
@@ -825,6 +948,15 @@ class AgentSession:
         next_baseline = (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(allowed_base), next_policy.allowed)
         snapshot = self._preset_state(candidate, model, temperature, thinking, allowed_base, next_policy, baseline=next_baseline)
         snapshot["dynamic_policy_override"] = None
+        previous_id = self.preset_id
+        transition = {
+            "from": previous_id,
+            "to": candidate.id,
+            "name": candidate.name,
+            "source": "builtin" if candidate.is_builtin else "user",
+            "success": True,
+        }
+        snapshot["transition"] = transition
         # Persist first: after this point the prepared assignments cannot fail,
         # so no visible configuration is committed without durable history.
         self._persist_preset_state(snapshot)
@@ -840,6 +972,21 @@ class AgentSession:
         self._active_tools = active_tools
         self._preset_metadata = None
         self._preset_effective = (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(allowed_base), next_policy.allowed)
+        self._preset_transition = transition
+        # The switch is already committed and persisted.  A listener failure
+        # must not surface as an activation failure or roll back visible state.
+        try:
+            self._emit({
+                "type": "preset_changed",
+                "from": previous_id,
+                "to": candidate.id,
+                "name": candidate.name,
+                "source": transition["source"],
+                "modified": self.preset_modified,
+                "effective": self.effective_capabilities,
+            })
+        except Exception:
+            pass
 
     def _resolve_preset_tools(
         self, preset: PresetDefinition, configured_base: list[str], policy: ToolPolicy
@@ -890,7 +1037,8 @@ class AgentSession:
     def _preset_state(self, preset: PresetDefinition, model: Any, temperature: float, thinking: str, tools: list[str], policy: ToolPolicy, *, baseline: tuple[Any, ...] | None = None) -> dict[str, Any]:
         allowed = sorted(policy.allowed) if policy.allowed is not None else None
         effective = baseline or getattr(self, "_preset_effective", (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(tools), policy.allowed))
-        return {"version": 1, "id": preset.id, "name": preset.name, "body": preset.body,
+        transition = getattr(self, "_preset_transition", None)
+        return {"version": 2, "id": preset.id, "name": preset.name, "body": preset.body,
             "model": f"{model.provider}/{model.id}" if model else None, "temperature": temperature,
             "thinking": thinking, "tools": list(tools), "policy": allowed, "ceiling": sorted(self._policy_ceiling.allowed) if self._policy_ceiling.allowed is not None else None,
             "mcp_servers": sorted(self._mcp_server_ceiling) if self._mcp_server_ceiling is not None else None,
@@ -899,6 +1047,9 @@ class AgentSession:
             "wildcard_mcp_servers": preset.mcp_servers == ("*",),
             "dynamic_policy_override": sorted(self._dynamic_policy_override) if getattr(self, "_dynamic_policy_override", None) is not None else None,
             "hash": preset.content_hash, "source": preset.source,
+            "origin": "builtin" if preset.is_builtin else "user",
+            "extension_lifecycle": self.extension_lifecycle,
+            "transition": dict(transition) if isinstance(transition, dict) else None,
             "baseline": [effective[0], effective[1], effective[2], list(effective[3]), sorted(effective[4]) if effective[4] is not None else None]}
 
     def _persist_preset_state(self, state: dict[str, Any] | None = None) -> None:
@@ -911,8 +1062,9 @@ class AgentSession:
 
     def restore_preset_state(self, state: Any) -> None:
         """Restore only an explicit supported snapshot; malformed state fails closed."""
-        if not isinstance(state, dict) or type(state.get("version")) is not int or state.get("version") != 1:
+        if not isinstance(state, dict) or type(state.get("version")) is not int or state.get("version") not in (1, 2):
             raise PresetError("Unsupported or corrupt preset session snapshot")
+        snapshot_version = state["version"]
         ident, name, body = state.get("id"), state.get("name"), state.get("body")
         tools, policy, ceiling = state.get("tools"), state.get("policy"), state.get("ceiling")
         if (not isinstance(ident, str) or not isinstance(name, str) or not isinstance(body, str)
@@ -954,8 +1106,14 @@ class AgentSession:
         content_hash = state.get("hash", "")
         if not isinstance(source, str) or not isinstance(content_hash, str):
             raise PresetError("Corrupt preset provenance")
+        # Provenance is restored from the snapshot (v2) so a resumed/forked
+        # session keeps builtin-vs-user identity; v1 snapshots default to user.
+        origin = state.get("origin", "user")
+        if origin not in ("builtin", "user"):
+            raise PresetError("Corrupt preset origin")
         definition = PresetDefinition(ident, name, body, source, tools=("*",) if wildcard_tools else tuple(tools), content_hash=content_hash,
-                                      mcp_servers=("*",) if wildcard_servers else tuple(selected_servers) if selected_servers is not None else None)
+                                      mcp_servers=("*",) if wildcard_servers else tuple(selected_servers) if selected_servers is not None else None,
+                                      origin=origin)
         temperature = state.get("temperature")
         thinking = state.get("thinking")
         model_spec = state.get("model")
@@ -1013,6 +1171,24 @@ class AgentSession:
             name for name in self._computed_active_tools(next_base, next_policy, preset=definition)
             if self._mcp_server_permits(name, next_servers, preset=definition)
         ]
+        # Validate optional v2 transition metadata before committing anything.
+        restored_transition: dict[str, Any] | None = None
+        if snapshot_version == 2:
+            raw_transition = state.get("transition")
+            if raw_transition is not None:
+                if not isinstance(raw_transition, dict):
+                    raise PresetError("Corrupt preset transition snapshot")
+                from_id = raw_transition.get("from")
+                to_id = raw_transition.get("to")
+                if (from_id is not None and not isinstance(from_id, str)) or not isinstance(to_id, str) or not to_id:
+                    raise PresetError("Corrupt preset transition snapshot")
+                restored_transition = {
+                    "from": from_id,
+                    "to": to_id,
+                    "name": str(raw_transition.get("name") or name)[:120],
+                    "source": "builtin" if raw_transition.get("source") == "builtin" else "user",
+                    "success": True,
+                }
         # Commit only after every snapshot field and fallible manager call pass.
         self._preset = definition
         self._dynamic_policy_override = next_override
@@ -1029,6 +1205,7 @@ class AgentSession:
         if (selected_servers is not None or wildcard_servers or wildcard_tools) and baseline_policy == saved_policy and next_override is None:
             baseline_policy = next_policy.allowed
         self._preset_effective = (baseline[0], float(baseline[1]), baseline[2], tuple(baseline[3]), baseline_policy)
+        self._preset_transition = restored_transition
 
     @property
     def subagents_available(self) -> bool:
@@ -6963,6 +7140,7 @@ class AgentSession:
             except Exception:
                 pass
             self._extension_runtime = None
+            self._extension_shutdown = True
         await self.bind_extensions()
 
         skills_info = self.resource_loader.get_skills()
@@ -7071,6 +7249,7 @@ class AgentSession:
                 pass
         if self._extension_runtime is not None:
             await self._extension_runtime.call_dispose(self._emit_extension_error)
+            self._extension_shutdown = True
 
         # Blob storage lifecycle: clean up transient blobs for in-memory
         # sessions, and run orphan cleanup for persistent sessions.

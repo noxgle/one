@@ -10,6 +10,21 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Preset switching hardening** — preset changes now separate the active
+  preset from the immutable capability ceiling and the runtime capabilities
+  actually available. After a committed switch the next request receives a
+  bounded, system-level `# Active Preset Transition` reminder describing the
+  effective tools and inherited ceilings, so stale instructions from a previous
+  mode do not linger. Extension state is tracked explicitly (`not_loaded`,
+  `loaded`, `executed`, `shutdown`, `disabled_by_preset`,
+  `requires_clean_session`); once extension code has executed, activating
+  `readonly`/`explore` fails closed with a clear reason. User preset discovery
+  now isolates malformed files (reported with ID and source, other presets keep
+  working) and rejects reserved-ID collisions explicitly instead of aborting or
+  shadowing. Preset snapshots are versioned (v2 adds provenance, lifecycle, and
+  the last transition; v1 remains readable), and `list_presets`/`preset_list`
+  report builtin-vs-user `source`, the active preset, and discovery diagnostics.
+
 - **Scrollable transcript window with on-demand history paging** — the TUI now
   bounds the active transcript to `tui.transcriptBufferLines` logical lines
   (default `500`, range 1–10000) instead of relying on a message count. The

@@ -240,10 +240,13 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                     )
                 )
             elif ctype == "list_presets":
-                from one.core.presets import discover_presets, preset_model_details
+                from one.core.presets import discover_presets, preset_diagnostics, preset_model_details
                 presets = discover_presets(getattr(session.resource_loader, "agent_dir", None))
-                output(success(cid, ctype, {"presets": [{"id": p.id, "name": p.name, "description": p.description or "", "current": p.id == session.preset_id,
-                                                       **preset_model_details(p, session.settings_manager)} for p in presets.values()]}))
+                output(success(cid, ctype, {"presets": [{"id": p.id, "name": p.name, "description": p.description or "",
+                                                         "source": "builtin" if p.is_builtin else "user",
+                                                         "current": p.id == session.preset_id,
+                                                       **preset_model_details(p, session.settings_manager)} for p in presets.values()],
+                                            "diagnostics": preset_diagnostics()}))
             elif ctype == "set_preset":
                 # ``id`` is the RPC correlation key.  Keep the selected preset
                 # separate so numeric/string request ids cannot select it.
@@ -251,7 +254,10 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 if not isinstance(ident, str) or not ident:
                     raise ValueError("presetId (or preset) is required")
                 session.activate_preset(ident, getattr(session.resource_loader, "agent_dir", None))
-                output(success(cid, ctype, {"id": session.preset_id, "name": session.preset_name, "modified": session.preset_modified, "effective": session.preset_effective_settings}))
+                output(success(cid, ctype, {"id": session.preset_id, "name": session.preset_name,
+                                            "modified": session.preset_modified,
+                                            "effective": session.preset_effective_settings,
+                                            "transition": getattr(session, "_preset_transition", None)}))
             elif ctype == "set_model":
                 model = session.model_registry.find(cmd.get("provider"), cmd.get("modelId"))
                 if not model:
