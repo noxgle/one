@@ -85,7 +85,7 @@ accept additional keys beyond this inventory.
   "image": { "autoResize": true, "blockImages": false },
   "sessionDir": null,
   "theme": "hacker",
-  "tui": { "infoPanel": "top", "manualBashMode": "strict", "toolResultPreviewLines": 100 },
+  "tui": { "infoPanel": "top", "manualBashMode": "strict", "toolResultPreviewLines": 100, "transcriptBufferLines": 500 },
   "defaultMode": "tui",
   "quietStartup": false,
   "steeringMode": "interrupt",
@@ -163,7 +163,7 @@ An explicit `enabled: 0` disables generic retries.
 **Sessions** — `sessionDir` (string|null) — session directory.
 
 **UI / TUI** — `theme` (default `hacker`), `tui.{infoPanel: top|sidebar,
-manualBashMode, toolResultPreviewLines}`, `defaultMode` (`tui`),
+manualBashMode, toolResultPreviewLines, transcriptBufferLines}`, `defaultMode` (`tui`),
 `quietStartup`, `steeringMode` (`interrupt`), `followUpMode` (`queue`),
 `transport` (`http`).
 

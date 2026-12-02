@@ -64,6 +64,36 @@ def test_completed_assistant_pages_are_full_bounded_and_epoch_bound(tmp_path: Pa
         host.assistant_page(ref, 0, 96, 20, host._epoch + 1)
 
 
+def test_history_page_returns_bounded_older_messages_epoch_bound(tmp_path: Path) -> None:
+    """Older-history paging returns newest-first bounded pages and is epoch-bound."""
+    session = _mk_session(tmp_path)
+    for index in range(250):
+        session.messages.append({"role": "user", "content": f"message-{index}"})
+
+    class Owner:
+        def __init__(self, value):
+            self.session = value
+
+    host = TuiRuntimeHost(Owner(session), None)
+    first = host.history_page(None, 100, host._epoch)
+    assert first["total"] == 250
+    assert len(first["rows"]) == 100
+    # Newest-first: the first row is the newest message.
+    assert first["rows"][0]["content"] == "message-249"
+    assert first["hasMore"] is True
+    assert isinstance(first["nextBefore"], int)
+    second = host.history_page(first["nextBefore"], 100, host._epoch)
+    assert second["rows"][0]["content"] == "message-149"
+    third = host.history_page(second["nextBefore"], 100, host._epoch)
+    assert third["rows"][0]["content"] == "message-49"
+    assert third["hasMore"] is False
+    assert third["nextBefore"] is None
+    with pytest.raises(ValueError):
+        host.history_page(None, 100, host._epoch + 1)
+    with pytest.raises(ValueError):
+        host.history_page(None, 0, host._epoch)
+
+
 @pytest.mark.asyncio
 async def test_real_worker_faked_finish_100kb_1200lines_pages_reflow_and_restore(tmp_path: Path) -> None:
     """A native finish travels through the worker, facade, view and real pager."""
@@ -1305,3 +1335,42 @@ async def test_approval_fifo_unchanged(tmp_path: Path) -> None:
         assert app._approval_pending["id"] == "a-0"
         assert app._approval_waiters[1]["id"] == "a-1"
         assert app._approval_waiters[2]["id"] == "a-2"
+
+
+@pytest.mark.asyncio
+async def test_snapshot_oldest_index_prevents_duplicate_first_history_page(tmp_path: Path) -> None:
+    """The snapshot's oldestIndex seeds the first older-history page.
+
+    Without it, the first page would re-send the newest messages already shown
+    in the snapshot (duplicating them in the transcript).
+    """
+    from one.core.agent_runtime_facade import AgentRuntimeFacade
+    from one.core.threaded_agent_runtime import RuntimeBootstrapSpec
+    from one.modes.tui_mode import TuiSessionView
+    from tests.support.tui import _mk_app_session
+
+    async def factory(_spec):
+        session = _mk_app_session(tmp_path)
+        for index in range(600):
+            session.messages.append({"role": "user", "content": f"msg-{index}"})
+        return TuiRuntimeHost(SimpleNamespace(session=session, dispose=session.dispose), None)
+
+    facade = AgentRuntimeFacade(
+        RuntimeBootstrapSpec(cwd=str(tmp_path), agent_dir=str(tmp_path / "agent")),
+        factory,
+        command_allowlist=TUI_COMMANDS,
+    )
+    await facade.start()
+    try:
+        view = TuiSessionView(facade)
+        await view.refresh()
+        assert len(view.messages) == 500
+        assert view.messages[0]["content"] == "msg-100"
+        assert view.snapshot["oldestIndex"] == 100
+        page = await view.history_page(view.snapshot["oldestIndex"], 100)
+        shown = {m["content"] for m in view.messages}
+        assert not [r for r in page["rows"] if r["content"] in shown]
+        assert page["rows"][0]["content"] == "msg-99"
+    finally:
+        await facade.close()
+        facade.finalize()

@@ -554,6 +554,8 @@ class TuiRuntimeHost:
             return self.evidence_page(payload["evidence_id"], payload["offset"], payload["epoch"])
         if command == "assistant_page" and set(payload) == {"ref", "offset", "limit", "width", "epoch"}:
             return self.assistant_page(**payload)
+        if command == "history_page" and set(payload) == {"before", "limit", "epoch"}:
+            return self.history_page(**payload)
         if command == "answer_question" and set(payload) == {"question_id", "answer", "epoch"}:
             return await self.answer_question(**payload)
         if command == "approval_resolve" and set(payload) == {"approval_id", "approved", "reason", "epoch"}:
@@ -690,6 +692,9 @@ class TuiRuntimeHost:
             ) if session.is_streaming else "idle",
             "mcpEnabled": self._mcp is not None,
             "toolResultPreviewLines": session.settings_manager.get_tui_tool_result_preview_lines(),
+            "transcriptBufferLines": getattr(
+                session.settings_manager, "get_tui_transcript_buffer_lines", lambda: 500
+            )(),
             "plan": safe_plan_items,
             "planText": _bounded_snapshot_text(plan) if isinstance(plan, str) else "",
             "planPresent": plan is not None,
@@ -729,7 +734,13 @@ class TuiRuntimeHost:
         # Keep the existing 500 logical-entry viewport while enforcing a total
         # transport budget.  This is an initial/resync projection only; normal
         # streaming must arrive as incremental events.
-        source = self._session().messages[-500:]
+        all_messages = self._session().messages
+        source_start = max(0, len(all_messages) - 500)
+        source = all_messages[source_start:]
+        # Durable index of the oldest message included in this snapshot.  The
+        # TUI uses it as the exclusive upper bound for the first older-history
+        # page so paging never re-sends messages already shown.
+        oldest_index = source_start
         used = 0
         # Prefer the latest history when the bounded resync cannot include all
         # of the 500-entry viewport.
@@ -820,6 +831,7 @@ class TuiRuntimeHost:
             "epoch": self._epoch,
             "sidebar": sidebar,
             "messages": messages,
+            "oldestIndex": oldest_index,
             "models": {"count": model_count, "paged": True},
             "monitor": monitor_snapshot,
             "mcp": mcp_status,
@@ -1016,6 +1028,94 @@ class TuiRuntimeHost:
         chunk, next_offset, total = _utf8_page(text, offset)
         return self._json({"epoch": self._epoch, "available": True, "text": chunk, "offset": offset,
                            "nextOffset": next_offset, "totalChars": total})
+
+    def history_page(self, before: Any, limit: Any, epoch: Any) -> dict[str, Any]:
+        """Return a bounded page of older conversation messages for the TUI.
+
+        ``before`` is an exclusive upper bound on the durable message index
+        (``None`` means "the newest messages").  Pages are returned newest-first
+        so the caller can prepend them above the active window.  Only display
+        projections are returned; raw tool envelopes are reduced to their
+        visible text plus a durable evidence identity.
+        """
+        if epoch != self._epoch:
+            raise ValueError("stale or invalid history request")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+            raise ValueError("invalid history page limit")
+        messages = self._session().messages
+        total = len(messages)
+        end = total if before is None else before
+        if not isinstance(end, int) or isinstance(end, bool) or end < 0:
+            raise ValueError("invalid history page offset")
+        end = min(end, total)
+        start = max(0, end - limit)
+        rows: list[dict[str, Any]] = []
+        used = 0
+        index = end - 1
+        while index >= start:
+            message = messages[index]
+            row = self._history_row(message)
+            if row is not None:
+                row_size = len(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                if used + row_size > _SNAPSHOT_MESSAGES_MAX_BYTES:
+                    break
+                rows.append(row)
+                used += row_size
+            index -= 1
+        next_before = index + 1 if index + 1 > 0 else None
+        return self._json({
+            "epoch": self._epoch,
+            "rows": rows,
+            "before": end,
+            "nextBefore": next_before,
+            "hasMore": next_before is not None,
+            "total": total,
+        }, maximum=_SNAPSHOT_MESSAGES_MAX_BYTES + 64 * 1024)
+
+    def _history_row(self, message: dict[str, Any]) -> dict[str, Any] | None:
+        """Project one durable message into the same shape as a snapshot row."""
+        role = message.get("role")
+        if role not in {"user", "assistant", "toolResult", "custom", "bashExecution"}:
+            return None
+        content = message.get("content", "")
+        if isinstance(content, list):
+            content = "".join(
+                str(p.get("text", "")) for p in content if isinstance(p, dict) and p.get("type") == "text"
+            )
+        original_content = content
+        tool_result: dict[str, Any] = {}
+        if role == "toolResult":
+            try:
+                tool_result = json.loads(str(original_content))
+            except (TypeError, ValueError):
+                pass
+        encoded = str(content).encode("utf-8")
+        if len(encoded) > _SNAPSHOT_ENTRY_MAX_BYTES:
+            content = encoded[:_SNAPSHOT_ENTRY_MAX_BYTES].decode("utf-8", "ignore") + "\n<truncated>"
+        row: dict[str, Any] = {"role": str(role), "content": str(content)}
+        if role == "assistant" and _is_paged_assistant(message):
+            ref = self._completed_ref(message)
+            if ref is not None:
+                row["completedRef"] = ref
+        if role == "toolResult":
+            if isinstance(tool_result, dict):
+                evidence_id = tool_result.get("evidenceId")
+                if isinstance(evidence_id, str) and evidence_id:
+                    row["evidenceId"] = evidence_id[:256]
+                if tool_result.get("evidenceUnavailable"):
+                    row["evidenceUnavailable"] = True
+        if role == "bashExecution":
+            row.update({
+                "command": _bounded_snapshot_text(message.get("command")),
+                "output": _bounded_snapshot_text(message.get("output")),
+                "exitCode": message.get("exitCode") if isinstance(message.get("exitCode"), int) else None,
+                "timedOut": bool(message.get("timedOut")),
+                "cancelled": bool(message.get("cancelled")),
+                "truncated": bool(message.get("truncated")),
+            })
+        elif role == "assistant" and message.get("stopReason") == "abort":
+            row["stopReason"] = "abort"
+        return row
 
     def _completed_ref(self, message: dict[str, Any]) -> str | None:
         """Make an opaque, session-bound reference for one persisted assistant message."""
@@ -1953,6 +2053,7 @@ TUI_COMMANDS = frozenset(
         "models_page",
         "evidence_page",
         "assistant_page",
+        "history_page",
         "answer_question",
         "approval_resolve",
         "switch_session",

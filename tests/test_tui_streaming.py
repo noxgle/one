@@ -2302,10 +2302,14 @@ async def test_tui_trim_rebases_live_block_and_discard_survives(tmp_path: Path):
 
 
 @pytest.mark.asyncio
-async def test_tui_trim_eats_whole_live_block_no_corruption(tmp_path: Path):
-    """When a trim consumes the entire live assistant block, live
-    bookkeeping must be invalidated (idx=-1) so subsequent deltas start
-    fresh instead of splicing at a stale absolute index."""
+async def test_tui_trim_protects_live_block_no_corruption(tmp_path: Path):
+    """The viewport budget must never truncate the live streamed message.
+
+    Older history is dropped from the front, but the currently streaming
+    assistant block is retained even when it alone exceeds the budget.  The
+    window may therefore exceed the budget by the live block, but the live
+    block must stay coherent and subsequent deltas must not corrupt it.
+    """
     from one.modes.tui_mode import _OneTextualApp
 
     session = _mk_app_session(tmp_path)
@@ -2328,7 +2332,6 @@ async def test_tui_trim_eats_whole_live_block_no_corruption(tmp_path: Path):
         app._flush_pending_assistant_deltas()
         assert app._assistant_has_live_delta is True
         live_start = app._assistant_live_start_idx
-        live_count = app._assistant_live_line_count
         assert live_start >= 0
 
         # 2. Fill the stream with 520 *more* lines so that when trimmed,
@@ -2336,9 +2339,8 @@ async def test_tui_trim_eats_whole_live_block_no_corruption(tmp_path: Path):
         for i in range(520):
             app._stream_lines.append(f"pad-{i}")
 
-        # 3. Append one more delta to trigger _trim_stream — this is the
-        #    moment the trim must invalidate the live block that was
-        #    pushed off the end by the new lines.
+        # 3. Append one more delta to trigger _trim_stream — the live block
+        #    must be preserved rather than trimmed away.
         session._emit(
             {
                 "type": "message_update",
@@ -2348,9 +2350,9 @@ async def test_tui_trim_eats_whole_live_block_no_corruption(tmp_path: Path):
         await pilot.pause()
         app._flush_pending_assistant_deltas()
 
-        # The trim should have invalidated the live block because the
-        # entire block was pushed beyond the 500-line window.
-        # Regardless of exact state, the next delta must not crash.
+        # The live block is protected: its bookkeeping stays valid and the
+        # next delta must not crash or duplicate the block.
+        assert app._assistant_live_start_idx >= 0
         session._emit(
             {
                 "type": "message_update",
@@ -2362,7 +2364,9 @@ async def test_tui_trim_eats_whole_live_block_no_corruption(tmp_path: Path):
 
         # Verify the stream is coherent — no duplicate blocks, no crashes.
         stream = "\n".join(app._stream_lines)
-        assert len(app._stream_lines) <= 500 + 10  # small headroom
+        # The window may exceed the budget only by the protected live block.
+        assert len(app._stream_lines) <= 500 + 30
+        assert "short live block after trim fresh start ok" in stream
         # The stream should be non-empty and contain recent content.
         assert len(app._stream_lines) > 0
         # No crash means we're fine — just ensure subsequent writes work.
@@ -2543,3 +2547,146 @@ async def test_legacy_agent_history_remains_visible_before_refresh_load(tmp_path
         assert "Tool: ○ read" in str(content.content)
         await pilot.pause()
         assert "Tool: ✓ read" in str(content.content)
+
+
+@pytest.mark.asyncio
+async def test_transcript_buffer_lines_setting_bounds_window(tmp_path: Path) -> None:
+    """tui.transcriptBufferLines bounds the active window without losing history."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path, settings_override={"tui": {"transcriptBufferLines": 50}})
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app._transcript_buffer_lines() == 50
+        for index in range(200):
+            app._write(f"line-{index}", render=False)
+        app._trim_stream(render=False)
+        assert len(app._stream_lines) == 50
+        assert app._stream_lines[-1] == "line-199"
+        assert app._stream_lines[0] == "line-150"
+
+
+@pytest.mark.asyncio
+async def test_transcript_buffer_lines_defaults_to_500(tmp_path: Path) -> None:
+    from one.modes.tui_mode import MAX_RENDERED_LINES, _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert app._transcript_buffer_lines() == MAX_RENDERED_LINES == 500
+
+
+@pytest.mark.asyncio
+async def test_prepend_history_rows_keeps_existing_lines_and_rebases(tmp_path: Path) -> None:
+    """Prepending older rows keeps the existing window and shifts link indexes."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._write("existing-0", render=False)
+        app._write("existing-1", render=False)
+        app._sync_stream_line_ids()
+        old_ids = list(app._stream_line_ids)
+        app._agent_links_by_line = {1: (99,)}
+        app._prepend_history_rows([
+            {"role": "user", "content": "older-newest"},
+            {"role": "user", "content": "older-oldest"},
+        ])
+        await pilot.pause()
+        text = "\n".join(app._stream_lines)
+        # Older rows appear above the existing window, oldest first.
+        assert text.index("older-oldest") < text.index("older-newest") < text.index("existing-0")
+        # Existing stable IDs are preserved (not remounted).
+        assert old_ids[0] in app._stream_line_ids
+        # Link indexes are rebased by the number of inserted lines.
+        shift = len(app._stream_lines) - 2
+        assert 1 + shift in app._agent_links_by_line
+
+
+@pytest.mark.asyncio
+async def test_diagnostics_snapshot_is_metadata_only(tmp_path: Path) -> None:
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._diagnostics.note_token()
+        app._diagnostics.note_token()
+        app._diagnostics.note_render_frame(5.0)
+        snap = app._diagnostics.snapshot()
+        assert snap["tokenCount"] == 2
+        assert "renderFrame" in snap
+        # No transcript text or payload fields leak into the report.
+        blob = json.dumps(snap)
+        assert "content" not in blob
+        assert "delta" not in blob
+
+
+@pytest.mark.asyncio
+async def test_prepend_history_rows_isolates_link_maps(tmp_path: Path) -> None:
+    """Rendering a history page must not corrupt existing link/virtual maps.
+
+    The temp-buffer render used to write evidence links and completed virtuals
+    into the shared maps using temp-buffer line indexes, leaving dangling
+    references.  After the fix, page links point at real window line IDs and
+    pre-existing links are preserved.
+    """
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._write("existing-0", render=False)
+        app._sync_stream_line_ids()
+        existing_id = app._stream_line_ids[0]
+        app._next_evidence_link_token += 1
+        token = app._next_evidence_link_token
+        app._evidence_link_tokens[token] = (app._monitor_generation, "old-ev", 0, 0)
+        app._evidence_link_line_ids[token] = existing_id
+        app._evidence_tokens_by_line_id[existing_id] = (token,)
+        app._prepend_history_rows([
+            {"role": "toolResult", "content": "{\"outputText\":\"x\"}", "evidenceId": "ev-1"},
+        ])
+        await pilot.pause()
+        # Every evidence link must point at a line that exists in the window.
+        for tok, line_id in app._evidence_link_line_ids.items():
+            assert line_id in app._stream_line_ids, f"dangling evidence link {tok}"
+        # The pre-existing link is preserved.
+        assert token in app._evidence_link_tokens
+        assert app._evidence_link_line_ids[token] in app._stream_line_ids
+
+
+@pytest.mark.asyncio
+async def test_prepend_history_rows_preserves_live_state(tmp_path: Path) -> None:
+    """The temp-buffer render must not clobber live thinking/tool/cache state.
+
+    Rendering a history page used to run the normal write helpers against the
+    shared live state, resetting the thinking/tool indexes to None and polluting
+    the content cache.  After the fix, live state is isolated and restored, and
+    only the page's own lines/links are merged in.
+    """
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for index in range(10):
+            app._write(f"existing-{index}", render=False)
+        app._sync_stream_line_ids()
+        app._thinking_line_idx = 3
+        app._thinking_label_idx = 2
+        app._active_tool_block = ("read", 4, 6, "text")
+        app._active_tool_call_id = 7
+        rows = [{"role": "user", "content": "\n".join(f"old-{j}-{k}" for k in range(20))} for j in range(60)]
+        app._prepend_history_rows(rows)
+        await pilot.pause()
+        # Live indexes are preserved and rebased by the inserted line count.
+        shift = len(app._stream_lines) - 10
+        assert app._thinking_line_idx == 3 + shift
+        assert app._thinking_label_idx == 2 + shift
+        assert app._active_tool_block == ("read", 4 + shift, 6 + shift, "text")
+        assert app._active_tool_call_id == 7
+        text = "\n".join(app._stream_lines)
+        assert "existing-0" in text and "old-0-0" in text

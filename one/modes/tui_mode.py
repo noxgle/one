@@ -40,6 +40,7 @@ from one.core.provider_login import run_oauth_login, validate_and_fetch
 from one.core.session_manager import SessionInfo, SessionManager, normalize_session_name
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.types import ModelInfo
+from one.diagnostics.tui_responsiveness import StreamingDiagnostics
 from one.modes.tui_commands import CommandAction, command_actions, search_actions
 from one.tools.common import sanitize_display_text
 
@@ -143,10 +144,12 @@ class TuiSessionView:
         approval = snapshot.get("approval")
         messages = snapshot.get("messages") if isinstance(snapshot.get("messages"), list) else []
         copied_messages = [dict(m) for m in messages if isinstance(m, dict)]
+        oldest_index = snapshot.get("oldestIndex")
         self._snapshot = {
             "epoch": int(snapshot.get("epoch", 0)),
             "sidebar": dict(sidebar),
             "messages": copied_messages[-500:],
+            "oldestIndex": oldest_index if isinstance(oldest_index, int) and not isinstance(oldest_index, bool) else None,
             "models": dict(snapshot.get("models")) if isinstance(snapshot.get("models"), dict) else {},
             "monitor": dict(snapshot.get("monitor", {}))
             if isinstance(snapshot.get("monitor"), dict)
@@ -227,6 +230,10 @@ class TuiSessionView:
         return await self.command(
             "assistant_page", ref=ref, offset=offset, limit=limit, width=width, epoch=self.epoch
         )
+
+    async def history_page(self, before: int | None, limit: int) -> dict[str, Any]:
+        """Fetch a bounded page of older conversation messages for prepending."""
+        return await self.command("history_page", before=before, limit=limit, epoch=self.epoch)
 
     # Detached renderer projections.  SimpleNamespace instances are newly
     # allocated for every access and contain scalar values only.
@@ -2655,6 +2662,17 @@ if TEXTUAL_AVAILABLE:
             # It is deliberately outside the 500-entry live/history buffer.
             self._completed_virtuals: dict[str, dict[str, Any]] = {}
             self._completed_page_inflight = 0
+            # Older-history paging: the active window holds the newest lines;
+            # reaching its top fetches earlier durable messages in bounded
+            # pages.  ``_history_before`` is the exclusive durable index of the
+            # oldest message already shown (None until the first page).
+            self._history_before: int | None = None
+            self._history_has_more = True
+            self._history_page_inflight = False
+            self._history_page_generation = 0
+            # Metadata-only streaming/render diagnostics.  Never carries
+            # transcript text, prompts, tool arguments, or evidence payloads.
+            self._diagnostics = StreamingDiagnostics()
             self._selection_copy_generation = 0
             # Providers can produce both text and thinking deltas much faster
             # than Textual can paint. Keep *all* session events in one ordered
@@ -3220,79 +3238,92 @@ if TEXTUAL_AVAILABLE:
             self._completed_virtuals = {}
             self._active_tool_block = None
             self._remove_thinking_line()
+            # The snapshot carries the newest messages only.  Older history is
+            # fetched on demand from the durable session, so the first page
+            # starts just before the oldest message already shown.  The
+            # snapshot reports that durable index as ``oldestIndex``; without
+            # it the first page would re-send the newest messages.
+            oldest_index = None
+            if isinstance(self.session, TuiSessionView):
+                oldest_index = self.session.snapshot.get("oldestIndex")
+            self._history_before = oldest_index if isinstance(oldest_index, int) and oldest_index > 0 else None
+            self._history_has_more = self._history_before is not None
+            self._history_page_inflight = False
+            self._history_page_generation += 1
             for message in self.session.messages:
-                role = message.get("role")
-                content = message.get("content", "")
-                if isinstance(content, list):
-                    content = "".join(str(part.get("text", "")) for part in content if part.get("type") == "text")
-                historical_abort = (
-                    role == "assistant" and message.get("stopReason") == "abort" and content == "Request aborted."
-                )
-                # An abort is persisted so the provider history remains
-                # complete.  On reload it is not a live abort, though: render
-                # it as historical status rather than replaying the live
-                # assistant wording that prompted the session switch.
-                if historical_abort:
-                    self._write("Previous request was aborted.", "info")
-                if role in {"user", "assistant"}:
-                    if not historical_abort:
-                        # Native tool-call carrier messages are durable provider
-                        # context, not user-visible assistant prose.  They often
-                        # have no text and used to render a transient [empty]
-                        # panel before the terminal finish summary on restore.
-                        if (
-                            role == "assistant"
-                            and isinstance(message.get("_nativeToolCalls"), list)
-                            and not str(content).strip()
-                        ):
-                            continue
-                        completed_ref = message.get("completedRef")
-                        if role == "assistant" and isinstance(completed_ref, str) and isinstance(self.session, TuiSessionView):
-                            self._open_completed_virtual(completed_ref)
-                            continue
-                        self._write_chat_block(role, str(content))
-                elif role == "toolResult":
-                    # Durable tool-result content is a JSON envelope. Render
-                    # its visible projection, not the envelope's raw fields.
-                    display_content = str(content)
-                    try:
-                        payload = json.loads(display_content)
-                    except (TypeError, ValueError):
-                        payload = None
-                    if isinstance(payload, dict):
-                        value = payload.get("outputText", payload.get("error", payload.get("result", display_content)))
-                        if isinstance(value, str):
-                            display_content = value
-                    self._write_result_block(display_content)
-                    evidence_id = message.get("evidenceId")
-                    if isinstance(evidence_id, str):
-                        self._write_evidence_link(evidence_id, unavailable=bool(message.get("evidenceUnavailable")))
-                elif role == "custom":
-                    self._write_chat_block("custom", str(content))
-                elif role == "bashExecution":
-                    # Local-only history: rebuilding never executes a command
-                    # or reads a referenced raw-output file.
-                    self._write_manual_command_block(str(message.get("command", "")))
-                    output = str(message.get("output", ""))
-                    if isinstance(self.session, TuiSessionView):
-                        show_bash = bool(self.session.snapshot["sidebar"].get("bashOutput", True))
-                    else:
-                        show_bash = bool(getattr(self.session.settings_manager, "get_bash_show_output", lambda: True)())
-                    if not show_bash:
-                        output = ""
-                    self._write_manual_result(
-                        output,
-                        exit_code=message.get("exitCode"),
-                        timed_out=bool(message.get("timedOut", False)),
-                        cancelled=bool(message.get("cancelled", False)),
-                        truncated=bool(message.get("truncated", False)),
-                        full_output_path=message.get("fullOutputPath"),
-                        stored=True,
-                    )
+                self._render_history_message(message)
             self._schedule_stream_render()
             # Rebuild is a new transcript boundary, not an incremental trim
             # relative to the previously mounted session.
             self._stream_front_trim_pending = 0
+
+        def _render_history_message(self, message: dict[str, Any]) -> None:
+            """Render one durable message (snapshot or paged history) into the stream."""
+            role = message.get("role")
+            content = message.get("content", "")
+            if isinstance(content, list):
+                content = "".join(str(part.get("text", "")) for part in content if part.get("type") == "text")
+            historical_abort = (
+                role == "assistant" and message.get("stopReason") == "abort" and content == "Request aborted."
+            )
+            # An abort is persisted so the provider history remains complete.
+            # On reload it is not a live abort, though: render it as historical
+            # status rather than replaying the live assistant wording.
+            if historical_abort:
+                self._write("Previous request was aborted.", "info")
+            if role in {"user", "assistant"}:
+                if not historical_abort:
+                    # Native tool-call carrier messages are durable provider
+                    # context, not user-visible assistant prose.
+                    if (
+                        role == "assistant"
+                        and isinstance(message.get("_nativeToolCalls"), list)
+                        and not str(content).strip()
+                    ):
+                        return
+                    completed_ref = message.get("completedRef")
+                    if role == "assistant" and isinstance(completed_ref, str) and isinstance(self.session, TuiSessionView):
+                        self._open_completed_virtual(completed_ref)
+                        return
+                    self._write_chat_block(role, str(content))
+            elif role == "toolResult":
+                # Durable tool-result content is a JSON envelope. Render its
+                # visible projection, not the envelope's raw fields.
+                display_content = str(content)
+                try:
+                    payload = json.loads(display_content)
+                except (TypeError, ValueError):
+                    payload = None
+                if isinstance(payload, dict):
+                    value = payload.get("outputText", payload.get("error", payload.get("result", display_content)))
+                    if isinstance(value, str):
+                        display_content = value
+                self._write_result_block(display_content)
+                evidence_id = message.get("evidenceId")
+                if isinstance(evidence_id, str):
+                    self._write_evidence_link(evidence_id, unavailable=bool(message.get("evidenceUnavailable")))
+            elif role == "custom":
+                self._write_chat_block("custom", str(content))
+            elif role == "bashExecution":
+                # Local-only history: rebuilding never executes a command or
+                # reads a referenced raw-output file.
+                self._write_manual_command_block(str(message.get("command", "")))
+                output = str(message.get("output", ""))
+                if isinstance(self.session, TuiSessionView):
+                    show_bash = bool(self.session.snapshot["sidebar"].get("bashOutput", True))
+                else:
+                    show_bash = bool(getattr(self.session.settings_manager, "get_bash_show_output", lambda: True)())
+                if not show_bash:
+                    output = ""
+                self._write_manual_result(
+                    output,
+                    exit_code=message.get("exitCode"),
+                    timed_out=bool(message.get("timedOut", False)),
+                    cancelled=bool(message.get("cancelled", False)),
+                    truncated=bool(message.get("truncated", False)),
+                    full_output_path=message.get("fullOutputPath"),
+                    stored=True,
+                )
 
         def _session_infos(self) -> list[SessionInfo]:
             if not isinstance(self.session, TuiSessionView):
@@ -3643,6 +3674,7 @@ if TEXTUAL_AVAILABLE:
                 if self.is_running and self._stream_render_timer is None:
                     self._schedule_stream_render()
                 return
+            _render_started_ns = time.monotonic_ns()
             self._materialize_assistant_live_lines()
             # A stream update can be requested by several lifecycle paths in a
             # frame. Rebuilding identical Rich Text is pure wasted work and can
@@ -3763,6 +3795,16 @@ if TEXTUAL_AVAILABLE:
                 self._stream_front_trim_pending = 0
             except Exception:
                 pass
+            try:
+                self._diagnostics.note_render_frame((time.monotonic_ns() - _render_started_ns) / 1_000_000)
+                self._diagnostics.note_window(
+                    logical_lines=len(self._stream_lines),
+                    physical_rows=int(stream_widget.virtual_size.height),
+                    active_components=len(self._completed_virtuals),
+                    cache_size=len(self._stream_content_cache),
+                )
+            except Exception:
+                pass
 
         def _check_resize(self) -> None:
             """Reflow after Textual has delivered its resize to the active screen."""
@@ -3881,6 +3923,207 @@ if TEXTUAL_AVAILABLE:
             # Do this before the next frame as the completed block may be
             # below the visible rows and therefore never trigger render_line.
             self._need_completed_virtual_row(ref, 0)
+
+        def _maybe_request_older_history(self) -> None:
+            """Fetch an older page when the reader reaches the top of the window.
+
+            Only fires for a detached facade session with more durable history
+            available.  Duplicate/in-flight requests are suppressed and a page
+            that returns no new messages stops further requests, so this can
+            never loop.
+            """
+            if not isinstance(self.session, TuiSessionView):
+                return
+            if self._history_page_inflight or not self._history_has_more:
+                return
+            try:
+                container = self.query_one("#stream_container", VerticalScroll)
+            except Exception:
+                return
+            if container.scroll_y > 1:
+                return
+            self._history_page_inflight = True
+            generation = self._history_page_generation
+            asyncio.create_task(self._fetch_older_history(generation))
+
+        async def _fetch_older_history(self, generation: int) -> None:
+            """Prepend one bounded page of older durable messages."""
+            try:
+                if not isinstance(self.session, TuiSessionView):
+                    return
+                page = await self.session.history_page(self._history_before, 100)
+                if generation != self._history_page_generation:
+                    return
+                if page.get("epoch") != self.session.epoch:
+                    return
+                rows = page.get("rows")
+                if not isinstance(rows, list):
+                    self._history_has_more = False
+                    return
+                next_before = page.get("nextBefore")
+                if not rows:
+                    # No new messages: stop paging to avoid a request loop.
+                    self._history_has_more = False
+                    self._history_before = next_before if isinstance(next_before, int) else self._history_before
+                    return
+                self._prepend_history_rows(rows)
+                self._history_before = next_before if isinstance(next_before, int) else None
+                self._history_has_more = bool(page.get("hasMore")) and self._history_before is not None
+            except Exception:
+                self._history_has_more = False
+            finally:
+                if generation == self._history_page_generation:
+                    self._history_page_inflight = False
+
+        def _prepend_history_rows(self, rows: list[dict[str, Any]]) -> None:
+            """Render older rows above the active window, preserving scroll."""
+            try:
+                stream_widget = self.query_one("#stream", TranscriptWidget)
+                container = self.query_one("#stream_container", VerticalScroll)
+            except Exception:
+                return
+            anchor = self._capture_stream_anchor(stream_widget, container)
+            previous_scroll_y = container.scroll_y
+            previous_max_scroll_y = container.max_scroll_y
+            previous_scroll_target_y = container.scroll_target_y
+            # Render the page into a temporary buffer, then splice it in front
+            # of the existing lines with fresh stable IDs.  Rendering uses the
+            # same helpers as a full rebuild so formatting stays identical.
+            # Those helpers mutate a lot of live presentation state (link maps,
+            # completed virtuals, the content cache, thinking/tool indexes, the
+            # render scheduler, and the live-assistant bookkeeping), so isolate
+            # every field they touch and restore it afterwards.  Only the page's
+            # own rendered lines and link/virtual entries are kept.
+            isolated = (
+                "_stream_lines",
+                "_stream_line_ids",
+                "_stream_line_values",
+                "_stream_content_cache",
+                "_stream_front_trim_pending",
+                "_thinking_line_idx",
+                "_thinking_label_idx",
+                "_thinking_active",
+                "_thinking_label_shown",
+                "_thinking_buffer",
+                "_active_tool_block",
+                "_active_tool_call_id",
+                "_active_subagent_link_tokens",
+                "_assistant_live_start_idx",
+                "_assistant_live_line_count",
+                "_assistant_live_buffer",
+                "_assistant_live_buffer_bytes",
+                "_assistant_has_live_delta",
+                "_assistant_live_lines_dirty",
+                "_assistant_live_finalize_pending",
+                "_stream_render_revision",
+                "_stream_render_dirty",
+                "_stream_render_timer",
+                "_stream_render_timer_token",
+                "_stream_next_paint",
+                "_rendered_stream_lines",
+                "_agent_links_by_line",
+                "_evidence_links_by_line",
+                "_agent_link_tokens",
+                "_evidence_link_tokens",
+                "_evidence_link_line_ids",
+                "_evidence_tokens_by_line_id",
+                "_completed_virtuals",
+            )
+            saved = {name: getattr(self, name) for name in isolated}
+            self._stream_lines = []
+            self._stream_line_ids = []
+            self._stream_line_values = []
+            self._stream_content_cache = {}
+            self._stream_front_trim_pending = 0
+            self._thinking_line_idx = None
+            self._thinking_label_idx = None
+            self._thinking_active = False
+            self._thinking_label_shown = False
+            self._thinking_buffer = ""
+            self._active_tool_block = None
+            self._active_tool_call_id = None
+            self._active_subagent_link_tokens = []
+            self._assistant_live_start_idx = -1
+            self._assistant_live_line_count = 0
+            self._assistant_live_buffer = ""
+            self._assistant_live_buffer_bytes = 0
+            self._assistant_has_live_delta = False
+            self._assistant_live_lines_dirty = False
+            self._assistant_live_finalize_pending = False
+            self._agent_links_by_line = {}
+            self._evidence_links_by_line = {}
+            self._agent_link_tokens = {}
+            self._evidence_link_tokens = {}
+            self._evidence_link_line_ids = {}
+            self._evidence_tokens_by_line_id = {}
+            self._completed_virtuals = {}
+            try:
+                # ``rows`` are newest-first; render oldest-first so the page
+                # reads top-to-bottom above the existing transcript.
+                for message in reversed(rows):
+                    self._render_history_message(message)
+                new_lines = self._stream_lines
+                new_ids = self._stream_line_ids
+                new_values = self._stream_line_values
+                page_agent_links = self._agent_links_by_line
+                page_evidence_links = self._evidence_links_by_line
+                page_agent_tokens = self._agent_link_tokens
+                page_evidence_tokens = self._evidence_link_tokens
+                page_evidence_line_ids = self._evidence_link_line_ids
+                page_evidence_by_line_id = self._evidence_tokens_by_line_id
+                page_completed = self._completed_virtuals
+            finally:
+                for name, value in saved.items():
+                    setattr(self, name, value)
+            if not new_lines:
+                return
+            shift = len(new_lines)
+            self._stream_lines[0:0] = new_lines
+            self._stream_line_ids[0:0] = new_ids
+            self._stream_line_values[0:0] = new_values
+            # Rebase every absolute index that names a line in the old window.
+            def rebase(index: int) -> int:
+                return index + shift if index >= 0 else index
+            self._agent_links_by_line = {rebase(line): tokens for line, tokens in self._agent_links_by_line.items()}
+            self._evidence_links_by_line = {
+                rebase(line): tokens for line, tokens in self._evidence_links_by_line.items()
+            }
+            self._agent_link_tokens = {
+                token: (generation, session_id, rebase(line), call_id)
+                for token, (generation, session_id, line, call_id) in self._agent_link_tokens.items()
+            }
+            # Merge the page's own link/virtual entries (already keyed by the
+            # page's line indexes, which are now the front of the window).
+            self._agent_links_by_line.update(page_agent_links)
+            self._evidence_links_by_line.update(page_evidence_links)
+            self._agent_link_tokens.update(page_agent_tokens)
+            self._evidence_link_tokens.update(page_evidence_tokens)
+            self._evidence_link_line_ids.update(page_evidence_line_ids)
+            self._evidence_tokens_by_line_id.update(page_evidence_by_line_id)
+            self._completed_virtuals.update(page_completed)
+            if self._assistant_live_start_idx >= 0:
+                self._assistant_live_start_idx += shift
+            if self._thinking_line_idx is not None:
+                self._thinking_line_idx += shift
+            if self._thinking_label_idx is not None:
+                self._thinking_label_idx += shift
+            if self._active_tool_block is not None:
+                name, start, end, text = self._active_tool_block
+                self._active_tool_block = (name, start + shift, end + shift, text)
+            # The prepend is not a front trim: the reader's numeric position
+            # must move down by the inserted rows, then the anchor restores the
+            # exact visible line.
+            self._stream_render_revision += 1
+            self._schedule_stream_render()
+            self._queue_stream_viewport_reconcile(
+                container,
+                follow=False,
+                previous_scroll_y=previous_scroll_y + shift,
+                previous_max_scroll_y=previous_max_scroll_y + shift,
+                previous_scroll_target_y=previous_scroll_target_y + shift,
+                anchor=anchor,
+                front_trim_count=0,
+            )
 
         def _sync_stream_line_ids(self) -> None:
             """Repair direct test list setup without diffing on a paint path.
@@ -4178,6 +4421,11 @@ if TEXTUAL_AVAILABLE:
                 container.scroll_to(y=pending["scroll_y"], animate=False, immediate=True)
             except Exception:
                 return
+            finally:
+                # After a non-follow reconcile settles, a reader parked at the
+                # top of the active window may need the next older page.
+                if not pending.get("follow"):
+                    self._maybe_request_older_history()
 
         @staticmethod
         def _find_stream_anchor_row(stream_widget: Static, anchor_text: str, expected_row: int) -> int | None:
@@ -4202,6 +4450,7 @@ if TEXTUAL_AVAILABLE:
             """Invalidate a queued viewport restore after reader wheel input."""
             if getattr(event, "control", None) is self.query_one("#stream_container", VerticalScroll):
                 self._stream_user_scroll_generation += 1
+                self._maybe_request_older_history()
 
         def on_mouse_scroll_down(self, event: Any) -> None:
             """Invalidate a queued viewport restore after reader wheel input."""
@@ -4581,6 +4830,10 @@ if TEXTUAL_AVAILABLE:
             # second unbounded cumulative copy in the UI.
             self._assistant_stream = _truncate_display_bytes(self._assistant_stream + delta)
             self._append_assistant_delta(delta)
+            try:
+                self._diagnostics.note_token()
+            except Exception:
+                pass
             return True
 
         def _apply_thinking_delta(self, delta: str) -> bool:
@@ -4819,8 +5072,23 @@ if TEXTUAL_AVAILABLE:
                 self._write("", render=False)
             self._write("─" * width)
 
+        def _transcript_buffer_lines(self) -> int:
+            """Return the configured logical-line budget for the active window.
+
+            This is a presentation limit only; durable history and model
+            context are never bounded by it.  ``MAX_RENDERED_LINES`` remains
+            the default and the fallback for direct/legacy sessions.
+            """
+            if isinstance(self.session, TuiSessionView):
+                value = self.session.snapshot["sidebar"].get("transcriptBufferLines", MAX_RENDERED_LINES)
+            else:
+                value = getattr(
+                    self.session.settings_manager, "get_tui_transcript_buffer_lines", lambda: MAX_RENDERED_LINES
+                )()
+            return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 10000 else MAX_RENDERED_LINES
+
         def _trim_stream(self, *, render: bool = True) -> int:
-            """Trim *_stream_lines* to ``MAX_RENDERED_LINES`` entries. Returns the number of
+            """Trim *_stream_lines* to the configured logical-line budget. Returns the number of
             lines dropped from the front (0 if no trim happened) so callers
             can rebase any absolute indexes they hold."""
             self._sync_stream_line_ids()
@@ -4846,7 +5114,14 @@ if TEXTUAL_AVAILABLE:
                 used_bytes += byte_count
                 used_rows += rows
                 start = index
-            desired_start = max(len(self._stream_lines) - MAX_RENDERED_LINES, start)
+            desired_start = max(len(self._stream_lines) - self._transcript_buffer_lines(), start)
+            # Never trim into the currently streaming assistant block merely
+            # because it exceeds the viewport budget: keep its tail live and
+            # let the window grow by that bounded block.  The complete text
+            # remains in durable history/evidence regardless.
+            live_start = self._assistant_live_start_idx
+            if live_start >= 0 and desired_start > live_start:
+                desired_start = live_start
             if desired_start:
                 dropped = desired_start
                 dropped_rows = sum(
@@ -6344,6 +6619,10 @@ if TEXTUAL_AVAILABLE:
             if cmd == "/status":
                 s = build_sidebar_snapshot(session)
                 self._write(json.dumps(s, ensure_ascii=False), "info")
+                return
+            if cmd == "/diagnostics":
+                # Metadata-only streaming/render metrics; never transcript text.
+                self._write(json.dumps(self._diagnostics.snapshot(), ensure_ascii=False), "info")
                 return
             if cmd.startswith("/layout"):
                 mode = cmd[len("/layout") :].strip().lower()
