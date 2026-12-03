@@ -10,6 +10,34 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Strata provider adapter** — `strata` is now a first-class provider for
+  [Strata](https://github.com/Niko1221/Strata) local inference servers, which
+  expose an OpenAI-compatible `POST /v1/chat/completions` endpoint plus the
+  llama-server operational routes (`GET /health`, `GET /props`, `GET /slots`,
+  `GET /v1/models`). The adapter reads the served context window from `/props`,
+  falls back to `/slots` and then to Strata's `/v1/models` catalogue fields
+  (`max_model_len`, `context_length`, `max_context_length`, `meta.n_ctx`), so
+  the model picker shows the real limit instead of "unknown (no registry
+  limit)". Streamed requests send `stream_options: {"include_usage": true}` so
+  the final usage chunk reports real token usage, and thinking is controlled
+  through `chat_template_kwargs: {"enable_thinking": ...}` as Strata documents.
+  No token-counting endpoint is probed: Strata serves neither `/apply-template`
+  nor `/tokenize`, so the inherited pre-flight estimate is skipped. Strata works
+  without an API key, and a configured key (`STRATA_API_KEY`, `--api-key`, or
+  `/login strata`) is sent as `Authorization: Bearer`. `--strata-url` (or
+  `STRATA_BASE_URL`) selects the server; the default is `http://127.0.0.1:8080`.
+  A base URL that ends in `/v1` is accepted and normalized to the server root,
+  so `/props`, `/slots`, and `/v1/chat/completions` all resolve correctly.
+  The TUI model picker gained a **Configure Strata** button that reuses the
+  local-server setup screen, so a URL and model ID can be saved offline or
+  filled from `GET /v1/models`. Selecting the builtin `strata/strata`
+  placeholder opens that setup screen instead of activating an id the server
+  does not serve.
+  Multimodal Strata served models are supported through the same
+  `models.json` `"inputImage": true` flag used by llama.cpp; the builtin
+  `strata` entry stays text-only, so images are rejected before the request
+  unless the saved model entry declares image input.
+
 - **Preset switching hardening** — preset changes now separate the active
   preset from the immutable capability ceiling and the runtime capabilities
   actually available. After a committed switch the next request receives a

@@ -22,6 +22,7 @@ class ParsedArgs:
     api_key: str | None = None
     llama_cpp_url: str | None = None
     ollama_url: str | None = None
+    strata_url: str | None = None
     system_prompt: str | None = None
     append_system_prompt: str | None = None
     preset: str | None = None
@@ -87,6 +88,7 @@ def parse_args(argv: list[str]) -> ParsedArgs:
             # (this mirrors argparse's nargs="?" behaviour for --list-models).
             _VALUE_FLAGS = {
                 "--provider", "--model", "--api-key", "--llama-cpp-url", "--ollama-url",
+                "--strata-url",
                 "--system-prompt", "--append-system-prompt", "--preset", "--thinking", "--temperature", "--temperature-mode", "--mode",
                 "--session", "--session-dir", "--models", "--tools", "--export",
                 "--export-format", "--theme", "--prompt-template", "--skill",
@@ -127,6 +129,7 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     parser.add_argument("--api-key")
     parser.add_argument("--llama-cpp-url")
     parser.add_argument("--ollama-url")
+    parser.add_argument("--strata-url")
     parser.add_argument("--system-prompt")
     parser.add_argument("--append-system-prompt")
     parser.add_argument("--preset")
@@ -229,6 +232,7 @@ def parse_args(argv: list[str]) -> ParsedArgs:
         api_key=ns.api_key,
         llama_cpp_url=ns.llama_cpp_url,
         ollama_url=ns.ollama_url,
+        strata_url=ns.strata_url,
         system_prompt=ns.system_prompt,
         append_system_prompt=ns.append_system_prompt,
         preset=ns.preset,
@@ -290,6 +294,7 @@ Options:
   --api-key <key>
   --llama-cpp-url <url>
    --ollama-url <url>
+   --strata-url <url>
    --system-prompt <text>
    --preset <id>              Select a named preset
     --append-system-prompt <text>

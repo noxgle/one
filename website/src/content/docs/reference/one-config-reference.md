@@ -129,7 +129,7 @@ accept additional keys beyond this inventory.
 
 **Default provider/model**
 * `defaultProvider` (string|null) — default provider (e.g. `openai`, `anthropic`,
-  `ollama`, `llama.cpp`, `gemini`, `chatgpt`, `openrouter`, `xai`, `deepseek`,
+  `ollama`, `llama.cpp`, `strata`, `gemini`, `chatgpt`, `openrouter`, `xai`, `deepseek`,
   `mistral`, `groq`, `ollama-cloud`).
 * `defaultModel` (string|null) — default model.
 * `defaultThinkingLevel` — `off|on|minimal|low|medium|high|xhigh` (default `medium`).
@@ -286,9 +286,12 @@ Invalid `pricing` → a registry error (`Invalid pricing for ...`).
   over a stale persisted `false` (e.g. input_image).
 * **Built-in models** (`BUILTIN_MODELS`) are always available: openai (gpt-4.1,
   gpt-4o), anthropic (claude-3-7/3-5-haiku), gemini (2.5-pro/flash), openrouter,
-  ollama-cloud (glm-5, glm-5.3-flash), llama.cpp/ollama (`local`), xai (grok-4),
+  ollama-cloud (glm-5, glm-5.3-flash), llama.cpp/ollama (`local`), strata
+  (`strata`), xai (grok-4),
   deepseek (chat/reasoner), mistral, groq, chatgpt (gpt-5.6/6.1/6.2 family).
 * **NO_AUTH_PROVIDERS** = `{"llama.cpp", "ollama"}` — no key required.
+* **OPTIONAL_AUTH_PROVIDERS** = `{"strata"}` — usable without a key, but a
+  configured key is sent as `Authorization: Bearer`.
 * **Placeholder keys** (`your_...`, `changeme`, `sk-xxx`, `none`, `null`,
   `placeholder`, `enter`, `insert`, `xxx`, `<...>`) do **not** count as
   configured auth → providers like openai will not become "available" before

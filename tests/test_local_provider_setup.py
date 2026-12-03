@@ -59,6 +59,9 @@ async def test_reject_url(session, bad):
 @pytest.mark.parametrize("provider,url,path,response", [
     ("ollama", "http://host/v1/", "/api/tags", {"models": [{"name": "a"}]}),
     ("llama.cpp", "http://host/v1", "/v1/models", {"data": [{"id": "a"}]}),
+    # Strata serves the OpenAI catalogue at the server root, like llama.cpp.
+    ("strata", "http://host:8080", "/v1/models", {"data": [{"id": "a"}]}),
+    ("strata", "http://host:8080/v1", "/v1/models", {"data": [{"id": "a"}]}),
 ])
 async def test_discovery(session, monkeypatch, provider, url, path, response):
     original = httpx.AsyncClient
@@ -149,7 +152,7 @@ async def test_discovery_http_errors_are_actionable_and_redacted(session, monkey
         "provider": "llama.cpp", "url": "http://host"})
     assert not result["ok"]
     assert "server is running" in result["error"]
-    assert "start Ollama or llama-server" in result["error"]
+    assert "start Ollama, llama-server, or Strata" in result["error"]
     assert "loaded model" in result["error"]
     assert "container" in result["error"] and "host.docker.internal" in result["error"]
     assert "secret" not in result["error"]
@@ -211,3 +214,35 @@ async def test_idle_is_rechecked_at_commit_boundary(session, busy_field):
     assert not session.settings_manager._global_path.exists()
     assert not session.model_registry._models_path.exists()
     session.set_model.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_strata_save_strips_v1_suffix_for_root_routes(session):
+    """Strata chat, /props and /slots all live at the server root."""
+    result = await local_provider_operation(session, "local_provider_save", {
+        "provider": "strata", "url": "http://127.0.0.1:8080/v1", "model": "qwen3-coder-30b"})
+    assert result["ok"]
+    models = json.loads(session.model_registry._models_path.read_text())
+    assert models["providers"]["strata"] == [
+        {"id": "qwen3-coder-30b", "url": "http://127.0.0.1:8080"}]
+    assert session.model_registry.find("strata", "qwen3-coder-30b").base_url == "http://127.0.0.1:8080"
+    assert session.settings_manager.get_default_provider() == "strata"
+    assert session.settings_manager.get_default_model() == "qwen3-coder-30b"
+    adapter = session.providers[session.model_registry.find("strata", "qwen3-coder-30b").provider]
+    assert adapter.base_url.rstrip("/") + adapter.endpoint == "http://127.0.0.1:8080/v1/chat/completions"
+
+
+@pytest.mark.asyncio
+async def test_strata_config_reports_registry_base_url(session, monkeypatch):
+    monkeypatch.setenv("STRATA_BASE_URL", "http://192.0.2.20:8080")
+    session.providers = build_provider_registry()
+    config = await local_provider_operation(session, "local_provider_config", {"provider": "strata"})
+    assert config["ok"]
+    assert config["url"] == "http://192.0.2.20:8080"
+
+
+@pytest.mark.asyncio
+async def test_unknown_local_provider_is_rejected(session):
+    result = await local_provider_operation(session, "local_provider_config", {"provider": "strato"})
+    assert not result["ok"]
+    assert "ollama, llama.cpp, or strata" in result["error"]

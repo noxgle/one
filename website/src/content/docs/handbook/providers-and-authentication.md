@@ -3,8 +3,8 @@ title: "Providers and authentication"
 ---
 
 Supported backends include OpenAI-compatible providers, Anthropic, Gemini,
-llama.cpp, Ollama, and ChatGPT/Codex. Credential precedence is runtime input,
-then stored `auth.json`, then the provider environment variable. Common
+llama.cpp, Ollama, Strata, and ChatGPT/Codex. Credential precedence is runtime
+input, then stored `auth.json`, then the provider environment variable. Common
 variables include `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, and `GEMINI_API_KEY`.
 
 ### Thinking levels
@@ -42,13 +42,23 @@ instead of being shown as the final answer. Ollama Cloud uses native `think`;
 `low` map to `"low"`, `medium` to `"medium"`, `high` and `xhigh` to `"high"`,
 and `off` to `false`. ChatGPT/Codex Responses reasoning summaries
 also render separately from answer text. Local Ollama and llama.cpp retain their
-OpenAI-compatible/local behavior.
+OpenAI-compatible/local behavior. Strata speaks the same Chat Completions
+dialect and additionally exposes native `GET /props` and `GET /slots` endpoints;
+ONE reads the model's real context window from `/props` and requests usage data
+with `stream_options: {"include_usage": true}`, so streamed Strata responses
+report token usage instead of leaving it unknown.
+
+Strata vision models work the same way as with llama.cpp: the builtin `strata`
+entry is text-only, so a multimodal served model needs `"inputImage": true` in
+its `models.json` entry to accept pasted or tool-loaded images. Without it,
+images are rejected before the request is sent.
 
 For local models, no key is required:
 
-In the TUI, press **Ctrl+K**, then choose **Configure Ollama** or
-**Configure llama.cpp**. Selecting an unconfigured `local` placeholder also opens
-setup. Enter the server URL, optionally click **Fetch server models** to
+In the TUI, press **Ctrl+K**, then choose **Configure Ollama**,
+**Configure llama.cpp**, or **Configure Strata**. Selecting an unconfigured
+`local` (or `strata`) placeholder also opens setup. Enter the server URL,
+optionally click **Fetch server models** to
 list models already available on that server, then select a model or enter its
 exact ID manually. **Save & use** writes the model URL to global `models.json`,
 saves provider/model defaults in global `settings.json`, and activates the model.
@@ -57,8 +67,9 @@ To skip discovery, press Enter in the URL field to focus **Manual model ID**,
 type the exact model ID, and press Enter again to save. The form scrolls in
 compact terminals while Save/Cancel and progress/error feedback remain visible.
 
-Run Ollama or `llama-server` with a loaded model separately; ONE does not install
-servers or download model weights. Opening the dialog makes no network request,
+Run Ollama, `llama-server`, or a Strata server with a loaded model separately;
+ONE does not install servers or download model weights. Opening the dialog makes
+no network request,
 and saving a manually entered ID does not verify server/model availability.
 From a container, use an address that reaches the host rather than container
 localhost; see [Docker](../library/docker.md). Existing unrelated configuration is
@@ -70,6 +81,7 @@ partial save or activation failure is reported so you can review and retry.
 ```bash
 LLAMA_CPP_BASE_URL=http://127.0.0.1:8080 one --provider llama.cpp --model local
 one --provider ollama --model local --ollama-url http://localhost:11434/v1
+one --provider strata --model strata-coder --strata-url http://127.0.0.1:8080/v1
 ```
 
 `/login` validates credentials before storing them and refreshes available

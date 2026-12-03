@@ -23,6 +23,10 @@ _MAX_MODELS = 200
 _MAX_TEXT = 1024
 _MAX_IDS_JSON_BYTES = 24 * 1024
 
+# Providers the local-server setup screen can configure.  All three speak the
+# OpenAI Chat Completions dialect and are reachable without an API key.
+LOCAL_PROVIDER_NAMES: tuple[str, ...] = ("ollama", "llama.cpp", "strata")
+
 
 def _url(value: Any) -> str:
     if not isinstance(value, str) or not value or len(value) > 2048 or value != value.strip():
@@ -88,7 +92,7 @@ async def _discover(provider: str, url: str) -> list[str]:
         data = json.loads(body)
     except (httpx.HTTPError, httpx.InvalidURL, OSError, TimeoutError):
         raise ValueError(
-            "Could not discover models; ensure the server is running: start Ollama or llama-server "
+            "Could not discover models; ensure the server is running: start Ollama, llama-server, or Strata "
             "with a loaded model. Check the URL; in a container use the host URL "
             "(e.g. http://host.docker.internal:11434 for Ollama or :8080 for llama-server), not localhost."
         ) from None
@@ -118,8 +122,8 @@ async def local_provider_operation(
 ) -> dict[str, Any]:
     """Configure local providers. Returns {'ok': False, 'error': ...} on failure."""
     try:
-        if not isinstance(payload, dict) or payload.get("provider") not in ("ollama", "llama.cpp"):
-            raise ValueError("Choose ollama or llama.cpp as the provider.")
+        if not isinstance(payload, dict) or payload.get("provider") not in LOCAL_PROVIDER_NAMES:
+            raise ValueError("Choose ollama, llama.cpp, or strata as the provider.")
         provider = payload["provider"]
         settings_path, models_path = _paths(session)
         if operation == "local_provider_config":
@@ -139,10 +143,11 @@ async def local_provider_operation(
         if operation == "local_provider_models":
             return {"ok": True, "provider": provider, "url": url, "models": await _discover(provider, url)}
         # Match the adapters' chat paths: Ollama appends /chat/completions,
-        # llama.cpp appends /v1/chat/completions.
+        # llama.cpp and Strata append /v1/chat/completions from the server root
+        # (their /props, /slots and /v1/models probes share that root).
         if provider == "ollama" and not url.endswith("/v1"):
             url += "/v1"
-        elif provider == "llama.cpp" and url.endswith("/v1"):
+        elif provider in {"llama.cpp", "strata"} and url.endswith("/v1"):
             url = url[:-3]
         model_id = payload.get("model")
         if (not isinstance(model_id, str) or not model_id.strip() or len(model_id) > _MAX_TEXT

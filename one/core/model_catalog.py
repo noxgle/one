@@ -34,7 +34,9 @@ REFRESH_TTL_SECONDS = 300
 # models.dev uses provider names that do not always match our adapters.  This
 # table is intentionally one-way and exact; there is no model-name matching.
 PROVIDER_ALIASES = {"gemini": "google", "azure-openai": "azure"}
-SUPPORTED_PROVIDERS = frozenset({"openai", "azure-openai", "anthropic", "gemini", "chatgpt", "openrouter", "ollama-cloud", "llama.cpp", "ollama", "xai", "deepseek", "mistral", "groq"})
+# "strata" is accepted so a local Strata server keeps its catalog-aware
+# metadata path; models.dev has no Strata entry today, so nothing is matched.
+SUPPORTED_PROVIDERS = frozenset({"openai", "azure-openai", "anthropic", "gemini", "chatgpt", "openrouter", "ollama-cloud", "llama.cpp", "ollama", "strata", "xai", "deepseek", "mistral", "groq"})
 
 
 def _limit(value: Any) -> int | None:
