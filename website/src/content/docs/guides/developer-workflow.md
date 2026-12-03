@@ -13,9 +13,12 @@ scripts/test.sh tools -x
 ```
 
 Use a fresh isolated state directory in every shell that runs tests or ONE. Tests
-involving providers and MCP use fakes, not live services. Select focused tests for
-your change; `scripts/test.sh --help` lists the suites and
-[Contributing to ONE](../handbook/development.md) describes what each one covers.
+involving providers and MCP use fakes, not live services. Select focused tests
+for your change with `scripts/test-changed.sh --base origin/main`
+(use `--dry-run` to inspect the selection); `scripts/test.sh --help` lists the
+themed suites and [Contributing to ONE](../handbook/development.md) describes
+what each one covers. The selector, CI layout, and xdist experiment are
+documented in [Test strategy](../maintainers/test_strategy.md).
 
 Before committing or opening a pull request, run the full gate. Focused suites are
 local feedback, not a substitute for it:

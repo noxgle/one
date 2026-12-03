@@ -59,20 +59,31 @@ and session data.
 ## Testing
 
 `pytest` is the primary gate (`testpaths = ["tests"]`, no conftest) and `ruff` is
-the lint gate. CI runs both, plus packaging, Docker, and documentation checks on
-every pull request.
+the lint gate. CI runs lint on every pull request, the full suite on the
+Linux/Python 3.12 baseline, change-selected tests on the other combinations, and
+packaging/Docker checks; the full OS/Python matrix runs nightly. See
+[Test strategy and change-aware selection](../maintainers/test_strategy.md).
 
 ### Focused feedback while editing
 
+Prefer the change-aware selector: it maps your edited files to the related
+tests and falls back to the full suite when it cannot do so safely.
+
 ```bash
+scripts/test-changed.sh --base origin/main
+scripts/test-changed.sh --base origin/main --dry-run
 scripts/test.sh tools -x
 scripts/test.sh tui -k paste
 scripts/test.sh --help
 ```
 
+The hand-maintained themed suites are still useful when you know the area; see
+[Test strategy and change-aware selection](../maintainers/test_strategy.md) for
+the selector rules, CI layout, duration reporting, and the xdist experiment.
+
 | Suite | Covers |
 | --- | --- |
-| `quick` | Fast smoke baseline: settings and SDK. Not a substitute for the full suite. |
+| `quick` | Fast `-m smoke` baseline: settings and SDK. Not a substitute for validating a change or the full suite. |
 | `mcp` | MCP client and shutdown tests |
 | `tui` | Textual TUI tests, including golden snapshots |
 | `providers` | Provider adapter and payload tests |
@@ -82,7 +93,11 @@ scripts/test.sh --help
 | `cli` | Headless/run mode, intake, image, cross-platform, diagnostic CLI |
 | `rpc` | JSON-RPC mode and snapshots |
 | `core` | Agent loop, settings, events, sessions |
-| `sessions` | Session manager and session branching |
+| `sessions` | Sessions, persistence, checkpoints, branching |
+| `presets` | Presets, capability policy, and manual-command policy |
+| `compaction` | Compaction, retention, and rehydrate tests |
+| `runs` | Run context, budget, usage, pricing, and history |
+| `doctor` | Doctor setup, readiness, migrations, and repairs |
 | `failed`, `last` | Previously failing tests (`pytest --lf`); may run everything with no last-failure cache |
 | `all`, `full` | Complete suite, equivalent to `.venv/bin/python -m pytest -q` |
 
