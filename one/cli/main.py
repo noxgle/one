@@ -147,6 +147,8 @@ async def _run(argv: list[str]) -> int:
         os.environ["LLAMA_CPP_BASE_URL"] = parsed.llama_cpp_url
     if parsed.ollama_url:
         os.environ["OLLAMA_BASE_URL"] = parsed.ollama_url
+    if parsed.strata_url:
+        os.environ["STRATA_BASE_URL"] = parsed.strata_url
 
     cwd = str(Path.cwd())
     fallback_agent_dir_path = Path(cwd) / ".one" / "agent"

@@ -3607,14 +3607,14 @@ class AgentSession:
     async def _enrich_model_context(self, model: ModelInfo) -> ModelInfo:
         # llama.cpp's /props is the configured slot size, which overrides a
         # builtin/persisted training or default value when it is available.
-        if model.provider not in {"llama.cpp", "ollama", "chatgpt"} and isinstance(model.context_window, int) and not isinstance(model.context_window, bool) and model.context_window > 0:
+        if model.provider not in {"llama.cpp", "ollama", "chatgpt", "strata"} and isinstance(model.context_window, int) and not isinstance(model.context_window, bool) and model.context_window > 0:
             return model
         adapter = self.providers.get(model.provider)
         if model.base_url:
             with_base_url = getattr(adapter, "with_base_url", None)
             if callable(with_base_url):
                 adapter = with_base_url(model.base_url)
-        fetch = getattr(adapter, "get_context_window", None) if model.provider in {"llama.cpp", "ollama"} else None
+        fetch = getattr(adapter, "get_context_window", None) if model.provider in {"llama.cpp", "ollama", "strata"} else None
         if not callable(fetch):
             # Codex exposes the active value only in its catalogue endpoint.
             fetch_models = getattr(adapter, "list_models_detailed", None)
@@ -3695,7 +3695,7 @@ class AgentSession:
             changes: dict[str, Any] = {}
             # /props is a serving constraint. Ollama's model_info describes
             # training capability, so never label it a server limit.
-            if model.provider == "llama.cpp":
+            if model.provider in {"llama.cpp", "strata"}:
                 changes["server_context_window"] = window
                 endpoint.add("server_context_window")
             if "context_window" not in manual:

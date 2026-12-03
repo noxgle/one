@@ -65,6 +65,22 @@ _UI_MAX_COALESCED_DELTA_BYTES = 512
 # height. Tail follow is therefore rechecked after two subsequent layout turns;
 # this is viewport-only work and does not relax the transcript paint cap.
 _STREAM_FOLLOW_LAYOUT_RECONCILES = 5
+# Model-picker buttons that open the local-server setup screen, keyed by widget
+# id.  Order is the on-screen order; every value must be a provider accepted by
+# one.core.local_provider_setup.LOCAL_PROVIDER_NAMES.
+_MODEL_PICKER_CONFIGURE_PROVIDERS = {
+    "model-picker-ollama": "ollama",
+    "model-picker-llama": "llama.cpp",
+    "model-picker-strata": "strata",
+}
+# Builtin placeholder entries that describe a local server rather than a served
+# model.  Selecting one opens the setup screen instead of activating an id the
+# server almost certainly does not serve.
+_MODEL_PICKER_PLACEHOLDER_MODELS = frozenset({
+    ("ollama", "local"),
+    ("llama.cpp", "local"),
+    ("strata", "strata"),
+})
 
 
 class TuiSessionView:
@@ -1991,6 +2007,7 @@ if TEXTUAL_AVAILABLE:
                 with Horizontal(id="model-picker-configure"):
                     yield Button("Configure Ollama", id="model-picker-ollama")
                     yield Button("Configure llama.cpp", id="model-picker-llama")
+                    yield Button("Configure Strata", id="model-picker-strata")
 
         def on_mount(self) -> None:
             self.call_after_refresh(self._initialize)
@@ -2072,8 +2089,12 @@ if TEXTUAL_AVAILABLE:
         def on_button_pressed(self, event: Button.Pressed) -> None:
             if event.button.id == "model-picker-cancel":
                 self.dismiss()
-            elif event.button.id in {"model-picker-ollama", "model-picker-llama"}:
-                self._configure("ollama" if event.button.id == "model-picker-ollama" else "llama.cpp")
+            elif event.button.id in _MODEL_PICKER_CONFIGURE_PROVIDERS:
+                provider = _MODEL_PICKER_CONFIGURE_PROVIDERS.get(event.button.id)
+                if provider is None:
+                    self._choose(event.button.id == "model-picker-default")
+                    return
+                self._configure(provider)
             else:
                 self._choose(event.button.id == "model-picker-default")
 
@@ -2081,8 +2102,7 @@ if TEXTUAL_AVAILABLE:
             listing = self.query_one("#model-picker-list", OptionList)
             if not self._applying and listing.highlighted is not None and self._filtered:
                 model = self._filtered[listing.highlighted]
-                if (self._value(model, "provider") in {"ollama", "llama.cpp"}
-                        and self._value(model, "id") == "local"
+                if ((str(self._value(model, "provider")), str(self._value(model, "id"))) in _MODEL_PICKER_PLACEHOLDER_MODELS
                         and self._value(model, "metadata_source") != "models.json"):
                     self._configure(str(self._value(model, "provider")))
                     return

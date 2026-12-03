@@ -51,6 +51,11 @@ class LlamaCppAdapter(OpenAICompatibleAdapter):
             default_temperature=self.default_temperature,
         )
 
+    def _stream_options(self) -> dict[str, Any]:
+        # llama-server emits the final usage-only SSE chunk when asked; without
+        # it the session falls back to the timings block below.
+        return {"include_usage": True}
+
     @staticmethod
     def _usage_from_timings(raw: Any) -> dict[str, int]:
         """Derive token usage from llama-server's ``timings`` block.

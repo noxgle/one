@@ -680,3 +680,79 @@ async def test_inactive_initialization_resumes_once_and_stale_session_can_cancel
         await pilot.press("escape")
         await pilot.pause()
         assert len(app.screen_stack) == 1 and screen._setup_closing
+
+
+@pytest.mark.asyncio
+async def test_strata_configure_button_opens_setup_and_saves(tmp_path, monkeypatch):
+    """The picker's third configure button targets the Strata provider."""
+    def no_network(*args, **kwargs):
+        raise AssertionError("Opening or manually saving must not discover models")
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    session = configured_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(110, 42)) as pilot:
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        await pilot.click("#model-picker-strata")
+        await pilot.pause()
+        assert isinstance(app.screen, LocalProviderSetup)
+        assert app.screen._ready
+        assert app.screen.provider == "strata"
+        assert any("Configure strata" in str(w.render()) for w in app.screen.query(Static))
+        app.screen.query_one("#local-provider-url", Input).value = "http://127.0.0.1:8080/v1"
+        app.screen.query_one("#local-provider-model", Input).value = "strata-coder"
+        await pilot.click("#local-provider-save")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+        assert session.model.provider == "strata"
+        assert session.model.id == "strata-coder"
+        # Root base so /props, /slots and /v1/chat/completions share the server root.
+        assert session.model.base_url == "http://127.0.0.1:8080"
+        assert json.loads(session.settings_manager._global_path.read_text())["defaultProvider"] == "strata"
+
+
+@pytest.mark.asyncio
+async def test_builtin_strata_placeholder_selects_setup_not_the_placeholder_id(tmp_path, monkeypatch):
+    """strata/strata is a placeholder: choosing it configures the server first."""
+    def no_network(*args, **kwargs):
+        raise AssertionError("Setup must stay offline")
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    session = configured_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(110, 42)) as pilot:
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        search = app.screen.query_one("#model-picker-search", Input)
+        search.value = "strata"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, LocalProviderSetup)
+        assert app.screen.provider == "strata"
+        assert session.model.id == "gpt-4.1"
+
+
+@pytest.mark.asyncio
+async def test_configured_strata_model_is_directly_selectable(tmp_path, monkeypatch):
+    """A models.json entry is a real served model, so it is applied, not reconfigured."""
+    from one.core.types import ModelInfo
+
+    def no_network(*args, **kwargs):
+        raise AssertionError("Applying a configured model must stay offline")
+    monkeypatch.setattr(httpx, "AsyncClient", no_network)
+    session = configured_session(tmp_path)
+    session.model_registry._models.append(
+        ModelInfo(provider="strata", id="strata-coder", base_url="http://127.0.0.1:8080", metadata_source="models.json")
+    )
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(110, 42)) as pilot:
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        search = app.screen.query_one("#model-picker-search", Input)
+        search.value = "strata-coder"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+        assert session.model.provider == "strata"
+        assert session.model.id == "strata-coder"

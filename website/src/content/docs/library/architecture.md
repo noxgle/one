@@ -263,6 +263,7 @@ responses. The registry maps provider names to adapter instances.
 | `ollama-cloud` | `OllamaCloudAdapter` | Ollama Cloud API |
 | `llama.cpp` | `LlamaCppAdapter` | Local llama.cpp server (no API key, `supports_reasoning_effort=False`, native tools enabled) |
 | `ollama` | `OpenAICompatibleAdapter` | Local Ollama server (no API key) |
+| `strata` | `StrataAdapter` | Self-hosted Strata server (llama.cpp-derived; optional bearer key, native tools, `/props` context, no `/apply-template` probing) |
 | `xai`, `deepseek`, `mistral`, `groq` | `OpenAICompatibleAdapter` | Various OpenAI-compatible backends |
 | `azure-openai` | `OpenAICompatibleAdapter` | Azure OpenAI (only when `AZURE_OPENAI_BASE_URL` is set) |
 

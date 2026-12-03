@@ -274,6 +274,17 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             return f"{base}/models"
         return f"{base}/v1/models"
 
+    def _stream_options(self) -> dict[str, Any]:
+        """Optional streaming usage report for this provider.
+
+        Returning an empty dict keeps the established wire format for
+        compatible servers that can reject unknown fields.  Subclasses whose
+        documented API emits a final usage-only SSE chunk override this.
+        """
+        if self.name in {"openai", "azure-openai"}:
+            return {"include_usage": True}
+        return {}
+
     async def _fetch_models_payload(self, api_key: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
         req_headers = self._build_headers(api_key, headers)
         async with httpx.AsyncClient(timeout=30, follow_redirects=True) as client:
@@ -357,8 +368,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             # OpenAI and current llama.cpp servers emit a final usage-only SSE
             # chunk when requested. Other compatible servers can reject unknown
             # fields, so preserve their established wire format.
-            if self.name in {"openai", "azure-openai", "llama.cpp"}:
-                payload["stream_options"] = {"include_usage": True}
+            stream_options = self._stream_options()
+            if stream_options:
+                payload["stream_options"] = stream_options
         transport_timeout = stream_transport_timeout or _IDLE_SSE_TIMEOUT
         req_headers = self._build_headers(api_key, headers)
         if not use_stream:

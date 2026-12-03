@@ -71,6 +71,18 @@ BUILTIN_MODELS: list[ModelInfo] = [
         base_url=None,
         tool_parser=[{"type": "raw-function-call"}, {"type": "json"}],
     ),
+    ModelInfo(
+        "strata",
+        "strata",
+        # Strata reasoning arrives through chat_template_kwargs; the served
+        # context is read live from /props, so nothing is hardcoded here.
+        reasoning=True,
+        context_window=None,
+        # No hardcoded base URL: default to the provider registry, which reads
+        # STRATA_BASE_URL / --strata-url. A models.json `url` still wins.
+        base_url=None,
+        tool_parser=[{"type": "raw-function-call"}, {"type": "json"}],
+    ),
     ModelInfo("xai", "grok-4", reasoning=True, context_window=256_000),
     ModelInfo("deepseek", "deepseek-chat", reasoning=False, context_window=128_000),
     ModelInfo("deepseek", "deepseek-reasoner", reasoning=True, context_window=128_000),
@@ -95,6 +107,11 @@ BUILTIN_MODELS: list[ModelInfo] = [
 ]
 
 NO_AUTH_PROVIDERS: set[str] = {"llama.cpp", "ollama"}
+# Providers that work without an API key but send a bearer token when one is
+# configured (runtime, stored auth.json, or STRATA_API_KEY).  Keeping these
+# separate from NO_AUTH_PROVIDERS preserves local usability without discarding
+# an explicitly supplied key.
+OPTIONAL_AUTH_PROVIDERS: set[str] = {"strata"}
 
 
 def _is_placeholder_key(key: str | None) -> bool:
@@ -313,6 +330,10 @@ class ModelRegistry:
         """
         if provider in NO_AUTH_PROVIDERS:
             return True
+        if provider in OPTIONAL_AUTH_PROVIDERS:
+            # Usable with or without a key; an explicit key is still preferred
+            # wherever a key is actually consulted.
+            return True
         # OAuth record takes precedence — a valid record means configured.
         record = auth.get_oauth_record(provider)
         if record and isinstance(record, dict):
@@ -341,7 +362,8 @@ class ModelRegistry:
         """
         # Local servers expose user-selected IDs absent from the registry.
         # Reuse explicit resolution without changing cloud fallback behavior.
-        if default_provider in NO_AUTH_PROVIDERS and default_model and default_model.strip():
+        dynamic_default = default_provider in NO_AUTH_PROVIDERS or default_provider in OPTIONAL_AUTH_PROVIDERS
+        if dynamic_default and default_model and default_model.strip():
             return self.resolve(default_provider, default_model, allow_dynamic=True)
         avail = self.get_available()
         if not avail:
@@ -361,6 +383,9 @@ class ModelRegistry:
         if model.provider in NO_AUTH_PROVIDERS:
             return {"ok": True, "apiKey": "", "headers": {}}
         key = self._auth.get_api_key(model.provider)
+        if model.provider in OPTIONAL_AUTH_PROVIDERS and (not key or _is_placeholder_key(key)):
+            # No key configured: the local server answers unauthenticated.
+            return {"ok": True, "apiKey": "", "headers": {}}
         headers: dict[str, Any] = {}
         if not key or _is_placeholder_key(key):
             # Fall back to a subscription-OAuth access token when present
@@ -549,7 +574,7 @@ class ModelRegistry:
         self._auth.remove_provider_credentials(provider)
 
     def requires_api_key(self, provider: str) -> bool:
-        return provider not in NO_AUTH_PROVIDERS
+        return provider not in NO_AUTH_PROVIDERS and provider not in OPTIONAL_AUTH_PROVIDERS
 
     def get_provider_auth_status(self, provider: str) -> dict[str, Any]:
         return {

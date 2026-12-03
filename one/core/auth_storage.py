@@ -25,6 +25,8 @@ PROVIDER_ENV_MAP = {
     "mistral": "MISTRAL_API_KEY",
     "groq": "GROQ_API_KEY",
     "chatgpt": "CHATGPT_API_KEY",
+    # Optional bearer: a local Strata server answers without a key.
+    "strata": "STRATA_API_KEY",
 }
 
 
