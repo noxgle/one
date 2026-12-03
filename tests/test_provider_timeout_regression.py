@@ -133,8 +133,14 @@ def _short_idle(agent: AgentSession, seconds: float = 0.05) -> None:
 @pytest.mark.asyncio
 async def test_streaming_activity_extends_idle_window_and_cleans_up(tmp_path: Path) -> None:
     agent = _mk_agent(tmp_path)
-    _short_idle(agent)
-    provider = _StreamingProvider([(0.03, "a", False), (0.03, "b", False), (0.03, "c", False)], 0.03)
+    # A 0.2 s idle window with 0.1 s gaps leaves a wide scheduling margin
+    # (unlike the old few-millisecond margin), yet the 0.5 s stream runs longer
+    # than one window: if activity stopped extending the watchdog it would time
+    # out mid-stream.
+    _short_idle(agent, 0.2)
+    provider = _StreamingProvider(
+        [(0.1, "a", False), (0.1, "b", False), (0.1, "c", False), (0.1, "d", False)], 0.1
+    )
     agent.providers = {"openai": provider}
 
     await agent._invoke_provider([])
@@ -148,15 +154,16 @@ async def test_tool_call_fragments_extend_idle_window_and_emit_progress(tmp_path
     and surface a throttled tool_call_progress event, so a large tool call does
     not falsely time out."""
     agent = _mk_agent(tmp_path)
-    _short_idle(agent)
-    # Four 300-char fragments arrive 0.04s apart, under the 0.05s idle window,
-    # with no text or reasoning in between. Without on_tool_call_delta advancing
-    # the watchdog, the gap between fragments would trip the idle timeout. The
-    # 512-char throttle forces an emit after the second fragment, so the first
-    # emitted value must be the cumulative 600 (not the last fragment's 300).
+    # The idle window is 0.4 s while fragments arrive every 0.15 s: a wide,
+    # scheduling-tolerant margin, yet the whole stream lasts 0.6 s, so a
+    # watchdog that ignored tool-call fragments would time out before the
+    # stream finishes. The 512-char throttle forces an emit after the second
+    # fragment, so the first emitted value must be the cumulative 600 (not the
+    # last fragment's 300).
+    _short_idle(agent, 0.4)
     fragment = "x" * 300
     provider = _ToolCallStreamingProvider(
-        [(0.04, fragment), (0.04, fragment), (0.04, fragment), (0.04, fragment)], 0.01
+        [(0.15, fragment), (0.15, fragment), (0.15, fragment), (0.15, fragment)], 0.01
     )
     agent.providers = {"openai": provider}
     events: list[dict[str, Any]] = []
@@ -207,7 +214,7 @@ async def test_tool_call_fragments_do_not_suppress_real_idle_timeout(tmp_path: P
 @pytest.mark.asyncio
 async def test_streaming_idle_ignores_whitespace_but_reasoning_resets_it(tmp_path: Path) -> None:
     agent = _mk_agent(tmp_path)
-    _short_idle(agent)
+    _short_idle(agent, 0.2)
     provider = _StreamingProvider([(0.03, "reasoning", True), (0.01, "   ", False)], 0.01)
     agent.providers = {"openai": provider}
 
@@ -232,8 +239,11 @@ async def test_whitespace_only_stream_hits_meaningful_token_idle_timeout(tmp_pat
 @pytest.mark.asyncio
 async def test_stream_activity_precedes_slow_event_callback(tmp_path: Path) -> None:
     agent = _mk_agent(tmp_path)
-    _short_idle(agent)
-    agent.subscribe(lambda event: __import__("time").sleep(0.08) if event["type"] == "message_update" else None)
+    # The callback blocks for twice the idle window. Activity must be recorded
+    # before subscribers run, otherwise the provider would look idle and time
+    # out. 0.2 s vs 0.4 s keeps a wide scheduling margin.
+    _short_idle(agent, 0.2)
+    agent.subscribe(lambda event: __import__("time").sleep(0.4) if event["type"] == "message_update" else None)
     agent.providers = {"openai": _StreamingProvider([(0, "meaningful streamed text", False)])}
 
     await agent._invoke_provider([])

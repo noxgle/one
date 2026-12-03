@@ -93,15 +93,25 @@ packaging, Docker, and documentation checks on every PR.
 
 ### Focused feedback while editing
 
+The default local selector maps your edited files to the related tests and falls
+back to the full suite when a change cannot be mapped safely:
+
 ```bash
+scripts/test-changed.sh --base origin/main
+scripts/test-changed.sh --base origin/main --dry-run
 scripts/test.sh tools -x          # tool behavior, approval, budget
 scripts/test.sh tui -k paste      # one TUI behavior
 scripts/test.sh --help            # list every suite
 ```
 
+`scripts/test.sh` suites are hand-maintained lists, not a complete dependency
+graph: if a test is not in the relevant suite, name it explicitly or run the full
+suite. See `website/src/content/docs/maintainers/test_strategy.md` for the
+selector rules and CI layout.
+
 | Suite | Covers |
 | --- | --- |
-| `quick` | Fast smoke baseline: settings and SDK. Not a substitute for the full suite. |
+| `quick` | Fast `-m smoke` baseline: settings and SDK. Not a substitute for validating a change or the full suite. |
 | `mcp` | MCP client and shutdown tests |
 | `tui` | Textual TUI tests, including golden snapshots |
 | `providers` | Provider adapter and payload tests |
@@ -111,7 +121,11 @@ scripts/test.sh --help            # list every suite
 | `cli` | Headless/run mode, intake, image, cross-platform, diagnostic CLI |
 | `rpc` | JSON-RPC mode and snapshots |
 | `core` | Agent loop, settings, events, sessions |
-| `sessions` | Session manager and session branching |
+| `sessions` | Sessions, persistence, checkpoints, branching |
+| `presets` | Presets, capability policy, manual-command policy |
+| `compaction` | Compaction, retention, rehydrate |
+| `runs` | Run context, budget, usage, pricing, history |
+| `doctor` | Doctor setup, readiness, migrations, repairs |
 | `failed`, `last` | Previously failing tests (`pytest --lf`); may run everything with no last-failure cache |
 | `all`, `full` | Complete suite, equivalent to `.venv/bin/python -m pytest -q` |
 

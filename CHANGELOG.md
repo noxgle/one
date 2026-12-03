@@ -8,6 +8,27 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+### Changed
+
+- **Test feedback loop** — added `scripts/test-changed.sh` (backed by
+  `scripts/test_changed.py`), which maps changed files to related unit,
+  integration, and contract tests against the merge-base of `--base`
+  (`origin/main` by default), merges multi-area selections without duplicates,
+  and falls back to the full suite for shared test infrastructure, CI,
+  packaging, project configuration, or unmapped paths. `--dry-run` prints the
+  selection without running pytest.
+- **`scripts/test.sh`** — `quick` now runs `-m smoke`; the themed suites were
+  refreshed to cover every current test module and gained `presets`,
+  `compaction`, `runs`, and `doctor` groups. The help text states that the
+  suites are hand-maintained lists, not a dependency graph.
+- **CI** — the full suite on Ubuntu/Python 3.12 is the required pre-merge gate
+  and reports `--durations=30`; other OS/Python combinations run change-selected
+  tests on pull requests; the complete matrix runs nightly; the duplicate
+  post-suite `tests/test_cross_platform_smoke.py` job was removed.
+- **Provider timeout regression tests** — replaced the 10 ms scheduling margin
+  with idle windows and fragment gaps that keep a wide, load-tolerant margin
+  while still failing if tool-call fragments stop extending the watchdog.
+
 ### Added
 
 - **Strata provider adapter** — `strata` is now a first-class provider for

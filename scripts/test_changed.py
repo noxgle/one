@@ -1,0 +1,640 @@
+#!/usr/bin/env python3
+"""Select tests related to a local or pull-request change.
+
+The selector is deliberately conservative: it prefers a wider test set over a
+narrower one, and falls back to the complete suite whenever it cannot map a
+changed path to a trustworthy set of tests.
+
+``scripts/test-changed.sh`` is the user-facing wrapper. Keeping the selection
+logic in Python makes it importable by tests without executing pytest.
+"""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+# A change to any of these paths invalidates per-component reasoning: test
+# infrastructure, project configuration, packaging, CI, or the selector itself.
+FULL_TRIGGERS: tuple[str, ...] = (
+    "pyproject.toml",
+    "setup.cfg",
+    "setup.py",
+    "tox.ini",
+    "pytest.ini",
+    "requirements*.txt",
+    "MANIFEST.in",
+    "Dockerfile",
+    "docker/**",
+    ".dockerignore",
+    ".github/**",
+    "scripts/**",
+    "tests/conftest.py",
+    "tests/__init__.py",
+    "tests/support/**",
+    "tests/fixtures/**",
+    "tests/snapshots/**",
+    "one/__init__.py",
+    "one/config.py",
+)
+
+# Documentation-only changes do not exercise Python behavior. They still run
+# through lint and the documentation build in CI.
+DOCUMENTATION_PATTERNS: tuple[str, ...] = (
+    "docs/**",
+    "website/**",
+    "landing_page/**",
+    "README.md",
+    "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "AGENTS.md",
+    "TODO.md",
+    "LICENSE",
+)
+
+
+@dataclass(frozen=True)
+class Rule:
+    name: str
+    path_patterns: tuple[str, ...]
+    test_patterns: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Selection:
+    full: bool
+    tests: tuple[str, ...]
+    rules: tuple[str, ...]
+    fallback_reason: str | None = None
+    documentation_only: bool = False
+    ignored: tuple[str, ...] = field(default_factory=tuple)
+
+
+# Explicit component mapping. Test patterns may be globs, resolved against the
+# tests that actually exist, so renamed/new test modules are included and
+# removed modules never break the selector.
+RULES: tuple[Rule, ...] = (
+    Rule(
+        "providers",
+        ("one/providers/**",),
+        (
+            "tests/test_providers.py",
+            "tests/test_provider_payloads.py",
+            "tests/test_extra_providers.py",
+            "tests/test_ollama_provider.py",
+            "tests/test_provider_timeout_regression.py",
+            "tests/test_llama_cpp_adapter.py",
+            "tests/test_strata_adapter.py",
+            "tests/test_codex_affinity.py",
+            "tests/test_codex_cache_fallback.py",
+            "tests/test_provider_cache_telemetry.py",
+            "tests/test_temperature.py",
+            "tests/test_thinking_levels.py",
+            "tests/test_agent_timeouts_limits.py",
+            "tests/test_agent_retry_abort.py",
+            "tests/test_stream_suppression.py",
+            "tests/test_event_snapshots.py",
+        ),
+    ),
+    Rule(
+        "provider-native-compaction",
+        ("one/providers/native_compaction.py",),
+        (
+            "tests/test_compaction_native_provider.py",
+            "tests/test_compaction_native_session.py",
+            "tests/test_compaction_native.py",
+            "tests/test_compaction_prefix_reuse.py",
+        ),
+    ),
+    Rule(
+        "tools",
+        ("one/tools/**",),
+        (
+            "tests/test_tools.py",
+            "tests/test_apply_patch.py",
+            "tests/test_plan_tool.py",
+            "tests/test_ask_user.py",
+            "tests/test_approval.py",
+            "tests/test_budget.py",
+            "tests/test_tool_output_pruning.py",
+            "tests/test_read_image_tool.py",
+            "tests/test_unlimited_steps.py",
+            "tests/test_capability_error_policy.py",
+            "tests/test_manual_command_policy.py",
+            "tests/test_agent_tool_calls.py",
+            "tests/test_agent_tool_parsing.py",
+            "tests/test_tool_text_protocols.py",
+            "tests/test_subagents.py",
+            "tests/test_spawn_subagent_errors.py",
+            "tests/test_web_connect.py",
+            "tests/test_web_connect_runtime.py",
+            "tests/test_write_tool_diagnostic.py",
+        ),
+    ),
+    Rule(
+        "agent-loop",
+        (
+            "one/core/agent_session.py",
+            "one/core/event_bus.py",
+            "one/core/types.py",
+            "one/core/tool_text_protocols.py",
+        ),
+        (
+            "tests/test_agent_*.py",
+            "tests/test_activity_watchdog.py",
+            "tests/test_budget.py",
+            "tests/test_capability_error_policy.py",
+            "tests/test_context_budget.py",
+            "tests/test_elapsed_timing.py",
+            "tests/test_event_snapshots.py",
+            "tests/test_stream_suppression.py",
+            "tests/test_steering_mode_queue.py",
+            "tests/test_system_prompt.py",
+            "tests/test_unlimited_steps.py",
+        ),
+    ),
+    Rule(
+        "tui",
+        (
+            "one/modes/tui_mode.py",
+            "one/modes/tui_commands.py",
+            "one/modes/tui_transcript.py",
+            "one/core/threaded_agent_runtime.py",
+            "one/core/agent_runtime_facade.py",
+            "one/core/tui_runtime_host.py",
+            "one/diagnostics/tui_responsiveness.py",
+        ),
+        (
+            "tests/test_tui_*.py",
+            "tests/test_agent_runtime_facade.py",
+            "tests/test_interactive_mode.py",
+            "tests/test_event_snapshots.py",
+            "tests/test_elapsed_timing.py",
+        ),
+    ),
+    Rule(
+        "rpc",
+        ("one/modes/rpc_mode.py", "one/modes/rpc_types.py"),
+        (
+            "tests/test_rpc_*.py",
+            "tests/test_image_cli_rpc.py",
+            "tests/test_cli_presets.py",
+            "tests/test_event_snapshots.py",
+        ),
+    ),
+    Rule(
+        "modes",
+        (
+            "one/modes/run_mode.py",
+            "one/modes/print_mode.py",
+            "one/modes/interactive_mode.py",
+            "one/modes/jsonl.py",
+            "one/modes/local_provider_setup.py",
+            "one/__main__.py",
+        ),
+        (
+            "tests/test_run_*.py",
+            "tests/test_headless_e2e.py",
+            "tests/test_intake.py",
+            "tests/test_image_cli_rpc.py",
+            "tests/test_interactive_mode.py",
+            "tests/test_cross_platform_smoke.py",
+            "tests/test_local_provider_setup.py",
+            "tests/test_tui_local_provider_setup.py",
+        ),
+    ),
+    Rule(
+        "sessions-persistence",
+        (
+            "one/core/session_manager.py",
+            "one/core/persistence.py",
+            "one/core/checkpoints.py",
+            "one/core/durable*.py",
+        ),
+        (
+            "tests/test_session_*.py",
+            "tests/test_persistence.py",
+            "tests/test_checkpoint*.py",
+            "tests/test_agent_checkpoint_integration.py",
+            "tests/test_durable_evidence.py",
+            "tests/test_handoff.py",
+            "tests/test_preset_sessions.py",
+            "tests/test_subagent_history.py",
+            "tests/test_elapsed_timing.py",
+        ),
+    ),
+    Rule(
+        "mcp",
+        ("one/mcp/**",),
+        (
+            "tests/test_mcp*.py",
+            "tests/test_preset_mcp_*.py",
+            "tests/test_subagent_mcp_servers.py",
+            "tests/test_tui_mcp_browser.py",
+        ),
+    ),
+    Rule(
+        "presets-policy",
+        (
+            "one/core/presets.py",
+            "one/core/tool_policy.py",
+            "one/core/manual_command_policy.py",
+        ),
+        (
+            "tests/test_presets.py",
+            "tests/test_preset_*.py",
+            "tests/test_cli_presets.py",
+            "tests/test_subagent_presets.py",
+            "tests/test_tui_preset_shortcut.py",
+            "tests/test_manual_command_policy.py",
+        ),
+    ),
+    Rule(
+        "compaction",
+        ("one/core/compaction/**",),
+        ("tests/test_compaction*.py",),
+    ),
+    Rule(
+        "runs",
+        ("one/core/run_*.py",),
+        (
+            "tests/test_run_*.py",
+            "tests/test_context_budget.py",
+            "tests/test_elapsed_timing.py",
+        ),
+    ),
+    Rule(
+        "doctor",
+        ("one/core/doctor/**",),
+        ("tests/test_doctor*.py",),
+    ),
+    Rule(
+        "auth",
+        (
+            "one/core/auth_storage.py",
+            "one/core/oauth.py",
+            "one/core/provider_login.py",
+        ),
+        (
+            "tests/test_auth*.py",
+            "tests/test_oauth*.py",
+            "tests/test_login_validation.py",
+            "tests/test_complete_credential_removal.py",
+            "tests/test_config_paths.py",
+            "tests/test_provider_payloads.py",
+        ),
+    ),
+    Rule(
+        "settings",
+        ("one/core/settings_manager.py",),
+        (
+            "tests/test_settings*.py",
+            "tests/test_config_paths.py",
+            "tests/test_temperature.py",
+            "tests/test_context_budget.py",
+            "tests/test_settings_prompt_cache.py",
+        ),
+    ),
+    Rule(
+        "models-registry",
+        ("one/core/model_registry.py", "one/core/model_catalog.py", "one/core/run_pricing.py"),
+        (
+            "tests/test_model_catalog.py",
+            "tests/test_generate_model_catalog.py",
+            "tests/test_pricing_registry.py",
+            "tests/test_provider_cache_telemetry.py",
+            "tests/test_local_provider_setup.py",
+            "tests/test_preset_model_overrides.py",
+            "tests/test_tui_model_picker.py",
+            "tests/test_tui_local_provider_setup.py",
+            "tests/test_run_pricing.py",
+        ),
+    ),
+    Rule(
+        "resources-extensions",
+        ("one/resources/**", "one/extensions/**"),
+        (
+            "tests/test_extension*.py",
+            "tests/test_resource_loader.py",
+            "tests/test_skills.py",
+            "tests/test_frontmatter_parser.py",
+            "tests/test_system_prompt.py",
+            "tests/test_default_skill_installer.py",
+            "tests/test_logo_asset.py",
+        ),
+    ),
+    Rule(
+        "cli",
+        ("one/cli/**",),
+        (
+            "tests/test_run_mode.py",
+            "tests/test_headless_e2e.py",
+            "tests/test_intake.py",
+            "tests/test_image_cli_rpc.py",
+            "tests/test_cross_platform_smoke.py",
+            "tests/test_auth_and_cli.py",
+            "tests/test_cli_presets.py",
+            "tests/test_doctor_cli.py",
+            "tests/test_interactive_mode.py",
+            "tests/test_complete_credential_removal.py",
+            "tests/test_config_paths.py",
+            "tests/test_python_source_attribution.py",
+            "tests/test_sdk_smoke.py",
+            "tests/test_landing_deploy.py",
+        ),
+    ),
+    Rule(
+        "attachments-images",
+        ("one/core/attachments.py", "one/core/clipboard_image.py", "one/tools/read_image.py"),
+        (
+            "tests/test_image_attachments.py",
+            "tests/test_clipboard_image.py",
+            "tests/test_image_cli_rpc.py",
+            "tests/test_tui_image_input.py",
+            "tests/test_read_image_tool.py",
+        ),
+    ),
+    Rule(
+        "subagents",
+        ("one/core/subagent*.py", "one/tools/spawn_subagent.py"),
+        (
+            "tests/test_subagent*.py",
+            "tests/test_spawn_subagent_errors.py",
+            "tests/test_handoff.py",
+        ),
+    ),
+    Rule(
+        "local-provider-setup",
+        ("one/core/local_provider_setup.py",),
+        (
+            "tests/test_local_provider_setup.py",
+            "tests/test_tui_local_provider_setup.py",
+        ),
+    ),
+    Rule(
+        "diagnostics",
+        ("one/diagnostics/**",),
+        (
+            "tests/test_diagnostic_*.py",
+            "tests/test_tui_responsiveness.py",
+        ),
+    ),
+)
+
+
+def _normalize(path: str) -> str:
+    """Normalize a git path without stripping legitimate leading dots.
+
+    ``str.lstrip("./")`` would turn ``.github/workflows/ci.yml`` into
+    ``github/workflows/ci.yml`` and silently bypass the full-suite triggers.
+    """
+    normalized = path.replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    return normalized.lstrip("/")
+
+
+def _matches(path: str, pattern: str) -> bool:
+    return fnmatch.fnmatchcase(path, pattern)
+
+
+def _expand(patterns: tuple[str, ...], available_tests: set[str]) -> set[str]:
+    selected: set[str] = set()
+    for pattern in patterns:
+        if any(ch in pattern for ch in "*?["):
+            selected.update(t for t in available_tests if _matches(t, pattern))
+        elif pattern in available_tests:
+            selected.add(pattern)
+    return selected
+
+
+def select_tests(
+    changed_files: list[str] | tuple[str, ...],
+    available_tests: set[str] | None = None,
+) -> Selection:
+    """Map changed repository paths to test files.
+
+    ``available_tests`` is the set of existing test paths relative to the
+    repository root. It is injectable for tests; by default the real tests
+    directory is scanned.
+    """
+    if available_tests is None:
+        available_tests = {
+            path.relative_to(REPO_ROOT).as_posix()
+            for path in (REPO_ROOT / "tests").glob("test_*.py")
+        }
+
+    changed = sorted({_normalize(path) for path in changed_files if path})
+    selected: set[str] = set()
+    applied: list[str] = []
+    ignored: list[str] = []
+    full_reason: str | None = None
+    documentation_only = False
+
+    for path in changed:
+        if path.startswith("tests/") and path.endswith(".py") and "/fixtures/" not in path:
+            if path in available_tests:
+                if path not in selected:
+                    applied.append(f"{path} (changed test module)")
+                selected.add(path)
+                continue
+
+        if _matches(path, "tests/**") and (
+            "/fixtures/" in path or "/support/" in path or path.endswith("conftest.py")
+        ):
+            full_reason = f"{path}: shared test infrastructure"
+            break
+
+        if any(_matches(path, pattern) for pattern in FULL_TRIGGERS):
+            full_reason = f"{path}: test, CI, packaging, or project configuration"
+            break
+
+        if any(_matches(path, pattern) for pattern in DOCUMENTATION_PATTERNS):
+            ignored.append(path)
+            documentation_only = True
+            continue
+
+        matched_any = False
+        for rule in RULES:
+            if not any(_matches(path, pattern) for pattern in rule.path_patterns):
+                continue
+            matched_any = True
+            expanded = _expand(rule.test_patterns, available_tests)
+            if not expanded:
+                full_reason = f"{path}: rule {rule.name!r} resolved to no existing tests"
+                break
+            selected.update(expanded)
+            if rule.name not in applied:
+                applied.append(f"{rule.name} ({path})")
+        if full_reason:
+            break
+        if not matched_any:
+            full_reason = f"{path}: no component mapping; using the full suite"
+            break
+
+    if full_reason:
+        return Selection(
+            full=True,
+            tests=(),
+            rules=tuple(applied),
+            fallback_reason=full_reason,
+            documentation_only=False,
+            ignored=tuple(ignored),
+        )
+
+    if not selected:
+        if documentation_only:
+            return Selection(
+                full=False,
+                tests=(),
+                rules=(),
+                documentation_only=True,
+                ignored=tuple(ignored),
+            )
+        # No changes or only ignorable files: nothing to run, but do not claim
+        # coverage for unknown paths (those already triggered the fallback).
+        return Selection(full=False, tests=(), rules=())
+
+    return Selection(
+        full=False,
+        tests=tuple(sorted(selected)),
+        rules=tuple(applied),
+        documentation_only=documentation_only,
+        ignored=tuple(ignored),
+    )
+
+
+def _run_git(args: list[str]) -> str:
+    result = subprocess.run(
+        ["git", *args],
+        cwd=REPO_ROOT,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return result.stdout
+
+
+def _git_ref_exists(ref: str) -> bool:
+    try:
+        _run_git(["rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"])
+    except subprocess.CalledProcessError:
+        return False
+    return True
+
+
+def resolve_base(base: str | None) -> str:
+    candidates = [base] if base else ["origin/main", "main"]
+    for candidate in candidates:
+        if candidate and _git_ref_exists(candidate):
+            return candidate
+    raise RuntimeError(
+        f"cannot resolve base ref {base!r}; pass --base <branch-or-sha>"
+    )
+
+
+def detect_changed_files(base_ref: str | None = None) -> tuple[list[str], str]:
+    """Return changed files versus the merge-base of the base ref and HEAD."""
+    base = resolve_base(base_ref)
+    try:
+        merge_base = _run_git(["merge-base", base, "HEAD"]).strip()
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(f"cannot find merge-base for {base!r}") from error
+    tracked = _run_git(
+        ["diff", "--name-only", "--diff-filter=ACMRT", merge_base]
+    ).splitlines()
+    untracked = _run_git(["ls-files", "--others", "--exclude-standard"]).splitlines()
+    changed = sorted({line.strip() for line in [*tracked, *untracked] if line.strip()})
+    return changed, merge_base
+
+
+def _report(selection: Selection, changed: list[str], base_desc: str) -> None:
+    print(f"test-changed: changed files vs {base_desc}")
+    if changed:
+        for path in changed:
+            print(f"  changed: {path}")
+    else:
+        print("  (no changed files)")
+    if selection.rules:
+        print("rules applied:")
+        for rule in selection.rules:
+            print(f"  - {rule}")
+    if selection.ignored:
+        print("documentation-only files:")
+        for path in selection.ignored:
+            print(f"  - {path}")
+    if selection.full:
+        print(f"fallback: FULL SUITE ({selection.fallback_reason})")
+    elif selection.documentation_only and not selection.tests:
+        print("selection: no Python tests needed (documentation-only change)")
+    elif not selection.tests:
+        print("selection: no tests selected (no relevant changes)")
+    else:
+        print(f"selection: {len(selection.tests)} test module(s)")
+        for path in selection.tests:
+            print(f"  {path}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Run tests related to changed files, or the full suite as a safe fallback."
+    )
+    parser.add_argument(
+        "--base",
+        help="base branch or SHA (default: origin/main, then main)",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="print the selection and command without running pytest",
+    )
+    parser.add_argument(
+        "--list",
+        action="store_true",
+        help="alias for --dry-run",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        changed, merge_base = detect_changed_files(args.base)
+    except (RuntimeError, subprocess.CalledProcessError) as error:
+        print(f"test-changed: {error}", file=sys.stderr)
+        print("test-changed: falling back to the full suite", file=sys.stderr)
+        changed, merge_base = [], "unresolved base (full fallback)"
+
+    selection = select_tests(changed)
+    _report(selection, changed, f"merge-base {merge_base}")
+
+    if args.dry_run or args.list:
+        if selection.full:
+            print("command: python -m pytest -q")
+        elif selection.tests:
+            print("command: python -m pytest -q " + " ".join(selection.tests))
+        else:
+            print("command: (nothing to run)")
+        return 0
+
+    if not selection.full and not selection.tests:
+        print("test-changed: nothing to run")
+        return 0
+
+    python = REPO_ROOT / ".venv" / "bin" / "python"
+    executable = str(python) if python.exists() else sys.executable
+    command = [executable, "-m", "pytest", "-q"]
+    if not selection.full:
+        command.extend(selection.tests)
+    print("test-changed: " + " ".join(command))
+    return subprocess.run(command, cwd=REPO_ROOT).returncode
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

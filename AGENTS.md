@@ -17,12 +17,38 @@
 - Before tests or manual CLI runs, isolate state in the current shell with
   `export ONE_CODING_AGENT_DIR="$(mktemp -d)"`; preserve that environment for
   subsequent commands (each new shell needs its own export).
+- Default local validation for a change: `scripts/test-changed.sh --base origin/main`.
+  It selects tests related to the changed files, prints the detected changes,
+  applied rule, selected tests and any fallback reason. It uses
+  `.venv/bin/python` when available and falls back to broader tests (ultimately
+  the full suite) when a change cannot be mapped safely. `--dry-run` prints the
+  selection and command without running pytest.
+- Validation order: (1) tests for the changed module, (2) related component and
+  contract tests selected by the script, (3) full suite in the situations below.
+  Do not run the full suite after every small edit, and do not treat
+  `scripts/test.sh quick` as sufficient validation of a change: it is only a
+  fast smoke baseline (`-m smoke`).
 - Focused suites: `scripts/test.sh tools -x`, `scripts/test.sh tui -k paste`,
   or `scripts/test.sh --help` for all suites. These use `.venv/bin/python`
   when available. `failed`/`last` uses `--lf` and can run everything without
   a last-failure cache; `quick` is not a substitute for full verification.
-- Full verification, in order: `.venv/bin/python -m pytest -q`,
-  `.venv/bin/ruff check .`, then `git diff --check`.
+- The `scripts/test.sh` suites are hand-maintained lists, not a dependency
+  graph. A test missing from a suite must be named explicitly, or the full
+  suite must be used; new test modules should be added to the relevant suites.
+- Run the full `.venv/bin/python -m pytest -q` when: the user asks for it; the
+  change touches cross-cutting/contract behavior (events, runtime boundary,
+  CLI, session integration); test infrastructure (`tests/conftest.py`,
+  fixtures, support, snapshots), CI, project configuration, dependencies or
+  packaging; or `scripts/test-changed.sh` reports a full-suite fallback.
+- Full verification before declaring a task done, in order:
+  `.venv/bin/python -m pytest -q`, `.venv/bin/ruff check .`, then
+  `git diff --check`.
+- Local validation by the agent is separate from CI: CI must still run the full
+  suite on the Linux/Python 3.12 baseline before merge, while the complete
+  OS/Python matrix runs nightly and before releases.
+- xdist is not a default. Do not add `-n auto` unless worker state isolation is
+  confirmed and a measurable gain is demonstrated; see
+  `website/src/content/docs/maintainers/test_strategy.md`.
 - Focus one test: `.venv/bin/python -m pytest
   tests/test_event_snapshots.py::test_event_snapshot_abort_path`.
 - TUI snapshots: `ONE_UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q
