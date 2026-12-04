@@ -8,6 +8,17 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+### Added
+
+- **Models manager (Ctrl+P → Models)** — a dedicated TUI screen to add, edit,
+  delete, and set a default model across builtin and `models.json` entries. The
+  add/edit form accepts provider, model ID, optional base URL, context window,
+  reasoning/image flags, and an **API key**; local Ollama / llama.cpp / Strata
+  setup (including *Fetch models*) moved here from the Ctrl+K picker. Builtin
+  models can be deleted permanently through a `"disabled": true` tombstone in
+  `models.json`. API keys are stored per provider in `auth.json`, never in
+  `models.json` or the UI, and cannot be read back after saving.
+
 ### Changed
 
 - **Test feedback loop** — added `scripts/test-changed.sh` (backed by

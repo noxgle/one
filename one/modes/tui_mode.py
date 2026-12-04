@@ -65,17 +65,9 @@ _UI_MAX_COALESCED_DELTA_BYTES = 512
 # height. Tail follow is therefore rechecked after two subsequent layout turns;
 # this is viewport-only work and does not relax the transcript paint cap.
 _STREAM_FOLLOW_LAYOUT_RECONCILES = 5
-# Model-picker buttons that open the local-server setup screen, keyed by widget
-# id.  Order is the on-screen order; every value must be a provider accepted by
-# one.core.local_provider_setup.LOCAL_PROVIDER_NAMES.
-_MODEL_PICKER_CONFIGURE_PROVIDERS = {
-    "model-picker-ollama": "ollama",
-    "model-picker-llama": "llama.cpp",
-    "model-picker-strata": "strata",
-}
 # Builtin placeholder entries that describe a local server rather than a served
-# model.  Selecting one opens the setup screen instead of activating an id the
-# server almost certainly does not serve.
+# model.  Selecting one opens the Models manager (the old local setup moved
+# there) instead of activating an id the server almost certainly does not serve.
 _MODEL_PICKER_PLACEHOLDER_MODELS = frozenset({
     ("ollama", "local"),
     ("llama.cpp", "local"),
@@ -97,6 +89,8 @@ class TuiSessionView:
         self._snapshot: dict[str, Any] = {"epoch": 0, "sidebar": {}, "messages": []}
         self._models: list[dict[str, Any]] = []
         self._models_epoch = -1
+        self._model_entries: list[dict[str, Any]] = []
+        self._model_entries_epoch = -1
         self._listeners: list[Any] = []
         self._off: Any = None
 
@@ -200,6 +194,32 @@ class TuiSessionView:
         # Preserve the complete host DTO so UI capability details do not cross
         # the runtime boundary or silently lose false/unknown distinctions.
         return [SimpleNamespace(**{snake_case(key): value for key, value in item.items()}) for item in self._models]
+
+    async def model_entries(self) -> list[dict[str, Any]]:
+        """Fetch the complete Models-screen entries through bounded pages."""
+        if self._model_entries_epoch != self.epoch:
+            entries: list[dict[str, Any]] = []
+            offset = 0
+            while True:
+                page = await self.command("models_entries", offset=offset, limit=100)
+                if page.get("epoch") != self.epoch:
+                    return []
+                items = page.get("entries")
+                if not isinstance(items, list):
+                    break
+                entries.extend(dict(item) for item in items if isinstance(item, dict))
+                next_offset = page.get("nextOffset")
+                if not isinstance(next_offset, int) or next_offset <= offset:
+                    break
+                offset = next_offset
+            self._model_entries = entries
+            self._model_entries_epoch = self.epoch
+        return [dict(item) for item in self._model_entries]
+
+    def invalidate_model_cache(self) -> None:
+        """Drop caches after a mutation so picker and Models re-read the registry."""
+        self._models_epoch = -1
+        self._model_entries_epoch = -1
 
     def subscribe(self, listener: Any) -> Any:
         self._listeners.append(listener)
@@ -1963,8 +1983,7 @@ if TEXTUAL_AVAILABLE:
             color: $text-muted; overflow: hidden;
         }
         #model-picker-error { height: auto; color: $error; }
-        #model-picker-actions, #model-picker-configure { height: 3; }
-        #model-picker-configure Button { width: 1fr; min-width: 0; }
+        #model-picker-actions { height: 3; }
         #model-picker-actions Button { width: 1fr; height: 3; min-height: 3; min-width: 0; margin: 0 1 0 0; border: round $border; }
         #model-picker-actions Button {
             background: $panel; color: $foreground; background-tint: transparent;
@@ -2004,10 +2023,6 @@ if TEXTUAL_AVAILABLE:
                     yield Button("Session (Enter)", id="model-picker-session", variant="primary")
                     yield Button("Default (Ctrl+S)", id="model-picker-default")
                     yield Button("Cancel (Esc)", id="model-picker-cancel")
-                with Horizontal(id="model-picker-configure"):
-                    yield Button("Configure Ollama", id="model-picker-ollama")
-                    yield Button("Configure llama.cpp", id="model-picker-llama")
-                    yield Button("Configure Strata", id="model-picker-strata")
 
         def on_mount(self) -> None:
             self.call_after_refresh(self._initialize)
@@ -2089,12 +2104,6 @@ if TEXTUAL_AVAILABLE:
         def on_button_pressed(self, event: Button.Pressed) -> None:
             if event.button.id == "model-picker-cancel":
                 self.dismiss()
-            elif event.button.id in _MODEL_PICKER_CONFIGURE_PROVIDERS:
-                provider = _MODEL_PICKER_CONFIGURE_PROVIDERS.get(event.button.id)
-                if provider is None:
-                    self._choose(event.button.id == "model-picker-default")
-                    return
-                self._configure(provider)
             else:
                 self._choose(event.button.id == "model-picker-default")
 
@@ -2104,21 +2113,20 @@ if TEXTUAL_AVAILABLE:
                 model = self._filtered[listing.highlighted]
                 if ((str(self._value(model, "provider")), str(self._value(model, "id"))) in _MODEL_PICKER_PLACEHOLDER_MODELS
                         and self._value(model, "metadata_source") != "models.json"):
-                    self._configure(str(self._value(model, "provider")))
+                    self._open_models(str(self._value(model, "provider")))
                     return
                 self._applying = True
                 self.query_one("#model-picker-error", Static).update("")
                 self.app._choose_picker_model(self, self._filtered[listing.highlighted], save_default)
 
-        def _configure(self, provider: str) -> None:
-            from one.modes.local_provider_setup import LocalProviderSetup
-
+        def _open_models(self, provider: str) -> None:
+            from one.modes.models_manager import ModelsManager
             if self._applying or self.app.session.is_streaming:
                 return
             def configured(saved: bool | None) -> None:
                 if saved and self.is_mounted and self.app.screen is self:
                     self.dismiss()
-            self.app.push_screen(LocalProviderSetup(provider), configured)
+            self.app.push_screen(ModelsManager(provider=provider), configured)
 
         def finish_apply(self, error: str | None) -> None:
             self._applying = False
@@ -2938,6 +2946,8 @@ if TEXTUAL_AVAILABLE:
                 return
             if action.id == "model":
                 self.action_show_model_picker()
+            elif action.id == "models":
+                self.action_show_models()
             elif action.id == "cooperation":
                 self.action_toggle_cooperation()
             elif action.id == "subagents":
@@ -8802,6 +8812,17 @@ if TEXTUAL_AVAILABLE:
                 asyncio.create_task(self._open_detached_model_picker())
                 return
             self._open_model_picker(list(self.session.model_registry.get_available()))
+
+        def action_show_models(self) -> None:
+            """Open the Models manager (add/edit/delete model configurations)."""
+            from one.modes.models_manager import ModelsManager
+
+            if len(self.screen_stack) > 1:
+                return
+            if self.session.is_streaming:
+                self._write("Model changes are unavailable while a response is streaming. Abort or wait, then try again.", "warn")
+                return
+            self.push_screen(ModelsManager())
 
         async def _open_detached_model_picker(self) -> None:
             session = self.session

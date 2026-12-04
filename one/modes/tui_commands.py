@@ -44,6 +44,7 @@ def command_actions(state: dict) -> list[CommandAction]:
         CommandAction("stats", "Session statistics", "Show statistics for this session.", "Session", "", "/stats", ("statystyki",)),
         CommandAction("history", "Session history", "Show this session's history.", "Session", "", "/history", ("historia",)),
         CommandAction("model", "Select model", "Choose the model used by the agent.", "Model & agent", "Ctrl+K", "/model", ("model",), not streaming, streaming_reason if streaming else ""),
+        CommandAction("models", "Models", "Add, edit, or remove model configurations.", "Model & agent", "", "", ("modele", "konfiguracja-modeli"), not streaming, streaming_reason if streaming else ""),
         CommandAction("preset", "Select preset", "Choose the active capability preset.", "Model & agent", "Shift+Tab", "", ("preset", "profil"), not streaming, streaming_reason if streaming else ""),
         CommandAction("thinking", "Thinking level", "Set the agent thinking level.", "Model & agent", "", "/thinking", ("myslenie", "myślenie")),
         CommandAction("temperature", "Temperature", "Set the response temperature.", "Model & agent", "", "/temperature", ("temperatura",)),

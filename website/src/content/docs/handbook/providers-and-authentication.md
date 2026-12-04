@@ -55,17 +55,17 @@ images are rejected before the request is sent.
 
 For local models, no key is required:
 
-In the TUI, press **Ctrl+K**, then choose **Configure Ollama**,
-**Configure llama.cpp**, or **Configure Strata**. Selecting an unconfigured
-`local` (or `strata`) placeholder also opens setup. Enter the server URL,
-optionally click **Fetch server models** to
-list models already available on that server, then select a model or enter its
-exact ID manually. **Save & use** writes the model URL to global `models.json`,
-saves provider/model defaults in global `settings.json`, and activates the model.
-The dialog previews both paths and respects `ONE_CODING_AGENT_DIR` and XDG.
-To skip discovery, press Enter in the URL field to focus **Manual model ID**,
-type the exact model ID, and press Enter again to save. The form scrolls in
-compact terminals while Save/Cancel and progress/error feedback remain visible.
+In the TUI, press **Ctrl+P** and choose **Models**, then **Add model**.
+Select the provider (Ollama, llama.cpp, or Strata), enter the server base URL,
+and optionally click **Fetch models** to list models already available on that
+server; select one or type the exact model ID. Saving writes the entry to global
+`models.json`; tick **Set as default model** to save the provider/model default
+in global `settings.json` and activate it. Selecting an unconfigured `local`
+(or `strata`) placeholder in the **Ctrl+K** picker opens the same Models screen
+with the provider preselected. The screen respects `ONE_CODING_AGENT_DIR` and
+XDG, and a form error keeps it open with feedback. The same form also accepts an
+API key: it is stored per provider in `auth.json` — never in `models.json` — so a
+blank field keeps the existing key and **Remove stored key** clears it.
 
 Run Ollama, `llama-server`, or a Strata server with a loaded model separately;
 ONE does not install servers or download model weights. Opening the dialog makes
