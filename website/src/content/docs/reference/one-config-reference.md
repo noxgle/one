@@ -284,7 +284,12 @@ Invalid `pricing` → a registry error (`Invalid pricing for ...`).
 * **Duplicate** `(provider, id)` pairs are deduplicated; later definitions
   (models.json) override built-in entries, BUT known built-in capabilities win
   over a stale persisted `false` (e.g. input_image).
-* **Built-in models** (`BUILTIN_MODELS`) are always available: openai (gpt-4.1,
+* **Disabled tombstones:** an entry with `"disabled": true` (for example
+  `{"id": "gpt-4o", "disabled": true}`) hides that model from every registry
+  consumer, including a builtin. The Models screen (Ctrl+P → Models) writes these
+  when a builtin is deleted, and saving the ID again clears the tombstone.
+* **Built-in models** (`BUILTIN_MODELS`) are always available unless hidden by a
+  tombstone: openai (gpt-4.1,
   gpt-4o), anthropic (claude-3-7/3-5-haiku), gemini (2.5-pro/flash), openrouter,
   ollama-cloud (glm-5, glm-5.3-flash), llama.cpp/ollama (`local`), strata
   (`strata`), xai (grok-4),

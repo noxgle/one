@@ -159,8 +159,10 @@ layout, and sidebar visibility have submenus. Esc returns from a submenu or
 closes the command center; Ctrl+P closes the command center directly. Opening
 and cancelling it preserves the conversation draft.
 
-Choose **Sessions** to open the [session browser](sessions-and-configuration.md#tui-session-browser), or
-**Select model** to open the model picker below.
+Choose **Sessions** to open the [session browser](sessions-and-configuration.md#tui-session-browser),
+**Select model** to open the model picker below, or **Models** to add, edit, and
+remove model configurations (including the local Ollama / llama.cpp / Strata
+setup that used to live in the model picker).
 
 #### Theme picker (Ctrl+P → Theme)
 
@@ -193,7 +195,32 @@ reasoning capability, and image-input capability appear below the list.
 
 Model changes are blocked during generation. A selection failure leaves the
 picker open with feedback. The meaning of Ctrl+S here is local to this window;
-in the main conversation it toggles subagents.
+in the main conversation it toggles subagents. The picker no longer configures
+providers: choosing an unconfigured `local` (or `strata`) placeholder opens the
+**Models** screen with that provider preselected.
+
+#### Models manager (Ctrl+P → Models)
+
+**Models** lists every registered model — builtin entries and your
+`models.json` entries — with its provider, URL, context window, reasoning and
+vision support, and auth status. Builtin entries are marked `builtin`, persisted
+ones `models.json`, and the current/default model `●`/`D`.
+
+- **Add model** opens a form with provider, model ID, optional base URL, context
+  window, reasoning/image checkboxes, and an optional **API key**. For Ollama,
+  llama.cpp, and Strata, **Fetch models** lists models already served at that URL
+  (it never downloads models) so you can pick an ID.
+- **Edit** writes an override into `models.json`, so even a builtin model can be
+  given a custom URL, context window, or capabilities.
+- **Delete** removes a `models.json` entry, or hides a builtin model permanently
+  by writing a disabled tombstone (`{"id": "...", "disabled": true}`). You cannot
+  delete the model currently in use or the default model.
+- **Set default** saves the selection as the startup default and activates it.
+
+The **API key is stored per provider** in `auth.json` (`apiKeys[provider]`), never
+in `models.json` or the UI. A blank key keeps the existing one; **Remove stored
+key** clears it. A form error keeps the editor open with the message, and changes
+are blocked while a response is streaming.
 
 ### TUI `/bash` command profile
 

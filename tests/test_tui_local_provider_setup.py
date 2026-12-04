@@ -18,6 +18,7 @@ from one.core.settings_manager import SettingsManager
 from one.core.threaded_agent_runtime import RuntimeBootstrapSpec
 from one.core.tui_runtime_host import TUI_COMMANDS, TuiRuntimeHost
 from one.modes.local_provider_setup import LocalProviderSetup
+from one.modes.models_manager import ModelEditor, ModelsManager
 from one.modes.tui_mode import TuiSessionView, _OneTextualApp
 from tests.support.tui import _mk_app_session
 
@@ -45,17 +46,22 @@ async def test_placeholder_opens_setup_offline_and_manual_save(tmp_path, monkeyp
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, LocalProviderSetup)
-        assert app.screen._ready
-        assert str(session.settings_manager._global_path) in str(app.screen.query_one("#local-provider-paths", Static).render())
-        app.screen.query_one("#local-provider-model", Input).value = "manual-model"
-        app.screen.query_one("#local-provider-url", Input).value = "http://example.test:123/v1"
-        await pilot.click("#local-provider-save")
+        assert isinstance(app.screen, ModelsManager)
+        assert app.screen._provider_filter == provider
+        app.screen._open_editor(None, provider=provider)
         await pilot.pause()
-        assert len(app.screen_stack) == 1
-        assert session.model.id == "manual-model"
-        assert session.model.base_url == ("http://example.test:123/v1" if provider == "ollama" else "http://example.test:123")
-        assert json.loads(session.settings_manager._global_path.read_text())["defaultModel"] == "manual-model"
+        assert isinstance(app.screen, ModelEditor)
+        app.screen.query_one("#model-id", Input).value = "manual-model"
+        app.screen.query_one("#model-url", Input).value = "http://example.test:123/v1"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        # Editing saves the entry and closes the editor; Models stays open.
+        assert isinstance(app.screen, ModelsManager)
+        entries = {e["id"]: e for e in app.screen._entries}
+        assert "manual-model" in entries
+        expected_url = "http://example.test:123/v1" if provider == "ollama" else "http://example.test:123"
+        assert entries["manual-model"]["url"] == expected_url
+        assert json.loads(session.model_registry._models_path.read_text())["providers"][provider][0]["id"] == "manual-model"
 
 
 @pytest.mark.asyncio
@@ -69,8 +75,7 @@ async def test_configure_button_fetch_select_failure_and_cancel(tmp_path, monkey
     monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: original(transport=httpx.MockTransport(handler), **kwargs))
     app = _OneTextualApp(session)
     async with app.run_test(size=(110, 42)) as pilot:
-        await pilot.press("ctrl+k")
-        await pilot.click("#model-picker-ollama")
+        app.push_screen(LocalProviderSetup("ollama"))
         await pilot.pause()
         assert isinstance(app.screen, LocalProviderSetup)
         assert not requests
@@ -87,7 +92,7 @@ async def test_configure_button_fetch_select_failure_and_cancel(tmp_path, monkey
         assert "repair" in str(app.screen.query_one("#local-provider-message", Static).render())
         assert session.model.id == "gpt-4.1"
         await pilot.press("escape")
-        assert len(app.screen_stack) == 2
+        assert len(app.screen_stack) == 1
         assert not session.settings_manager._global_path.exists()
 
 
@@ -102,8 +107,7 @@ async def test_discovery_ignores_stale_url_and_session(tmp_path, monkeypatch):
     monkeypatch.setattr("one.core.local_provider_setup._discover", discover)
     app = _OneTextualApp(session)
     async with app.run_test(size=(110, 42)) as pilot:
-        await pilot.press("ctrl+k")
-        await pilot.click("#model-picker-ollama")
+        app.push_screen(LocalProviderSetup("ollama"))
         await pilot.pause()
         screen = app.screen
         await pilot.click("#local-provider-fetch")
@@ -146,9 +150,7 @@ async def test_threaded_wizard_uses_owner_loop_and_rejects_stale_dto(tmp_path, m
             "provider": "ollama", "url": "http://test/v1", "model": "m", "epoch": view.epoch + 1})
         assert not result["ok"] and "Session changed" in result["error"]
         async with app.run_test(size=(110, 42)) as pilot:
-            await pilot.press("ctrl+k")
-            await pilot.pause()
-            await pilot.click("#model-picker-llama")
+            app.push_screen(LocalProviderSetup("llama.cpp"))
             await pilot.pause()
             assert isinstance(app.screen, LocalProviderSetup) and app.screen._ready
             app.screen.query_one("#local-provider-model", Input).value = "thread-model"
@@ -167,8 +169,7 @@ async def test_busy_after_open_does_not_save(tmp_path, monkeypatch):
     session = configured_session(tmp_path)
     app = _OneTextualApp(session)
     async with app.run_test(size=(110, 42)) as pilot:
-        await pilot.press("ctrl+k")
-        await pilot.click("#model-picker-ollama")
+        app.push_screen(LocalProviderSetup("ollama"))
         await pilot.pause()
         session._is_streaming = True
         app.screen.query_one("#local-provider-model", Input).value = "m"
@@ -269,8 +270,7 @@ async def test_compact_manual_entry_real_keyboard_persists(tmp_path, monkeypatch
     app = _OneTextualApp(view)
     try:
         async with app.run_test(size=size) as pilot:
-            await pilot.press("ctrl+k")
-            await pilot.click("#model-picker-ollama")
+            app.push_screen(LocalProviderSetup("ollama"))
             await pilot.pause()
             screen = app.screen
             assert isinstance(screen, LocalProviderSetup) and screen._ready
@@ -346,8 +346,7 @@ async def test_compact_fetch_progress_error_retry_and_keyboard_selection(tmp_pat
     app = _OneTextualApp(view)
     try:
         async with app.run_test(size=size) as pilot:
-            await pilot.press("ctrl+k")
-            await pilot.click("#model-picker-ollama")
+            app.push_screen(LocalProviderSetup("ollama"))
             await pilot.pause()
             screen = app.screen
             assert await pilot.click("#local-provider-fetch")
@@ -691,9 +690,7 @@ async def test_strata_configure_button_opens_setup_and_saves(tmp_path, monkeypat
     session = configured_session(tmp_path)
     app = _OneTextualApp(session)
     async with app.run_test(size=(110, 42)) as pilot:
-        await pilot.press("ctrl+k")
-        await pilot.pause()
-        await pilot.click("#model-picker-strata")
+        app.push_screen(LocalProviderSetup("strata"))
         await pilot.pause()
         assert isinstance(app.screen, LocalProviderSetup)
         assert app.screen._ready
@@ -727,8 +724,8 @@ async def test_builtin_strata_placeholder_selects_setup_not_the_placeholder_id(t
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert isinstance(app.screen, LocalProviderSetup)
-        assert app.screen.provider == "strata"
+        assert isinstance(app.screen, ModelsManager)
+        assert app.screen._provider_filter == "strata"
         assert session.model.id == "gpt-4.1"
 
 

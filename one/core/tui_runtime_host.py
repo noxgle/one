@@ -550,6 +550,8 @@ class TuiRuntimeHost:
             return await self.abort()
         if command == "models_page" and set(payload) == {"offset", "limit"}:
             return self.models_page(payload["offset"], payload["limit"])
+        if command == "models_entries" and set(payload) == {"offset", "limit"}:
+            return await self.models_entries(payload["offset"], payload["limit"])
         if command == "evidence_page" and set(payload) == {"evidence_id", "offset", "epoch"}:
             return self.evidence_page(payload["evidence_id"], payload["offset"], payload["epoch"])
         if command == "assistant_page" and set(payload) == {"ref", "offset", "limit", "width", "epoch"}:
@@ -1021,6 +1023,35 @@ class TuiRuntimeHost:
             "epoch": self._epoch, "offset": offset, "total": len(available), "models": models, "nextOffset": next_offset,
         })
 
+    async def models_entries(self, offset: Any, limit: Any) -> dict[str, Any]:
+        """Paged Models-screen projection: no API keys, no runtime objects."""
+        if not isinstance(offset, int) or offset < 0 or not isinstance(limit, int) or not 1 <= limit <= _MODELS_PAGE_SIZE:
+            raise ValueError("invalid model entry page")
+        from one.core.models_manager import models_registry_operation
+
+        result = await models_registry_operation(self._session(), "models_entries", {})
+        entries = result.get("entries") if isinstance(result.get("entries"), list) else []
+        page: list[dict[str, Any]] = []
+        upper = min(offset + limit, len(entries))
+        for index in range(offset, upper):
+            candidate = dict(entries[index])
+            response = {
+                "epoch": self._epoch, "offset": offset, "total": len(entries),
+                "entries": [*page, candidate],
+                "nextOffset": index + 1 if index + 1 < len(entries) else None,
+            }
+            encoded = len(json.dumps(response, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+            if encoded > _MODELS_PAGE_MAX_BYTES:
+                if not page:
+                    raise ValueError("model entry is too large to display; shorten its provider or model ID")
+                break
+            page.append(candidate)
+        next_offset = offset + len(page) if offset + len(page) < len(entries) else None
+        return self._json({
+            "epoch": self._epoch, "offset": offset, "total": len(entries),
+            "entries": page, "nextOffset": next_offset,
+        })
+
     def evidence_page(self, evidence_id: Any, offset: Any, epoch: Any) -> dict[str, Any]:
         if epoch != self._epoch or not isinstance(evidence_id, str) or not evidence_id or not isinstance(offset, int) or offset < 0:
             raise ValueError("stale or invalid evidence request")
@@ -1305,10 +1336,52 @@ class TuiRuntimeHost:
         next_offset = offset + len(sessions) if offset + len(sessions) < len(available) else None
         return self._json({"sessions": sessions, "nextOffset": next_offset}, maximum=_SESSION_LIST_PAGE_MAX_BYTES)
 
+    async def _models_ui_operation(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+        """Validate and run a Models-screen mutation on the owner loop."""
+        from one.core.models_manager import models_registry_operation
+
+        schemas: dict[str, set[str]] = {
+            "models_save": {
+                "provider", "model", "url", "contextWindow", "reasoning",
+                "inputImage", "apiKey", "clearKey", "makeDefault", "epoch",
+            },
+            "models_delete": {"provider", "model", "epoch"},
+            "models_default": {"provider", "model", "epoch"},
+            "models_discover": {"provider", "url", "epoch"},
+        }
+        if set(payload) != schemas[operation]:
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        if type(payload["epoch"]) is not int or payload["epoch"] != self._epoch:
+            return {"ok": False, "error": "Session changed; reopen Models."}
+        for field in ("provider", "model", "url", "apiKey"):
+            if field in payload and not isinstance(payload[field], str):
+                raise ValueError(f"invalid TUI operation payload: {operation}")
+        for field in ("reasoning", "inputImage", "clearKey", "makeDefault"):
+            if field in payload and not isinstance(payload[field], bool):
+                raise ValueError(f"invalid TUI operation payload: {operation}")
+        context_window = payload.get("contextWindow")
+        if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int)):
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        session = self._session()
+        if session.is_streaming or getattr(session, "_is_compacting", False):
+            return {"ok": False, "error": "Wait for the current response to finish before changing models."}
+        epoch = self._epoch
+        result = await models_registry_operation(
+            session,
+            operation,
+            {key: value for key, value in payload.items() if key != "epoch"},
+            is_current=lambda: epoch == self._epoch and session is self._session() and not self._disposed,
+        )
+        if epoch != self._epoch or session is not self._session():
+            return {"ok": False, "error": "Session changed; reopen Models and review saved configuration."}
+        return result
+
     async def ui_operation(self, operation: str, payload: Any) -> dict[str, Any]:
         """Explicit, UI-facing mutations.  Keep this list auditable; no reflection."""
         if not isinstance(payload, dict):
             raise ValueError("invalid TUI operation payload")
+        if operation in {"models_save", "models_delete", "models_default", "models_discover"}:
+            return await self._models_ui_operation(operation, payload)
         schemas: dict[str, set[str]] = {
             "set_theme": {"theme"},
             "set_thinking": {"level"},
@@ -2058,6 +2131,7 @@ TUI_COMMANDS = frozenset(
         "prompt",
         "abort",
         "models_page",
+        "models_entries",
         "evidence_page",
         "assistant_page",
         "history_page",

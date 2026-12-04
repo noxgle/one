@@ -291,3 +291,34 @@ async def test_session_button_label_survives_hover_focus_and_press(tmp_path: Pat
             assert button.styles.border_top[0] == "round"
             frame = "\n".join(strip.text for strip in picker._compositor.render_strips())
             assert "Session (Enter)" in frame
+
+
+@pytest.mark.asyncio
+async def test_model_picker_has_no_local_configure_buttons(tmp_path: Path) -> None:
+    """Local server setup moved to the Models screen."""
+    from textual.widgets import Button
+
+    app = _OneTextualApp(_mk_app_session(tmp_path, runtime_key="dummy"))
+    with patch.object(app.session.model_registry, "get_available", return_value=_models()):
+        async with app.run_test(size=(80, 24)) as pilot:
+            picker = await _open_picker(app, pilot)
+            ids = {button.id for button in picker.query(Button)}
+            assert ids == {"model-picker-session", "model-picker-default", "model-picker-cancel"}
+            assert not picker.query("#model-picker-configure")
+
+
+@pytest.mark.asyncio
+async def test_placeholder_opens_models_manager(tmp_path: Path) -> None:
+    from one.modes.models_manager import ModelsManager
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test(size=(100, 30)) as pilot:
+        await pilot.press("ctrl+k")
+        await pilot.pause()
+        search = app.screen.query_one("#model-picker-search")
+        search.value = "llama.cpp local"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsManager)
+        assert app.screen._provider_filter == "llama.cpp"

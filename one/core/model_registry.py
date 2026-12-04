@@ -136,18 +136,28 @@ def _is_placeholder_key(key: str | None) -> bool:
 class ModelRegistry:
     def __init__(self, auth_storage: AuthStorage, models_path: str | None = None, *, read_only: bool = False) -> None:
         self._auth = auth_storage
-        self._models: list[ModelInfo] = [ModelInfo(**vars(model)) for model in BUILTIN_MODELS]
+        self._models: list[ModelInfo] = []
         self._models_path = Path(models_path or get_models_path())
         self.catalog = ModelCatalog(self._models_path.parent)
         self._errors: list[dict[str, Any]] = []
         # Guard: refuse to overwrite a known-malformed models.json.
         self._models_path_is_locked: bool = False
+        # Builtin/registered IDs disabled through models.json tombstones.  They
+        # stay out of ``_models`` so every consumer sees the same projection.
+        self._suppressed: set[tuple[str, str]] = set()
+        self._load_persisted(read_only=read_only)
+
+    def _load_persisted(self, *, read_only: bool = False) -> None:
+        """Rebuild ``_models`` from builtins + models.json, minus tombstones."""
+        out: list[ModelInfo] = [ModelInfo(**vars(model)) for model in BUILTIN_MODELS]
+        suppressed: set[tuple[str, str]] = set()
+        locked = False
         p = self._models_path
         if p.exists():
             data, err = load_json_text_safe(p)
             if err is not None:
                 self._errors.append({"scope": "models", "error": err})
-                self._models_path_is_locked = True
+                locked = True
             elif isinstance(data, dict):
                 providers = data.get("providers", {})
                 if not isinstance(providers, dict):
@@ -168,7 +178,10 @@ class ModelRegistry:
                             continue
                         for model in models:
                             if isinstance(model, dict) and model.get("id"):
-                                self._models.append(
+                                if model.get("disabled") is True:
+                                    suppressed.add((provider, str(model["id"])))
+                                    continue
+                                out.append(
                                 ModelInfo(
                                     provider=provider,
                                     id=model["id"],
@@ -201,12 +214,20 @@ class ModelRegistry:
                 self._errors.append(
                     {"scope": "models", "error": ValueError("models state is not a JSON object")}
                 )
-                self._models_path_is_locked = True
+                locked = True
             # Tighten existing file/dir on POSIX.
             if not read_only:
                 ensure_private_dir(p.parent)
                 ensure_private_file(p, 0o600)
-        self._models = self._dedupe_models(self._models)
+        self._models_path_is_locked = locked
+        self._suppressed = suppressed
+        self._models = self._dedupe_models(
+            [model for model in out if (model.provider, model.id) not in suppressed]
+        )
+
+    def reload_persisted(self) -> None:
+        """Reload models.json into memory without losing catalog or auth."""
+        self._load_persisted()
 
     def drain_errors(self) -> list[dict[str, Any]]:
         out = self._errors[:]
@@ -562,6 +583,104 @@ class ModelRegistry:
         atomic_write_text(self._models_path, json.dumps(data, indent=2) + "\n")
         # After a successful write the file is known-good again.
         self._models_path_is_locked = False
+
+    def _load_models_document_for_write(self) -> dict[str, Any]:
+        """Load models.json for a mutation, refusing to overwrite bad data."""
+        if self._models_path_is_locked:
+            raise RuntimeError(
+                "models.json is malformed or not a JSON object; "
+                "repair it before changing models"
+            )
+        data: dict[str, Any] = {}
+        if self._models_path.exists():
+            loaded_data, err = load_json_text_safe(self._models_path)
+            if err is not None or not isinstance(loaded_data, dict):
+                self._errors.append(
+                    {"scope": "models", "error": err or ValueError("models state is not a JSON object")}
+                )
+                self._models_path_is_locked = True
+                raise RuntimeError(
+                    "models.json is malformed or not a JSON object; "
+                    "repair it before changing models"
+                )
+            data = loaded_data
+        providers = data.setdefault("providers", {})
+        if not isinstance(providers, dict):
+            self._models_path_is_locked = True
+            raise RuntimeError("models.json providers is not an object; repair it before changing models")
+        return data
+
+    @staticmethod
+    def _provider_entries(data: dict[str, Any], provider: str) -> list[dict[str, Any]]:
+        providers = data["providers"]
+        entries = providers.setdefault(provider, [])
+        if not isinstance(entries, list) or any(
+            not isinstance(entry, dict) or not isinstance(entry.get("id"), str) or not entry["id"].strip()
+            for entry in entries
+        ):
+            raise RuntimeError(f"models.json providers.{provider} is malformed; repair it before changing models")
+        return entries
+
+    def upsert_model(self, provider: str, entry: dict[str, Any]) -> None:
+        """Create or update a models.json entry, then reload in-memory state.
+
+        Unknown keys in an existing entry are preserved.  ``disabled`` is always
+        cleared because saving an entry means the model is enabled again.
+        """
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider is required")
+        model_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(model_id, str) or not model_id.strip() or model_id != model_id.strip():
+            raise ValueError("model ID is required")
+        data = self._load_models_document_for_write()
+        entries = self._provider_entries(data, provider)
+        matches = [item for item in entries if item["id"] == model_id]
+        if len(matches) > 1:
+            raise ValueError("Duplicate model IDs in configuration; repair it before saving.")
+        target = matches[0] if matches else {"id": model_id}
+        target.pop("disabled", None)
+        if "url" in entry:
+            if entry["url"] in (None, ""):
+                target.pop("url", None)
+                target.pop("baseUrl", None)
+            else:
+                target["url"] = entry["url"]
+        if "contextWindow" in entry:
+            window = _positive_limit(entry["contextWindow"])
+            if window is None:
+                target.pop("contextWindow", None)
+            else:
+                target["contextWindow"] = window
+        if "reasoning" in entry:
+            target["reasoning"] = bool(entry["reasoning"])
+        if "inputImage" in entry:
+            target["inputImage"] = bool(entry["inputImage"])
+        if not matches:
+            entries.append(target)
+        atomic_write_text(self._models_path, json.dumps(data, indent=2) + "\n")
+        ensure_private_file(self._models_path, 0o600)
+        self._models_path_is_locked = False
+        self.reload_persisted()
+
+    def delete_model(self, provider: str, model_id: str) -> None:
+        """Remove a models.json entry or tombstone a builtin model."""
+        if not isinstance(provider, str) or not provider.strip():
+            raise ValueError("provider is required")
+        if not isinstance(model_id, str) or not model_id.strip():
+            raise ValueError("model ID is required")
+        data = self._load_models_document_for_write()
+        entries = self._provider_entries(data, provider)
+        builtin = any(item.provider == provider and item.id == model_id for item in BUILTIN_MODELS)
+        remaining = [item for item in entries if item["id"] != model_id]
+        if builtin:
+            remaining.append({"id": model_id, "disabled": True})
+        elif len(remaining) == len(entries):
+            raise ValueError(f"Model {provider}/{model_id} is not configured.")
+        data["providers"][provider] = remaining
+        atomic_write_text(self._models_path, json.dumps(data, indent=2) + "\n")
+        ensure_private_file(self._models_path, 0o600)
+        self._models_path_is_locked = False
+        self.reload_persisted()
 
     def set_stored_api_key(self, provider: str, api_key: str) -> None:
         self._auth.set_stored_api_key(provider, api_key)
