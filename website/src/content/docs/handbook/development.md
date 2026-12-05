@@ -19,7 +19,7 @@ line and answer review questions about it.
    [pull requests](https://github.com/noxgle/one/pulls), including closed threads,
    and add new evidence to an existing thread when it covers your problem.
 2. Read `AGENTS.md` and the documentation for the component you want to change.
-   `TODO.md` lists open work; `CHANGELOG.md` lists shipped behavior.
+   `CHANGELOG.md` lists shipped behavior.
 3. Agree on scope in an issue **before** substantial features, refactors,
    architecture changes, event-contract changes, preset or capability-policy
    changes, new defaults, or dependency changes. Agreement on scope does not

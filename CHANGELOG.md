@@ -401,7 +401,7 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   describes shared limits, estimated costs, cancellation, resume and public
   inspection interfaces. End-to-end regression coverage and release preparation
   are complete; final full verification passed on 2026-11-04: 2719 tests (2 skipped),
-  Ruff and `git diff --check` all passed (see [TODO.md](TODO.md)).
+  Ruff and `git diff --check` all passed.
 
 - **Preset documentation** — document current frontmatter validation and file limits,
   MCP server selection, wildcard and omission behavior, reserved preset ID collisions,
@@ -446,8 +446,8 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   Explicit, identity-bound `models.json` pricing uses schema version 1, a schedule
   version/source, USD per million tokens and decimal rates; no builtin price
   fallback. Missing or contradictory usage retains conservative reservations and
-  accounting uncertainty. See [configuration, pricing schema example and focused
-  test evidence](TODO.md#konfiguracja-i-jawny-schemat-cen).
+  accounting uncertainty. See [runs and pricing configuration](docs/RUNS.md) and
+  the focused `tests/test_run_*.py` evidence.
 - **Execution-tree stop and bounded cleanup** — root abort, deadline and budget
   exhaustion propagate through descendants; subtree cancellation preserves
   siblings and pending questions are cleaned up. Cleanup waits are bounded
@@ -578,6 +578,16 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 - **Architecture reference corrections** — the tool registry count, dispatch
   notes, test suite inventory and version reference now match `one/tools/index.py`,
   `one/core/agent_session.py`, `scripts/test.sh --help` and `one/config.py`.
+
+### Removed
+
+- **Repository `TODO.md`** — the scratch roadmap file was removed and every
+  reference to it was dropped from `AGENTS.md`, `README.md`, `CONTRIBUTING.md`,
+  `CHANGELOG.md`, the portal docs, the default `one` skill and
+  `scripts/test_changed.py`. Open work is tracked in GitHub issues and pull
+  requests; shipped behavior stays in `CHANGELOG.md`, and the compaction design
+  and gate status live in
+  [compaction](website/src/content/docs/library/compaction.md).
 
 ## [0.1.106] - 2026-10-26
 

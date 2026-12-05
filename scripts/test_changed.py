@@ -57,7 +57,6 @@ DOCUMENTATION_PATTERNS: tuple[str, ...] = (
     "CHANGELOG.md",
     "CONTRIBUTING.md",
     "AGENTS.md",
-    "TODO.md",
     "LICENSE",
 )
 

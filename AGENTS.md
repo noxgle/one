@@ -6,9 +6,9 @@
   console command are `one`.
 - `main` is the integration branch. Create a feature branch for changes. Do not
   commit, push, merge, tag, or create a PR unless explicitly requested.
-- If present, read `TODO.md` for current open work. Before substantial changes,
-  also read `CHANGELOG.md` for user-facing changes, Git history for implementation
-  details, and `CONTRIBUTING.md` for contributor/release guidance.
+- Before substantial changes, read `CHANGELOG.md` for user-facing changes, Git
+  history for implementation details, and `CONTRIBUTING.md` for contributor/release
+  guidance.
 
 ## Commands
 
@@ -181,8 +181,8 @@
   for tasks, `handbook/` for usage, `library/` for in-depth material, `reference/`
   for inventories, and `maintainers/` for deployment and audit status. `docs/*.md`
   are compatibility pointers; do not restore parallel article copies there.
-- Read `website/src/content/docs/maintainers/migration.md` and the implementation
-  status near the end of `TODO.md`. Migrated material and generated inventories
+- Read `website/src/content/docs/maintainers/migration.md` for documentation audit
+  status. Migrated material and generated inventories
   are not a completed semantic audit; keep explicit coverage gaps truthful.
 - Astro + Starlight is a separate local toolchain, not a Python runtime dependency.
   Use Node.js 22.23.4+ (the minimum Astro 7 accepts) and npm 10.8.2+. From `website/`: `npm ci`, `npm run dev`,

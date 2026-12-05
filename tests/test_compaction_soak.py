@@ -1,7 +1,7 @@
 """T050: compaction-ladder soak + fault injection (scaled, offline, deterministic).
 
 The default run is deliberately small so it is CI-fast. Set ``ONE_SOAK_FULL=1``
-to run the full-size soak described in TODO.md (up to 200k messages). Every run
+to run the full-size soak (up to 200k messages). Every run
 asserts the compaction invariants after each turn:
 
 * **INV-P (Progress)** — a committed transformation reduces the measured request

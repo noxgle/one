@@ -47,4 +47,5 @@ This initial portal does **not** claim the proposal's exhaustive semantic audit:
   by the offline build. Do not represent these as verified production examples.
 
 These gaps are release gates for declaring full completion of the original
-proposal, not hidden claims of coverage. Repository `TODO.md` tracks them.
+proposal, not hidden claims of coverage. This section is the authoritative list;
+follow-up work is tracked in [issues](https://github.com/noxgle/one/issues).
