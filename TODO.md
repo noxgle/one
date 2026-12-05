@@ -1,568 +1,496 @@
-# TODO — Models manager (nowe okno TUI) i API key przy dodawaniu modelu
-
-> **STATUS: COMPLETED** — implemented on branch `one/models-manager`
-> (v0.1.160). Full suite green: 3828 passed, 2 skipped; `ruff check .` and
-> `git diff --check` clean. Docs build not run here (Node 20 present, Astro needs
-> >=22.23.4).
+# TODO — Niezawodna kompaktacja kontekstu (Compaction Ladder v3)
 
 ## Goal
 
-W TUI pojawia się nowe okno **Models**, otwierane z command center (Ctrl+P →
-„Models”), w którym użytkownik może:
+Agent ONE musi działać nieprzerwanie tygodnie, miesiące i lata bez sytuacji, w której tura kończy się błędem z powodu kompaktacji kontekstu. Stan docelowy:
 
-1. zobaczyć wszystkie znane modele (wbudowane i zapisane w `models.json`),
-2. **dodać** nowy model (provider, model ID, opcjonalny URL serwera/endpointu,
-   opcjonalne okno kontekstu, opcjonalny **API key**),
-3. **edytować** istniejący wpis (nadpisać model wbudowany lub zmienić wpis
-   `models.json`),
-4. **usunąć** model (wpis `models.json` albo trwałe wyłączenie modelu
-   wbudowanego).
-
-Konfiguracja Ollama / llama.cpp / Strata zostaje **przeniesiona** z okna
-„Select model” (Ctrl+K) do okna Models — picker zostaje wyłącznie wyborem modelu.
-Klucz API jest przechowywany **per provider** w `auth.json` (nie w
-`models.json`), zgodnie z obecnym `/login`; pole klucza jest częścią formularza
-dodawania/edycji modelu.
-
-Docelowo modele wbudowane mają zniknąć; ten plan wprowadza już mechanizm
-trwałego wyłączania wpisów wbudowanych (tombstone), ale nie usuwa ich z kodu.
+1. Każdy request, którego pełny payload mieści się w zweryfikowanym limicie endpointu wraz z minimalnym outputem i marginesem estymacji, jest wysyłany — bez abortu wyłącznie z powodu planistycznego `input_budget`.
+2. Ostatni poziom kompaktacji jest deterministyczny i bezmodelowy: redukuje payload do limitu, gdy istnieje bezpieczna granica, albo jawnie dowodzi, że request jest niemożliwy do zmniejszenia bez naruszenia danych atomowych.
+3. Porażka kompaktacji nie mutuje trwałej historii ani evidence; osobny rekord audytowy próby jest dozwolony.
+4. Pamięć, ledger, evidence i plik sesji mają twarde capy z rotacją/archiwizacją.
+5. Każda redukcja ma atrybucję: tier, powód, tokensBefore/tokensAfter, availableTokens, elapsed.
 
 ## Context and evidence
 
-- **Confirmed:** `one/modes/tui_mode.py:1938-2133` — `_ModelPicker` (ModalScreen)
-  z wyszukiwaniem, filtrem providera, listą `OptionList`, przyciskami
-  Session/Default/Cancel oraz rzędem `#model-picker-configure` z przyciskami
-  „Configure Ollama”, „Configure llama.cpp”, „Configure Strata”
-  (mapowanie `_MODEL_PICKER_CONFIGURE_PROVIDERS`, linie 71-75).
-- **Confirmed:** `one/modes/tui_mode.py:2089-2121` — `_ModelPicker.on_button_pressed`
-  i `_configure()`; placeholdery `_MODEL_PICKER_PLACEHOLDER_MODELS`
-  (`ollama/local`, `llama.cpp/local`, `strata/strata`) otwierają setup zamiast
-  aktywować ID.
-- **Confirmed:** `one/modes/tui_commands.py:46` — akcja `"model"` = „Select
-  model” (Ctrl+K). `one/modes/tui_mode.py:2885-2898` buduje listę akcji,
-  `_execute_center_action` (2934-2956) dispatchuje po `action.id`.
-- **Confirmed:** `one/modes/tui_mode.py:1762-1903` — `_CommandCenter` (Ctrl+P) z
-  podmenu; nowe okno trzeba dodać jako akcję i push_screen, nie podmenu wartości.
-- **Confirmed:** `one/modes/local_provider_setup.py:17-259` — `LocalProviderSetup`
-  (ModalScreen[bool]): URL, „Fetch server models”, ręczny model ID, Save & use,
-  Cancel; zapis przez `local_provider_operation` / `TuiSessionView.command("ui", ...)`.
-- **Confirmed:** `one/core/local_provider_setup.py:28` — `LOCAL_PROVIDER_NAMES =
-  ("ollama","llama.cpp","strata")`; 31-43 walidacja URL; 120-218 operacje
-  `local_provider_config|models|save` (zapis `models.json` + `settings.json`,
-  wykrywanie konfliktów projektu, `atomic_write_text`, `set_model`).
-- **Confirmed:** `one/core/model_registry.py:38-107` — `BUILTIN_MODELS`;
-  109-114 `NO_AUTH_PROVIDERS`/`OPTIONAL_AUTH_PROVIDERS`; 137-209 ładowanie
-  `models.json` (`providers.<provider>[{id,url,contextWindow,…}]`);
-  241-287 `_dedupe_models` (models.json nadpisuje builtin, zachowuje vision);
-  289-318 `all/providers/models_for_provider/find/resolve`;
-  439-507 `register_models`; 509-564 `persist_models` (merge, atomic write,
-  blokada przy malformed file).
-- **Confirmed:** `one/core/model_registry.py` nie ma metody usuwania wpisu ani
-  trwałego wyłączania; `ModelInfo` (`one/core/types.py:15-43`) nie ma pola
-  `disabled`.
-- **Confirmed:** `one/core/auth_storage.py:14-30` — `PROVIDER_ENV_MAP`;
-  74-87 `set_runtime_api_key`/`set_stored_api_key`/`remove_stored_api_key`
-  (zapis do `auth.json`, `_require_writable`); 110+ `remove_provider_credentials`.
-- **Confirmed:** `one/core/tui_runtime_host.py:1312-1415` — `ui_operation` z
-  jawnymi schematami payloadów; operacje `local_provider_*` obsługiwane przez
-  `local_provider_operation` z guardem `epoch`; 2043-2073 `TUI_COMMANDS`;
-  991-1022 `models_page` (tylko `get_available()`, pagination, byte cap).
-- **Confirmed:** `one/modes/tui_mode.py:178-202` — `TuiSessionView.models()`
-  pobiera strony `models_page`; 238-243 `command()`.
-- **Confirmed:** testy: `tests/test_tui_model_picker.py` (10 testów),
-  `tests/test_tui_command_catalog.py:20-57` (dokładna kolejność/ID akcji),
-  `tests/test_tui_command_center.py` (przejście „Select model” → picker),
-  `tests/test_local_provider_setup.py`, `tests/test_tui_local_provider_setup.py`.
-- **Confirmed:** `one/config.py:13` — `VERSION = "0.1.159"`;
-  `CHANGELOG.md` ma sekcję `Unreleased`; gałąź robocza `main`.
-- **Confirmed:** dokumentacja okna wyboru:
-  `website/src/content/docs/handbook/choose-a-mode.md:123-196`;
-  `providers-and-authentication.md:58` opisuje „Ctrl+K → Configure Ollama”.
-- **Assumed:** użytkownik akceptuje, że klucz API jest wspólny dla providera
-  (format `auth.json.apiKeys[provider]`), a nie per model.
-- **Assumed:** brak sieciowej walidacji klucza podczas zapisu jest akceptowalny;
-  walidacja pozostaje w `/login` i opcjonalnym przycisku „Test” (poza zakresem).
+### Confirmed (kod i log)
+
+- Log sesji: `contextWindow=131072`, `outputReserve=16384`, `input_budget=114688`, request `117929`, `outgoingMaxTokens=13143`, `countSource=estimate`, `avgCompactionSec≈168`, `lastCompactionSec≈159`, `failed=3`, `failureReasons={other:3}`.
+- `one/core/agent_session.py:4897-4976` — `_preflight_compact`; bramka abortu `tokens > input_budget` w `4954-4959`; guard `_v2_preflight_compactions < 2` w `4929`; strike w `4949-4952`.
+- `one/core/agent_session.py:5870-5873` — latch `failure_latch` obejmuje wszystkie powody poza `manual`.
+- `one/core/agent_session.py:5880-6430` — `_compact_impl`; fallback extractive tylko dla niepoprawnego outputu; `failure` mapowany w `6408-6428`.
+- `one/core/agent_session.py:6432-6505` — `_summarize_context`; `allow_live_stream=False`, twardy timeout providera.
+- `one/core/agent_session.py:4208-4216` — rzeczywista ścieżka wysyłki liczy `max_tokens = window - request` i abortuje tylko gdy wynosi 0.
+- `one/core/compaction/policy.py:10-40` — `trigger_threshold` i `should_compact`.
+- `one/core/compaction/retention.py:56-172` — `plan_retention`; `no_safe_reduction`, `oversized_exchange`, `split_exchange`.
+- `one/core/compaction/summary.py` oraz `one/core/compaction/checkpoint.py:109-219` — `generate_checkpoint`, `validate_checkpoint`, `extractive_checkpoint`, `CheckpointFailure`, `_CompactionSummaryTooLarge`.
+- `one/core/compaction/constraints.py:27-102` — `extract_constraints`, `render_ledger`, limit 2000 tokenów bez ewiction.
+- `one/core/settings_manager.py:28-46` — domyślne `compaction` i `generation.maxOutputTokens=16384`.
+- `one/core/session_manager.py:28-34` — `CURRENT_SESSION_VERSION=4`, `EVIDENCE_MAX_RECORD_BYTES=2_000_000`, `EVIDENCE_MAX_SESSION_BYTES=32_000_000`.
+- `one/core/session_manager.py:213-234` — `_load` czyta cały JSONL do RAM.
+- `one/core/session_manager.py:566-608` — `_append_transactional` przepisuje cały plik przy commicie.
+- `one/core/session_manager.py:681-753` — `get_compaction_stats`; `743` mapuje nieznane powody na `other`.
+- `one/core/session_manager.py:1083-1103` — `_get_branch` z `insert(0, ...)` = O(n²).
+- `one/core/session_manager.py:1116-1202` — `build_session_context`; wołane przy każdym requeście providera.
+- `one/core/checkpoints.py:33-37` — `MAX_FILE=1MB`, `MAX_TOTAL=10MB`, `MAX_STORAGE=50MB`, `MAX_PATHS=100` bez ewiction.
+- `one/core/context_budget.py:49-125` — `resolve_context_budget`; `input_budget = total - reserve`.
+- `one/core/tui_runtime_host.py:605-618` — cache sidebar; `one/core/agent_runtime_facade.py:197-238` — projekcja `compaction_failed` i `compaction_end`.
+- `one/modes/tui_mode.py:5048-5087` — `_write_compaction_result`; auto pokazuje tylko jedną linię, brak brancha dla `compaction_failed`.
+- Testy: `tests/test_compaction.py`, `tests/test_compaction_v2_failures.py`, `tests/test_compaction_retention.py`, `tests/test_compaction_native_session.py`, `tests/test_compaction_rehydrate_session.py`, `tests/test_session_manager.py`, `tests/test_checkpoints.py`, `tests/test_agent_runtime_facade.py`, `tests/test_tui_rendering.py`, `tests/test_tui_commands.py`, `tests/test_tui_runtime_boundary.py`.
+
+### Assumed (do potwierdzenia w T001/T002/T003)
+
+- Główną przyczyną `failureReasons: other:3` jest timeout kompakcji: summary 4000 tokenów przy ~16 tok/s to ~250 s, a limit transportu to 120 s. Hipoteza silna, niepotwierdzona.
+- Exact token counting (`/tokenize`, `/apply-template`) nie działa w tej konfiguracji, więc triggery są estymowane z marginesem 1.15.
+- `generation.maxOutputTokens=32768` pochodzi z konfiguracji użytkownika; zmiana na 8192 natychmiast zwiększa `input_budget` do 122880 i pozwala wysłać request 117929.
+
+### Known unknowns
+
+- Czy timeout dotyczy transportu SSE, czy całego `asyncio.wait_for`.
+- Czy provider odrzuca `max_tokens` mniejsze niż summary output.
+- Realny rozmiar sesji i evidence po tygodniach pracy (brak pomiaru).
+- Dokładny narzut serializacji oraz osobne limity wejścia/wyjścia per provider/model nie są jeszcze zmierzone — T003 ma je potwierdzić.
+
+Wartości progów, limity segmentów, `minOutputTokens` i czasy timeoutów w tym dokumencie są propozycją implementacyjną do kalibracji, a nie potwierdzonym zachowaniem wszystkich providerów.
 
 ## Scope
 
-- **In scope:** nowe okno Models (lista + formularz add/edit + delete),
-  przeniesienie konfiguracji Ollama/llama.cpp/Strata do tego okna, pole API key
-  w formularzu, trwałe wyłączanie modeli wbudowanych, operacje core + runtime
-  boundary, testy, dokumentacja, CHANGELOG, bump wersji, snapshoty TUI.
-- **Out of scope:** usunięcie `BUILTIN_MODELS` z kodu (osobny, późniejszy
-  migration task), sieciowa walidacja klucza, import/eksport modeli, zmiany w
-  providerach, zarządzanie procesami serwerów lokalnych, zmiany formatu
-  `auth.json`.
-- **Non-goal:** model picker (Ctrl+K) nadal wybiera model; nie tworzy wpisów.
+- In scope: polityka triggerów, gate sendability, timeout i streaming kompakcji, latch i guard, deterministyczny fallback, eviction ledger/evidence/checkpointów, wydajność `build_session_context`, snapshot pliku sesji, attributions w stats, komunikaty TUI, testy invariantów i soak.
+- Out of scope: zmiana protokołu providerów, server-side compaction OpenAI jako wymóg, migracja danych użytkownika poza automatyczną, przepisywanie V1 na V2 lub odwrotnie, nowe UI poza kompaktacją.
 
 ## Git workflow
 
-- **Branch:** `one/models-manager`
-- Utwórz nową gałąź od bieżącego `HEAD` (`main`) przed pierwszą zmianą w źródłach.
-- Nie implementuj bezpośrednio na `main`; nie commituj, nie pushuj, nie twórz PR
-  bez wyraźnego polecenia.
-- Po zakończeniu: `git diff --check`, testy i dokumentacja wg AGENTS.md.
+- Branch: `one/compaction-reliability-v3`
+- Utwórz nowy branch od aktualnego `HEAD` przed pierwszą zmianą źródłową.
+- Nie implementuj bezpośrednio na `main`, `master` ani innym współdzielonym branchu.
+- Nie używaj ponownie ani nie resetuj istniejącego branchu; jeśli nazwa jest zajęta, dodaj sufiks.
+- Nie commituj, nie pushuj, nie twórz tagów ani PR bez wyraźnego polecenia.
 
 ## Architecture
 
-### Warstwy
+### Obecny przepływ
 
-1. **Core service — `one/core/models_manager.py` (nowy plik).**
-   `models_registry_operation(session, operation, payload, *, is_current=...)`
-   analogicznie do `local_provider_operation`, zwraca `{"ok": bool, ...}` i nie
-   rzuca wyjątków na błędy walidacji. Operacje:
-   - `models_entries` — pełna lista wpisów (builtin + `models.json` + tombstone),
-     z polami: `provider`, `id`, `url`, `contextWindow`, `reasoning`,
-     `inputImage`, `persisted`, `builtin`, `suppressed`, `authConfigured`,
-     `requiresApiKey`, `isDefault`, `isCurrent`, `metadataSource`.
-   - `models_save` — add/update: walidacja providera
-     (`supported_provider_names()`), model ID, URL (ponowne użycie `_url()`),
-     opcjonalny `contextWindow`; zapis wpisu do `models.json`; opcjonalny
-     `apiKey` → `AuthStorage.set_stored_api_key`; `clearKey` →
-     `remove_stored_api_key`; `makeDefault` → `settings_manager` + `set_model`.
-   - `models_delete` — usuwa wpis `models.json`; dla wpisu wbudowanego zapisuje
-     tombstone `{"id": …, "disabled": true}` w `providers.<provider>`, który
-     rejestr odfiltrowuje przy ładowaniu i utrzymuje po restarcie.
-   - `models_discover` — opcjonalne „Fetch models” dla providera lokalnego
-     (deleguje do `_discover()` z `local_provider_setup`, bez zapisu).
-2. **`ModelRegistry` (rozszerzenie).**
-   - ładowanie `models.json`: wpisy z `"disabled": true` trafiają do
-     `self._suppressed: set[tuple[str, str]]` zamiast do `_models`; po
-     `_dedupe_models` odfiltruj `self._models` po `_suppressed`.
-   - `upsert_model(provider, entry)` — atomiczny merge do `models.json`
-     (zachowanie istniejących pól, aktualizacja `url`, `contextWindow`,
-     `reasoning`, `inputImage`; czyszczenie `disabled`), potem odświeżenie
-     pamięci przez `reload_persisted()`.
-   - `delete_model(provider, model_id)` — usuwa wpis z pliku; dla builtina
-     dopisuje tombstone; `reload_persisted()`.
-   - `reload_persisted()` — ponowne wczytanie `models.json` bez niszczenia
-     `catalog`, `auth`, ścieżki i zebranych błędów; odbudowa `_models` z
-     `BUILTIN_MODELS` + wpisów pliku − tombstone.
-   - Zachowaj `_models_path_is_locked` i `atomic_write_text` (żadnych
-     nieatomowych zapisów; plik 0600).
-3. **Runtime boundary.**
-   - `TuiRuntimeHost`: nowa komenda `models_entries` (paginacja jak
-     `models_page`, ale zwraca wszystkie wpisy z rejestru, w tym oznaczenia
-     suppressed) oraz operacje UI `models_save`, `models_delete`,
-     `models_discover` w `ui_operation` z jawnymi schematami payloadów i
-     guardem `epoch`. Zapis/klucz/set_model tylko na owner loop.
-   - `TuiSessionView`: `model_entries()` (strony) i `ui("models_save", …)`;
-     DTO przez JSON, bez obiektów runtime.
-   - `TUI_COMMANDS` uzupełnione o `models_entries`; `_MODELS_PAGE_*` limity
-     zachowane.
-4. **TUI — `one/modes/models_manager.py` (nowy plik).**
-   - `ModelsManager(ModalScreen[None])`: lista wpisów (OptionList) + filtr
-     tekstowy/providor, szczegóły wpisu, przyciski `Add`, `Edit`, `Delete`,
-     `Set default`, `Close`; obsługa `is_streaming` (blokada zapisu), błędów
-     inline, `epoch` guard; Esc zamyka.
-   - `ModelEditor(ModalScreen[bool])`: pola `Provider` (Select z
-     `supported_provider_names()`), `Model ID`, `Base URL` (opcjonalny; dla
-     lokalnych wymagany do aktywacji), `Context window` (opcjonalny int),
-     `API key` (`Input(password=True)`, placeholder „leave blank to keep”
-     przy edycji), checkboxy `Reasoning`, `Image input`, `Set as default`.
-     Dla providerów `ollama|llama.cpp|strata`: przycisk „Fetch models” →
-     `models_discover` i wypełnienie Select modeli (bez pobierania modeli).
-   - Zapis: `models_save`; klucz nie jest nigdy wyświetlany po zapisie ani
-     logowany; błąd zapisu zostawia formularz otwarty.
-5. **Punkt wejścia i picker.**
-   - `tui_commands.command_actions`: nowa akcja `"models"` („Models”, kategoria
-     „Model & agent”, opis „Add, edit, or remove model configurations.”,
-     enabled gdy nie streaming).
-   - `_execute_center_action`: `action.id == "models"` → push_screen
-     `ModelsManager`; akcja `"model"` pozostaje pickerem.
-   - `_ModelPicker`: usuń rząd `#model-picker-configure`, CSS
-     `#model-picker-configure`, `_MODEL_PICKER_CONFIGURE_PROVIDERS`, przyciski
-     configure i `_configure()`; wybór placeholdera (`ollama/local`,
-     `llama.cpp/local`, `strata/strata`) otwiera `ModelsManager` z filtrem
-     providera (zamiast `LocalProviderSetup`).
-   - `LocalProviderSetup` pozostaje w kodzie dla zgodności, ale żaden ekran TUI
-     go już nie otwiera; jeśli chcesz całkowicie usunąć plik, to osobny,
-     opcjonalny krok (poza zakresem).
+1. `prompt()` → preflight → `_preflight_compact` → gate po `input_budget`.
+2. `compact()` → `_compact_impl` → `plan_retention` → `generate_checkpoint` (model, non-streaming, thinking dziedziczony) → walidacja → opcjonalna elizja → commit.
+3. Porażki: `no_safe_reduction`, `oversized_exchange`, `timeout`, `provider_error`, `oversize`, `invalid_fallback`, `invalid_constraints` → latch.
+4. `build_session_context` rekonstruuje historię z całego JSONL przy każdym requeście.
 
-### Przepływ danych
+### Docelowy przepływ: Compaction Ladder v3
 
-`Ctrl+P` → `_CommandCenter` → `_execute_center_action("models")` →
-`ModelsManager` → `TuiSessionView.ui("models_save", ...)` →
-`TuiRuntimeHost.ui_operation` (walidacja schematu + `epoch`) →
-`one/core/models_manager.models_registry_operation` → `ModelRegistry` /
-`AuthStorage` / `SettingsManager` → atomowy zapis `models.json`/`auth.json`/
-`settings.json` → `reload_persisted()` → `set_model()` (opcjonalnie) →
-snapshot/sidebar refresh.
+Drabinka opisuje wyłącznie transformacje zmniejszające payload. Trigger i sendability są osobnymi mechanizmami sterującymi — nie są tierami kompaktacji. Każdy tier transformacyjny mierzy redukcję względem **pełnego payloadu wysyłanego do providera**, a nie wyłącznie liczby wiadomości lub surowej historii.
 
-### Klucz API — semantyka
+1. **L0 — trigger i planowanie.** Początkowy próg eksperymentalny: 65% efektywnego okna wejściowego. Próg musi mieć histerezę (np. ponowne uzbrojenie po zejściu poniżej 55%) i być liczony z uwzględnieniem rzeczywistego limitu endpointu/modelu, promptu systemowego, schematów narzędzi oraz narzutu serializacji. Cel po kompaktacji: orientacyjnie 45–55%; wartości trzeba zweryfikować pomiarami, a nie traktować jako gwarancję.
+2. **L1 — deterministyczna projekcja/pruning.** Usuwaj z payloadu wyłącznie stare, redundantne lub możliwe do ponownego odczytania wyniki narzędzi. Zostaw krótki digest i `evidenceId`. Nie usuwaj informacji, których nie da się odzyskać z trwałego evidence.
+3. **L2 — checkpoint modelowy V2.** `thinking=off`, limit summary 1500–2000 tokenów, streaming wewnętrzny lub jawny timeout. Treść częściowego summary nie jest pokazywana w UI. Stosuj osobny idle-timeout i maksymalny czas całkowity.
+4. **L3 — checkpoint extractive.** Deterministyczny, bezmodelowy fallback. Rozdziela fakty potwierdzone, obserwacje/tool results, nierozstrzygnięte zadania, aktywny plan, constraints i referencje evidence. Nie wyprowadza statusu „ukończone” z samego faktu wywołania narzędzia.
+5. **L4 — native compaction, opcjonalny.** Tylko dla providerów/endpointów, które faktycznie ją obsługują i dla których zachowanie zostało potwierdzone testem integracyjnym. Nie może być warunkiem poprawności ani jedyną ścieżką ratunkową.
+6. **L5 — deterministyczny `force_truncate`.** Ostatnia transformacja projekcji providera do watermarku. Zachowuje krytyczne elementy i markery odwołań; zwraca jawne `impossible`, gdy nierozdzielny element sam przekracza budżet.
 
-- Klucz jest zapisywany w `auth.json` (`apiKeys[provider]`), więc dotyczy
-  wszystkich modeli danego providera; UI pokazuje ostrzeżenie w formularzu.
-- Dla `llama.cpp`/`ollama` klucz nadal jest ignorowany przy żądaniach
-  (`NO_AUTH_PROVIDERS`); dla `strata` działa jako opcjonalny bearer
-  (`OPTIONAL_AUTH_PROVIDERS`); dla chmurowych jest wymagany.
-- Puste pole przy edycji = pozostaw obecny klucz; osobny przycisk
-  „Remove stored key” wywołuje `clearKey`.
-- Klucz nigdy nie trafia do `models.json`, logów, snapshotów ani DTO UI.
+**Sendability gate** uruchamia się po planowaniu/transformacjach: oblicza realnie dostępne `max_tokens` i wysyła request, jeżeli pozostaje co najmniej skonfigurowane minimum outputu. Nie jest tierem i nie wlicza się do reguły postępu. Jeśli request już jest wysyłalny, poprawnym wynikiem jest no-op — nie należy uruchamiać kompaktacji tylko po to, aby osiągnąć arbitralny procent redukcji.
+
+**Pętla prób:** jeśli dany tier zwróci `no_safe_reduction`, nie uruchamiaj go ponownie dla niezmienionego wejścia. Zapamiętaj fingerprint wejścia (wersja/ID wiadomości, aktywny branch, schematy narzędzi, model/provider, efektywny budżet i ustawienia kompaktacji); dla tego samego fingerprintu eskaluj do kolejnego tieru albo zastosuj backoff. Zmiana historii, budżetu, narzędzi lub konfiguracji unieważnia ten zapis.
+
+### Niezmienniki (testowalne)
+
+- **INV-P (Progress):** każda faktyczna transformacja payloadu redukuje jego rozmiar co najmniej o 5% albo zwraca jawny powód braku redukcji i eskaluje. Reguła nie dotyczy triggera, sendability gate ani poprawnego no-op.
+- **INV-S (Sendability):** jeśli konserwatywnie oszacowany pełny request + `min_output` mieści się w efektywnym limicie wejścia/wyjścia endpointu, request jest wysyłany z dynamicznym `max_tokens`. Nie obiecujemy wysyłki, gdy limit providera jest nieznany albo oszacowanie nie mieści bezpiecznego marginesu.
+- **INV-D (Durability):** nieudana transformacja nie zmienia historii, evidence ani snapshotu. Zapis audytowy próby jest dozwolony, ale musi być oddzielony od commitu stanu.
+- **INV-B (Boundedness):** aktywny kontekst i magazyny mają limity; rotacja nie usuwa danych przypiętych przez aktywne constraints, snapshoty, checkpointy lub sesje.
+- **INV-L (Liveness):** failure latch ogranicza ponawianie płatnych prób dla tego samego wejścia; nie blokuje bezmodelowych tierów ratunkowych. Każda ścieżka ratunkowa ma jednak ograniczoną liczbę wykonań na fingerprint.
+- **INV-A (Attribution):** każda próba i każda redukcja zapisuje `tier`, `reason`, `tokensBefore`, `tokensAfter`, `availableTokens`, `elapsedMs`, źródło estymacji oraz fingerprint/wersję payloadu.
+- **INV-R (Recoverability):** każdy usunięty z projekcji fragment, który może być potrzebny później, ma trwałe, rozwiązywalne `evidenceId`; aktywne odwołania nie mogą wygasnąć po cichu.
 
 ### Decisions
 
-- **ADR-001 — Osobny ekran `ModelsManager` zamiast rozbudowy pickera.**
-  - **Alternatywy:** (a) dodać tryb edycji do `_ModelPicker`; (b) rozbudować
-    `LocalProviderSetup`.
-  - **Rationale:** picker ma pozostać szybkim wyborem; CRUD modeli to inny
-    przepływ (lista + formularz) i wymaga własnego stanu/błędów.
-  - **Trade-offs:** dwa nowe pliki i więcej testów; picker traci przyciski
-    konfiguracji, więc użytkownik musi znać Ctrl+P → Models.
-- **ADR-002 — Tombstone `"disabled": true` zamiast usuwania `BUILTIN_MODELS`.**
-  - **Alternatywy:** (a) brak możliwości usunięcia builtina; (b) natychmiastowe
-    usunięcie wpisów z kodu.
-  - **Rationale:** spełnia „docelowo wbudowane modele znikną” bez ryzykownej
-    migracji i bez łamania dostawców, którzy nie mają wpisów w `models.json`.
-  - **Trade-offs:** plik `models.json` zawiera wpisy bez modelu; UI musi je
-    oznaczać jako `suppressed` (ukryte z listy pickera).
-- **ADR-003 — Klucz per provider w `auth.json`, nie w `models.json`.**
-  - **Alternatywy:** (a) nowe pole `apiKey` w `models.json` (plaintext, brak
-    wsparcia w formatcie); (b) wymagać `/login` poza formularzem.
-  - **Rationale:** spójność z istniejącym `AuthStorage`, uprawnienia 0600,
-    brak sekretów w pliku modeli i DTO UI.
-  - **Trade-offs:** jeden klucz na providera; zmiana dotyczy wszystkich modeli.
-- **ADR-004 — Zapis modelu bez sieciowej walidacji klucza.**
-  - **Alternatywy:** walidować przez `/models` przed zapisem (wolniej, wymaga
-    sieci/klucza, blokuje offline).
-  - **Rationale:** formularz ma działać offline; walidacja pozostaje w
-    `/login` i przyszłym przycisku „Test”.
-  - **Trade-offs:** możliwy zapis błędnego klucza; użytkownik dostanie błąd
-    dopiero przy pierwszym żądaniu.
+- **ADR-001 — Drabinka tierów zamiast przełącznika V1/V2.**
+  - Alternatives: tylko V2, tylko V1, przełącznik konfiguracyjny.
+  - Rationale: V1 i V2 osobno potrafią nie zredukować kontekstu; drabinka daje gwarancję ostatniego poziomu.
+  - Trade-offs: więcej kodu i testów; trzeba utrzymać spójny kontrakt eventów.
+
+- **ADR-002 — Twarda sendability zamiast konserwatywnego `input_budget` w gate.**
+  - Alternatives: pozostawić `input_budget`; zwiększyć rezerwę; obniżyć `generation.maxOutputTokens` globalnie.
+  - Rationale: `input_budget` jest budżetem planistycznym, a wysyłka i tak dynamicznie zmniejsza `max_tokens`.
+  - Trade-offs: ryzyko dłuższych odpowiedzi niż planowano; mitygacja przez `min_output` i ostrzeżenie w UI.
+
+- **ADR-003 — Ostatni poziom redukuje tylko projekcję providera.**
+  - Alternatives: mutować trwałą historię; usuwać evidence; obcinać ledger.
+  - Rationale: pełna historia i evidence pozostają źródłem prawdy i umożliwiają audyt.
+  - Trade-offs: model po kompakcji traci szczegóły; marker i evidenceId wskazują, gdzie je odzyskać.
+
+- **ADR-004 — Bounded retention z archiwizacją do evidence.**
+  - Alternatives: twarde failowanie przy przepełnieniu; brak limitów; kompresja.
+  - Rationale: długi agent nie może paść z powodu samego wzrostu metadanych.
+  - Trade-offs: dodatkowa złożoność odczytu i migracji.
+
+- **ADR-005 — Trigger, tier i sendability to trzy różne pojęcia.**
+  - Rationale: trigger decyduje, kiedy planować redukcję; tiery zmieniają payload; sendability decyduje, czy payload można wysłać z bezpiecznym limitem outputu.
+  - Consequence: sendability nie jest tierem L4/L5, a no-op dla requestu mieszczącego się w limicie nie jest błędem kompaktacji.
+
+- **ADR-006 — Redukcja dotyczy projekcji, źródło prawdy pozostaje niezmienne.**
+  - Rationale: pruning i truncate mogą ograniczyć to, co model widzi w danym requestcie, ale nie mogą niszczyć surowej historii ani dowodów.
+  - Consequence: każda utrata szczegółów w projekcji ma marker i trwałe odwołanie do evidence; dane aktywne są pinowane.
+
+- **ADR-007 — Histereza i fingerprint zapobiegają kompaktacji w pętli.**
+  - Rationale: identyczna historia z identycznym budżetem nie powinna bez końca ponawiać tieru, który już zwrócił `no_safe_reduction`.
+  - Consequence: zapamiętujemy wynik dla fingerprintu wejścia; zmiana istotnych danych unieważnia wynik.
 
 ## Implementation plan
 
-### Phase 1 — Core: rejestr i trwały CRUD
-- **Objective:** `ModelRegistry` umie zapisać/edytować/usunąć wpis i wyłączyć
-  builtin, a `models.json` pozostaje atomowy i odporny na uszkodzenia.
-- **Prerequisites:** brak.
-- **Outcome:** nowe metody rejestru + tombstone + testy jednostkowe.
-- **Effort / confidence:** M / High
+### Phase 1 — Observability i atrybucja (prerequisite)
 
-- [x] **S001 — Rozszerz ładowanie rejestru o tombstone i reload**
-  - **Description:** W `ModelRegistry.__init__` przy iteracji
-    `providers.<provider>`: jeśli `entry.get("disabled") is True`, dodaj
-    `(provider, entry["id"])` do `self._suppressed` i `continue`; po
-    `_dedupe_models` odfiltruj `self._models` po `_suppressed`. Dodaj
-    `reload_persisted()` (ponowne wczytanie pliku i odbudowa `_models` z
-    `BUILTIN_MODELS` − `_suppressed` + wpisy pliku), zachowując
-    `self.catalog`, `self._auth`, `self._models_path`, `_errors` i
-    `_models_path_is_locked`. `all()/get_available()/providers()` muszą
-    pomijać wpisy suppressed.
-  - **Files:** `one/core/model_registry.py`
+- **Objective:** mieć dane, które pozwalają odróżnić timeout, oversize, provider_error i no_safe_reduction przed dalszymi zmianami.
+- **Prerequisites:** brak.
+- **Outcome:** pełne statystyki i eventy kompaktacji.
+- **Effort / confidence:** S / High
+
+- [x] **T001 — Zachowaj pełny enum powodów kompaktacji w trwałych statystykach**
+  - **Description:** `get_compaction_stats` ma agregować `error`, `empty`, `no_model`, `oversize`, `timeout`, `provider_error`, `invalid_fallback`, `invalid_constraints`, `no_safe_reduction`, `oversized_exchange`, `failure_latch`, `busy`, `storage_error` i `other` bez spłaszczania znanych powodów do `other`. Dodać `lastFailure`, `consecutiveFailures` dla faktycznych prób modelowych oraz `sameInputFailureStreak` powiązany z fingerprintem wejścia.
+  - **Files:** `one/core/session_manager.py`, `tests/test_session_manager.py`
   - **Dependencies:** None
   - **Acceptance criteria:**
-    - Wpis `{"id": "gpt-4o", "disabled": true}` ukrywa builtin `openai/gpt-4o`
-      w `all()`, `get_available()`, `providers()`, `find()`, `resolve()`.
-    - `reload_persisted()` po zmianie pliku odzwierciedla nowy stan bez
-      utraty `catalog`.
-    - Uszkodzony `models.json` nadal blokuje zapis (`RuntimeError`,
-      `_models_path_is_locked`).
+    - Stats zwracają dokładny powód dla każdego z wymienionych przypadków.
+    - `consecutiveFailures` rośnie wyłącznie po faktycznej próbie modelowej i resetuje się po sukcesie; `sameInputFailureStreak` resetuje się po zmianie fingerprintu wejścia, nie tylko po dowolnej nowej wiadomości.
+    - Skip, `busy`, latch, brak bezpiecznej redukcji i błędy storage są klasyfikowane osobno, a nie liczone jako płatne próby modelowe.
+    - Nieznane wartości trafiają do `other`, ale oryginalna wartość jest zachowana w diagnostyce.
   - **Verification (for implementer):**
-    - `pytest -q tests/test_model_registry_suppression.py` (nowy plik, S009)
+    - `.venv/bin/python -m pytest -q tests/test_session_manager.py -k compaction`
+    - Ręczny test: sesja z trzema wpisami `compaction_failed` o różnych powodach → JSON stats zawiera trzy różne klucze.
 
-- [x] **S002 — Metody `upsert_model` / `delete_model`**
-  - **Description:** Dodaj do `ModelRegistry`:
-    `upsert_model(provider, entry: dict) -> None` (walidacja `id`, merge do
-    `providers[provider]`, aktualizacja `url`, `contextWindow`, `reasoning`,
-    `inputImage`, usunięcie `disabled`, `atomic_write_text`, potem
-    `reload_persisted()`); `delete_model(provider, model_id) -> None`
-    (usuwa wpis z pliku; jeśli `model_id` jest w `BUILTIN_MODELS` lub
-    istnieje w `_models`, dopisuje `{"id": model_id, "disabled": true}`).
-    Oba muszą respektować `_models_path_is_locked` i rzucać czytelny
-    `RuntimeError`/`ValueError`.
-  - **Files:** `one/core/model_registry.py`
-  - **Dependencies:** S001
+- [x] **T002 — Dodaj timeline prób kompaktacji do stats i eventów**
+  - **Description:** Rozszerzyć rekordy failed/skipped oraz timeline o `availableTokens`, `tokensBefore`, `tokensAfter`, `tier`, `elapsedMs`, `countSource`, `effectiveContextWindow`, `minOutputTokens` i fingerprint/version wejścia. Rozdziel czas planowania, generowania, walidacji i commitu, jeśli da się to zmierzyć. W eventach przekazywać wyłącznie pola diagnostyczne bez promptu, summary, `raw` i `evidence`.
+  - **Files:** `one/core/session_manager.py`, `one/core/agent_session.py`, `one/core/agent_runtime_facade.py`
+  - **Dependencies:** T001
   - **Acceptance criteria:**
-    - `upsert_model("openai", {"id": "gpt-4.1", "contextWindow": 500000})`
-      nadpisuje policzalne pole, nie duplikuje wpisu i przeżywa restart.
-    - `delete_model("openai", "gpt-4o")` tworzy tombstone i `find()` zwraca
-      `None` również w nowej instancji rejestru.
-    - `upsert_model` na wcześniej wyłączonym ID usuwa `disabled`.
-    - Plik po zapisie ma poprawne JSON i 0600.
-  - **Verification (for implementer):** `pytest -q tests/test_model_registry_suppression.py`
+    - Każdy wpis próby/redukcji zawiera `tier`, powód, rozmiar przed/po i `elapsedMs`, jeśli są znane; skip może mieć `tokensAfter=null`.
+    - Rozmiar przed/po odnosi się do pełnego serializowanego payloadu providera lub jawnie wskazuje, że jest to estymacja.
+    - Facade nie przepuszcza promptu, summary, `raw` ani `evidence` do eventów.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_agent_runtime_facade.py tests/test_session_manager.py`
+    - Sprawdzić w JSONL nowe pola i brak pól wrażliwych.
 
-- [x] **S003 — Serwis `models_registry_operation`**
-  - **Description:** Nowy `one/core/models_manager.py` z
-    `async def models_registry_operation(session, operation, payload, *,
-    is_current=lambda: True) -> dict[str, Any]`. Operacje:
-    `models_entries` (bez `is_current`; lista DTO jak w Architecture,
-    z `authConfigured` przez `registry.get_provider_auth_status`),
-    `models_save`, `models_delete`, `models_discover`. Reużyj `_url()` z
-    `local_provider_setup` (import lub wydzielenie do wspólnego helpera —
-    unikaj duplikacji walidacji). Zapis: `upsert_model`, opcjonalnie
-    `set_stored_api_key`/`remove_stored_api_key`, opcjonalnie
-    `set_default_provider/model` + `session.set_model(replace(...))`.
-    Wykrywaj konflikt projektu (jak w `local_provider_setup.py:172-176`),
-    `is_streaming`/`_is_compacting`, oraz ponowny `is_current()` przed
-    commitem. Wszystkie błędy → `{"ok": False, "error": str}`; brak sekretów
-    w odpowiedzi.
-  - **Files:** `one/core/models_manager.py`, `one/core/local_provider_setup.py`
-    (eksport helpera `_url`/wspólny moduł), `one/core/model_registry.py`
-  - **Dependencies:** S002
+- [x] **T003 — Ustal wiarygodny rozmiar pełnego payloadu i efektywny limit endpointu**
+  - **Description:** Zaimplementuj wspólną funkcję/metadane określające `effectiveContextWindow`, osobne input/output caps i `serializedRequestTokens`/estymację. Uwzględnij system prompt, tool schemas, provider-specific wrapping, multimodal parts oraz margines, gdy tokenizer jest tylko estymatorem. Nie zakładaj, że `contextWindow` z konfiguracji równa się limitowi konkretnego endpointu.
+  - **Files:** `one/core/context_budget.py`, adaptery providerów, `tests/test_provider_payloads.py`, `tests/test_compaction.py`
+  - **Dependencies:** T002
   - **Acceptance criteria:**
-    - `models_entries` zwraca builtin i `models.json`, oznacza
-      `persisted/builtin/suppressed/isDefault/isCurrent` i nie zawiera kluczy.
-    - `models_save` zapisuje wpis + (opcjonalnie) klucz; `apiKey` nigdy nie
-      pojawia się w pliku `models.json` ani w wyniku.
-    - `models_delete` usuwa wpis; dla builtina ustawia tombstone.
-    - `clearKey` usuwa klucz; `makeDefault` ustawia default i aktywuje model.
-    - Błąd walidacji nie zmienia plików (`models.json`, `auth.json`,
-      `settings.json`).
-  - **Verification (for implementer):** `pytest -q tests/test_models_manager.py`
+    - Sendability i INV-P używają tego samego modelu pomiaru payloadu.
+    - Źródło pomiaru (`exact|estimate`) i zastosowany margines są zapisywane w telemetry.
+    - Nieznany limit/cap skutkuje ostrożnym fallbackiem lub jawnym `unknown_limit`, nigdy fałszywą gwarancją sendability.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_provider_payloads.py tests/test_compaction.py -k budget`
 
-### Phase 2 — Runtime boundary i DTO
-- **Objective:** detached TUI może czytać i zapisywać modele bez dotykania
-  obiektów runtime i bez wycieku sekretów.
-- **Prerequisites:** S003.
-- **Outcome:** nowe komendy `TuiRuntimeHost`, `TuiSessionView`, schematy payloadów.
+### Phase 2 — Usunięcie ślepych uliczek (P0)
+
+- **Objective:** żadna automatyczna ścieżka nie może zablokować ratowania tury; jednocześnie identyczna, nieskuteczna próba nie może wykonywać się w pętli ani ponownie płacić za ten sam wynik.
+- **Prerequisites:** T001, T002.
+- **Outcome:** deterministyczne zachowanie przy błędach i przy pełnym oknie.
 - **Effort / confidence:** M / High
+- **Trigger rollout:** start od `triggerPercent=65`, `rearmPercent=55`; traktuj jako wartości eksperymentalne i kalibruj na realnych payloadach. Nie ustawiaj 55–60% jako niezmiennego defaultu bez pomiarów.
 
-- [x] **S004 — `TuiRuntimeHost`: `models_entries` i operacje UI**
-  - **Description:** Dodaj `TUI_COMMANDS` `models_entries` i metodę
-    `models_entries(offset, limit)` zwracającą paginowany DTO wszystkich
-    wpisów (bez kluczy, z `authConfigured`, `persisted`, `builtin`,
-    `suppressed`, `isDefault`, `isCurrent`); zachowaj limity
-    `_MODELS_PAGE_SIZE`/`_MODELS_PAGE_MAX_BYTES`. W `ui_operation` dodaj
-    schematy `models_save` `{provider, model, url, contextWindow, reasoning,
-    inputImage, apiKey, clearKey, makeDefault, epoch}` (typy: str/opcjonalny
-    int/bool) i `models_delete` `{provider, model, epoch}` oraz
-    `models_discover` `{provider, url, epoch}`; deleguj do
-    `models_registry_operation` z guardem `epoch` i `is_current`, tak jak
-    `local_provider_*` (linie 1401-1415).
-  - **Files:** `one/core/tui_runtime_host.py`
-  - **Dependencies:** S003
+- [x] **T009 — Bezpieczny pruning wyników narzędzi w projekcji (L1)**
+  - **Description:** Dodaj deterministyczną politykę wyboru przestarzałych/redundantnych `toolResult` do elizji. Przed usunięciem z projekcji zapisz/zweryfikuj trwałe evidence, a w miejscu wyniku pozostaw digest, typ narzędzia, identyfikatory oraz `evidenceId`. Nie uznawaj dowolnego starego wyniku za bezwartościowy tylko na podstawie wieku.
+  - **Files:** `one/core/compaction/retention.py`, `one/core/session_manager.py`, `one/core/agent_session.py`, `tests/test_compaction_retention.py`, `tests/test_session_manager.py`
+  - **Dependencies:** T002, T003
   - **Acceptance criteria:**
-    - `models_entries` jest w `TUI_COMMANDS`, paginuje i nie przekracza limitu
-      bajtów; DTO nie zawiera pól klucza.
-    - `ui_operation("models_save", ...)` odrzuca brakujące/dodatkowe pola i
-      nieaktualny `epoch`.
-    - Zapis działa przez owner loop (test z facade/threaded).
+    - Pruning dotyczy wyłącznie projekcji requestu; oryginalna historia pozostaje niezmieniona.
+    - Każdy pruned wynik ma odczytywalny evidenceId i zachowany digest.
+    - Brak evidence oznacza brak pruning tego wyniku.
+    - Payload jest mierzony przed/po i tier jest pomijany, jeżeli nie daje realnej redukcji.
   - **Verification (for implementer):**
-    `pytest -q tests/test_tui_runtime_boundary.py tests/test_models_manager.py`
+    - `.venv/bin/python -m pytest -q tests/test_compaction_retention.py tests/test_session_manager.py -k evidence`
 
-- [x] **S005 — `TuiSessionView.model_entries()` i `ui()`**
-  - **Description:** Dodaj `async def model_entries()` z pagingiem (analogia
-    do `models()` z linii 178-202) zwracające `SimpleNamespace` z polami
-    snake_case; upewnij się, że `_models_epoch`/cache nie miesza
-    `models_page` z `models_entries` (osobne pola cache lub brak cache).
-    `ui("models_save"/"models_delete"/"models_discover", ...)` przechodzi
-    przez istniejące `command()`.
-  - **Files:** `one/modes/tui_mode.py`
-  - **Dependencies:** S004
-  - **Acceptance criteria:** detached UI dostaje pełną listę wpisów bez
-    wycieku sekretów i bez obiektów runtime; zmiana sesji (`epoch`)
-    unieważnia cache.
-  - **Verification (for implementer):** `pytest -q tests/test_tui_runtime_boundary.py`
+- [x] **T010 — Ogranicz latch wyłącznie do płatnych prób modelowych**
+  - **Description:** Latch ma ograniczać wyłącznie kolejne płatne próby modelowe dla tego samego fingerprintu. `auto_preflight` i `context_limit_retry` nie mogą zostać zatrzymane przed ścieżką bezmodelową. Przy aktywnym latchu pomiń kolejną płatną próbę modelową i eskaluj do L3/L4/L5 zgodnie z polityką, ale ogranicz liczbę prób ratunkowych dla jednego fingerprintu i nie powtarzaj tieru, który już zwrócił ten sam wynik.
+  - **Files:** `one/core/agent_session.py`, `tests/test_compaction_v2_failures.py`
+  - **Dependencies:** T001, T009
+  - **Acceptance criteria:**
+    - `auto_preflight` i `context_limit_retry` nie są blokowane przed bezmodelowymi tierami ratunkowymi.
+    - Rekord `failure_latch` powstaje dla płatnej próby, ale nie jest liczony jako nowa próba modelowa.
+    - Latch jest kluczowany fingerprintem; zmiana historii/budżetu/modelu/narzędzi może odblokować nową próbę.
+    - Test regresyjny potwierdza ratowanie tury po dwóch porażkach modelowych i brak nieskończonej pętli fallbacków.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction_v2_failures.py tests/test_compaction.py -k latch`
 
-### Phase 3 — TUI: okno Models
-- **Objective:** użytkownik ma pełny CRUD modeli i klucz API w formularzu;
-  picker nie konfiguruje już providerów.
-- **Prerequisites:** S005.
-- **Outcome:** `one/modes/models_manager.py`, nowa akcja w command center,
-  oczyszczony `_ModelPicker`.
+- [x] **T011 — Guard preflight licz tylko realne próby bez postępu**
+  - **Description:** Zastąpić licznik prób mechanizmem opartym o tier i fingerprint. Licznik płatnych prób zwiększać tylko po rzeczywistym wywołaniu modelu bez postępu. Nie zwiększać dla `busy`, `failure_latch`, `no_safe_reduction` przed wywołaniem modelu ani dla poprawnego no-op. Dla tej samej wersji historii tier, który nie dał redukcji, oznaczyć jako wyczerpany i eskalować/backoffować zamiast powtarzać go przy każdym provider request.
+  - **Files:** `one/core/agent_session.py`, `tests/test_compaction.py`
+  - **Dependencies:** T010
+  - **Acceptance criteria:**
+    - Dwa skipy `busy` nie blokują trzeciej realnej kompaktacji.
+    - `no_safe_reduction` dla niezmienionego fingerprintu nie powoduje ponownego uruchomienia tego samego tieru przy kolejnym requeście.
+    - Zmiana historii/budżetu/provider/modelu/schematu narzędzi unieważnia poprzedni wynik guardu.
+    - Guard ogranicza pętlę compact→grow→compact, ale nie blokuje jednokrotnej eskalacji do następnego tieru.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py -k preflight_guard`
+
+- [x] **T012 — Gate sendability: okno minus minimalny output zamiast input_budget**
+  - **Description:** Porównuj konserwatywnie oszacowany, pełny payload requestu + `min_output` z efektywnym limitem konkretnego endpointu/modelu (uwzględniając osobne limity input/output providera, narzut serializacji, prompt systemowy, tool schemas i multimodal payload). Dodaj `compaction.send.minOutputTokens` z trybem `auto` oraz override per model/provider. W trybie `auto` wartość jest ograniczana przez skonfigurowany output cap i znane limity providera; nie zakładaj sztywno 4096 dla każdego modelu. `input_budget` pozostaje budżetem planowania.
+  - **Files:** `one/core/settings_manager.py`, `one/core/agent_session.py`, `one/core/context_budget.py`, `tests/test_compaction.py`
+  - **Dependencies:** T002, T003
+  - **Acceptance criteria:**
+    - Request 117929 przy rzeczywistym limicie 131072 i znanym wsparciu endpointu jest uznany za wysyłalny, z `max_tokens` obliczonym z pozostałego budżetu.
+    - Abort z powodu budżetu następuje tylko wtedy, gdy pozostały budżet jest mniejszy niż efektywne `minOutputTokens` albo nie da się wiarygodnie ustalić bezpiecznego limitu.
+    - `minOutputTokens` obsługuje `auto` i override; jawna wartość jest walidowana jako int >= 1 i nie może przekraczać limitu providera.
+    - Testy obejmują fixed overhead promptu/tool schemas i estymację z marginesem.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py -k sendability`
+    - Test z fake providerem: request powyżej `input_budget`, ale poniżej okna, nie kończy tury błędem.
+
+- [x] **T013 — Kompakcja z idle-timeout i thinking off**
+  - **Description:** Dla `purpose=compaction` użyj streamingu wewnętrznego z sinkiem albo jawnego timeoutu. Wprowadź osobny idle-timeout oraz maksymalny wall-clock duration. Idle timer resetuje wyłącznie znaczący postęp (np. delta treści), nie heartbeat/puste eventy; maksymalny czas całkowity nie może być wyłączony. Wymuś `thinking=off` i `maxSummaryOutputTokens=1500–2000`. Nie renderuj delty summary ani thinking w UI.
+  - **Files:** `one/core/agent_session.py`, `one/core/settings_manager.py`, `one/providers/openai_compatible.py`, `tests/test_compaction.py`
+  - **Dependencies:** T002
+  - **Acceptance criteria:**
+    - Kompakcja nie dziedziczy `thinking_level` użytkownika.
+    - Brak jednego sztywnego, zbyt krótkiego timeoutu transportowego; osobny idle watchdog i maksymalny czas całkowity są konfigurowalne oraz testowane.
+    - Heartbeat bez postępu nie podtrzymuje operacji w nieskończoność.
+    - Test fake streamu z aktywnymi deltami trwającego ponad 150 s nie wpada w idle-timeout, ale test przekroczenia wall-clock kończy operację.
+    - Summary nie przekracza `summary.maxOutputTokens`.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py tests/test_provider_payloads.py -k compaction`
+    - Test z opóźnionym fake providerem: 150 s bez timeoutu, przy aktywnych delta.
+
+- [x] **T014 — Fallback extractive przy timeout/provider_error/oversize**
+  - **Description:** Zdefiniuj jawne mapowanie błędów na fallback. Dla błędów generowania zależnych od modelu (timeout, przejściowy provider/network error, HTTP 5xx, pusty/niepoprawny output, oversize) spróbuj raz `generate_checkpoint(model_enabled=False)`. Nie uruchamiaj fallbacku po `_RunAdmissionError`, `_AbortSignal`, `asyncio.CancelledError` ani po błędzie integralności/storage/commitu; te przypadki muszą zachować stan i zwrócić precyzyjny błąd. Fallback nie może maskować pierwotnego powodu w telemetrii.
+  - **Files:** `one/core/agent_session.py`, `one/core/compaction/checkpoint.py`, `tests/test_compaction_v2_failures.py`
+  - **Dependencies:** T003, T013
+  - **Acceptance criteria:**
+    - Timeout/provider 5xx/niepoprawny output nie kończy się `compaction_failed`, jeśli extractive mieści się w budżecie i commit jest bezpieczny.
+    - Abort, admission error, anulowanie, błąd integralności i błąd zapisu nadal propagują bez ukrywania przyczyny.
+    - W statystykach widoczny jest pierwotny błąd modelu oraz użyty fallback.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction_v2_failures.py -k fallback`
+
+- [x] **T015 — Dynamiczny outgoing max_tokens i brak sztucznego abortu**
+  - **Description:** Usunąć abort wynikający wyłącznie z planistycznego `input_budget`. Oblicz `max_tokens = min(generation.maxOutputTokens, provider_output_cap, effective_window - serialized_request_tokens)`. Uwzględnij input/output limits endpointu i nie zakładaj, że każdy provider akceptuje dowolnie małe `max_tokens`. Wyemituj ostrzeżenie z liczbami, gdy dostępny output jest mniejszy niż konfiguracja. Jeśli estymacja jest przybliżona, zachowaj konfigurowalny margines bezpieczeństwa.
+  - **Files:** `one/core/agent_session.py`, `one/core/context_budget.py`, `tests/test_compaction.py`
+  - **Dependencies:** T012
+  - **Acceptance criteria:**
+    - Request 117929 + output 13143 jest wysłany, jeśli rzeczywisty limit endpointu i konserwatywna estymacja potwierdzają sendability.
+    - Abort tylko gdy pozostały budżet jest poniżej efektywnego minimum lub przekroczono niezależny limit providera.
+    - `max_tokens` nigdy nie przekracza limitu modelu/provider output cap.
+    - Ostrzeżenie zawiera liczby, źródło estymacji i nie zawiera treści requestu.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py -k oversized_provider_request`
+
+### Phase 3 — Deterministyczna redukcja awaryjna (L5)
+
+- **Objective:** ostatni poziom redukcji nie wymaga modelu; mieści payload w limicie, gdy istnieje bezpieczna granica redukcji, a w przeciwnym razie zwraca jawne `impossible` z diagnostyką.
+- **Prerequisites:** T012, T015.
+- **Outcome:** brak cichego abortu i brak fałszywej gwarancji dla nierozdzielnych, pojedynczych elementów większych od limitu.
+- **Effort / confidence:** M / Medium
+
+- [x] **T020 — Czysty planner `force_truncate`**
+  - **Description:** Dodać czysty planner operujący na dokładnie tej projekcji, którą wysyła provider, przyjmujący limity endpointu, estymator payloadu i wymagany output. Zachowuje system prompt, tool schemas wymagane do replay, ostatnią wiadomość użytkownika, aktywny plan, aktywne/pinowane constraints, najnowsze bezpieczne granice tool/native replay oraz `evidenceId`. Stare wyniki narzędzi zastępuje markerem + digest + evidenceId tylko wtedy, gdy evidence istnieje i jest odczytywalne. Nie tnie arbitralnie nierozdzielnych elementów; w razie potrzeby zwraca `impossible`. Nie mutuje wejścia.
+  - **Files:** `one/core/compaction/retention.py`, `one/core/compaction/__init__.py`, `tests/test_compaction_retention.py`
+  - **Dependencies:** T003, T012
+  - **Acceptance criteria:**
+    - Dla losowych danych wynik mieści się w budżecie albo zwraca jawne `impossible` z elementem/blokadą, która uniemożliwia redukcję.
+    - Mierzy pełny payload (system, narzędzia, wiadomości i narzut) z konserwatywnym marginesem.
+    - Nie przecina par native replay ani innych atomowych struktur provider payload.
+    - Zachowuje ostatnią wiadomość użytkownika, aktywne constraints, aktywny plan i referencje evidence.
+    - Testy obejmują pojedynczą wiadomość/tool result/native payload większy od limitu.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction_retention.py`
+    - Property-based test na 1000 syntetycznych historii.
+
+- [x] **T021 — Podłącz `force_truncate` jako L5 po extractive/native**
+  - **Description:** Po L1/L2/L3 i ewentualnym, potwierdzonym L4 native fallback uruchom `force_truncate` jako L5. Zastosuj wynik do projekcji requestu; zapisz osobny audytowy rekord/event `strategy=truncate`, `tier=L5`, marker i `elidedEntryIds`/`evidenceIds`. Nie zmieniaj oryginalnych wiadomości ani evidence. Commit metadanych musi być transakcyjny i nie może być warunkiem poprawności samej wysyłki, jeżeli awaria zapisu audytu nie powinna niszczyć requestu.
+  - **Files:** `one/core/agent_session.py`, `one/core/session_manager.py`, `tests/test_compaction.py`
+  - **Dependencies:** T020
+  - **Acceptance criteria:**
+    - Po L5 request mieści się, jeśli wszystkie wymagane atomowe elementy mieszczą się w limicie; w przeciwnym razie zwracane jest `impossible` z dokładnym powodem.
+    - Trwała historia i evidence są nietknięte; projekcja zawiera markery i resolvable `evidenceIds`.
+    - Event/audyt zawiera `strategy=truncate`, `tier=L5` oraz pomiar przed/po.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py -k truncate`
+
+### Phase 4 — Ograniczony wzrost dla tygodni/lat
+
+- **Objective:** rozmiar ledger, evidence, pliku sesji i checkpointów jest ograniczony i rotowany.
+- **Prerequisites:** T021.
+- **Outcome:** brak nieograniczonego wzrostu i brak O(n²) przy każdym requeście.
 - **Effort / confidence:** L / Medium
 
-- [x] **S006 — `ModelsManager` (lista)**
-  - **Description:** Nowy plik `one/modes/models_manager.py` z
-    `ModelsManager(ModalScreen[None])`: ładowanie przez
-    `session.model_entries()` dla detached `TuiSessionView` lub bezpośrednio
-    `await models_registry_operation(session, "models_entries", {})` dla
-    in-process `AgentSession` (zgodnie z istniejącym wzorcem
-    `action_show_model_picker`); lista `OptionList` z oznaczeniem `●` dla bieżącego,
-    `(builtin)`/`(models.json)`/`(disabled)` w etykiecie, filtr tekstowy,
-    szczegóły (provider/id, URL, context, reasoning/vision, auth), przyciski
-    `Add model`, `Edit`, `Delete`, `Set default`, `Close`. Blokada akcji przy
-    `is_streaming`, błędy inline, Esc/Ctrl+P zamyka. Zachowaj wzorce
-    `LocalProviderSetup` (`_active`, `_valid`, `on_unmount` anuluje taski).
-  - **Files:** `one/modes/models_manager.py`
-  - **Dependencies:** S005
+- [x] **T030 — Ewiction i archiwizacja ledgera ograniczeń**
+  - **Description:** Gdy ledger przekracza `constraints.maxTokens`, archiwizuj superseded/nieaktywne wpisy z provenance. Aktywne, bezpieczeństwa-krytyczne i jawnie przypięte przez użytkownika constraints pozostają w kontekście lub w kompaktowej reprezentacji; nie mogą wygasnąć z powodu wieku. Archiwizacja zapisuje trwałe evidence i referencję. Dodaj `constraints.overflowPolicy=archive|fail` oraz klasyfikację `active|superseded|archived`.
+  - **Files:** `one/core/compaction/constraints.py`, `one/core/session_manager.py`, `tests/test_checkpoints.py`, `tests/test_compaction.py`
+  - **Dependencies:** T021
   - **Acceptance criteria:**
-    - Lista pokazuje builtin + `models.json`; tombstone nie jest pokazywany
-      jako model (chyba że widok „show disabled” — opcjonalne).
-    - `Delete` wymaga potwierdzenia (przycisk `Delete` → `Confirm delete?`
-      Yes/No) i odświeża listę.
-    - `Set default` ustawia default i aktywuje model; błąd nie zamyka okna.
-  - **Verification (for implementer):** `pytest -q tests/test_tui_models_screen.py`
-
-- [x] **S007 — `ModelEditor` (add/edit + API key)**
-  - **Description:** W tym samym pliku `ModelEditor(ModalScreen[bool])` z
-    polami: Provider (`Select` z `supported_provider_names()`), Model ID
-    (wymagane), Base URL (opcjonalne; walidacja `http(s)`), Context window
-    (opcjonalny int > 0), API key (`Input(password=True)`, placeholder
-    „Leave blank to keep current key” przy edycji), `Reasoning`, `Image input`,
-    `Set as default`. Dla `ollama|llama.cpp|strata` przycisk „Fetch models” →
-    `models_discover` i Select z wynikami (bez pobierania modeli). Zapis →
-    `models_save`; `Remove stored key` → `clearKey=True`. Formularz nie
-    wyświetla zapisanego klucza; po sukcesie `dismiss(True)` i odświeżenie
-    listy. Edycja builtina zapisuje override w `models.json`.
-  - **Files:** `one/modes/models_manager.py`
-  - **Dependencies:** S006
-  - **Acceptance criteria:**
-    - Dodanie modelu z kluczem zapisuje `models.json` i `auth.json`;
-      klucz nie jest widoczny w UI po zapisie.
-    - Edycja z pustym kluczem zachowuje obecny; `Remove stored key` usuwa.
-    - Duplikat `(provider,id)` aktualizuje istniejący wpis.
-    - Nieprawidłowy URL/ID/kontekst pokazuje błąd i nie zapisuje.
-  - **Verification (for implementer):** `pytest -q tests/test_tui_models_screen.py`
-
-- [x] **S008 — Command center + oczyszczenie pickera**
-  - **Description:** `one/modes/tui_commands.py`: akcja `"models"` =
-    „Models” (kategoria „Model & agent”, opis „Add, edit, or remove model
-    configurations.”, aliasy `modele`, `konfiguracja-modeli`; nie używaj
-    aliasu `model`, bo koliduje z akcją „Select model”), enabled gdy nie
-    streaming. `tui_mode._execute_center_action`: obsłuż
-    `"models"` → `self.app.push_screen(ModelsManager())` (import lokalny, by
-    uniknąć cyklu). W `_ModelPicker` usuń rząd `#model-picker-configure`,
-    CSS, `_MODEL_PICKER_CONFIGURE_PROVIDERS`, `_configure`, przyciski
-    configure; zmianę `on_button_pressed`; `_MODEL_PICKER_PLACEHOLDER_MODELS`
-    → otwiera `ModelsManager` (z opcjonalnym `provider` filtrem).
-  - **Files:** `one/modes/tui_commands.py`, `one/modes/tui_mode.py`
-  - **Dependencies:** S007
-  - **Acceptance criteria:**
-    - Ctrl+P → „Models” otwiera nowe okno; Ctrl+K otwiera wyłącznie picker
-      (bez przycisków Configure).
-    - Wybór placeholdera `llama.cpp/local` itd. otwiera Models z filtrem
-      providera i nie aktywuje placeholdera.
-    - Akcja Models jest disabled z komunikatem przy streamingu.
-    - Stare przyciski/stałe nie pozostają martwe (grep bez trafień).
+    - Renderowany ledger mieści się w limicie bez usuwania aktywnych/safety-critical constraints; jeśli aktywne constraints same przekraczają limit, zgłaszane jest jawne `invalid_constraints`/`impossible`, nie ciche ucięcie.
+    - Zarchiwizowane wpisy są odzyskiwalne przez evidenceId wraz z provenance i statusem.
+    - `fail` nadal zgłasza `invalid_constraints`; `archive` nie archiwizuje danych aktywnych.
   - **Verification (for implementer):**
-    `pytest -q tests/test_tui_command_catalog.py tests/test_tui_command_center.py tests/test_tui_model_picker.py`
+    - `.venv/bin/python -m pytest -q tests/test_compaction.py -k constraints`
 
-### Phase 4 — Testy, dokumentacja, wydanie
-- **Objective:** pokrycie, dokumentacja i spójna wersja.
-- **Prerequisites:** S001–S008.
-- **Outcome:** nowe/rozszerzone testy, docs, CHANGELOG, bump, snapshoty.
+- [x] **T031 — Segmentacja i rotacja evidence**
+  - **Description:** Podziel sidecar evidence na segmenty po 8 MB z manifestem. `read_evidence` używa indeksu/manifestu. Dodaj `evidence.retentionDays` i `maxSegments`, ale rotacja/TTL obejmuje wyłącznie dane nieprzypięte. Evidence referencjonowane przez aktywny ledger, snapshot, checkpoint, branch lub marker sesji jest pinowane/ref-counted i nie może zostać usunięte. Jeśli dane zostaną wygaszone po zwolnieniu referencji, zwróć jawne `evidenceExpired`.
+  - **Files:** `one/core/session_manager.py`, `tests/test_session_manager.py`
+  - **Dependencies:** T002
+  - **Acceptance criteria:**
+    - Zapis działa po przekroczeniu obecnego limitu dzięki segmentacji/rotacji i twardemu globalnemu capowi.
+    - Odczyt po evidenceId działa między segmentami i weryfikuje manifest/checksum.
+    - Rotacja nigdy nie usuwa pinowanych/aktywnie referencjonowanych danych.
+    - Wygasłe/unavailable evidence zwraca jawny błąd/stan, nigdy pustą treść bez ostrzeżenia.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_session_manager.py -k evidence`
+
+- [x] **T032 — Wydajność `build_session_context`**
+  - **Description:** Zastąp `insert(0, ...)` w `_get_branch` przez append i `reversed`. Cache snapshotu kluczuj co najmniej aktywnym branch/leaf, wersją historii, providerem/modelem, tool schemas i ustawieniami wpływającymi na projekcję/budżet. Unieważniaj przy append/rewrite/fork/switch branch/tool schema/settings change. Statystyki licz inkrementalnie.
+  - **Files:** `one/core/session_manager.py`, `tests/test_session_manager.py`
+  - **Dependencies:** T002
+  - **Acceptance criteria:**
+    - Czas `build_session_context` jest liniowy w liczbie wiadomości.
+    - Dwa identyczne wywołania pod rząd nie przeliczają historii, jeśli nie zmienił się żaden element cache key.
+    - Cache nie miesza danych pomiędzy branchami ani pomiędzy różnymi konfiguracjami provider/model/tool schemas.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_session_manager.py`
+    - Benchmark na 100k wiadomości: < 200 ms.
+
+- [x] **T033 — Snapshot roboczy pliku sesji po kompakcji**
+  - **Description:** Po commicie zapisz snapshot zawierający summary, tail, plan, ledger, model/preset, branch/fork metadata, compaction markers, native replay boundary, evidence manifest references i `firstKeptEntryId`. Zapisz snapshot do pliku tymczasowego, flush/fsync, checksum, atomowo podmień manifest; dopiero po potwierdzeniu trwałości archiwizuj/rotuj stary JSONL. Zaimplementuj recovery po SIGINT/ENOSPC między etapami. Load = snapshot + właściwy ogon dla danego branch; brak snapshotu = dotychczasowa ścieżka.
+  - **Files:** `one/core/session_manager.py`, `tests/test_session_manager.py`, `tests/test_compaction.py`
+  - **Dependencies:** T031, T032
+  - **Acceptance criteria:**
+    - Restart po kompakcji odtwarza semantycznie identyczny kontekst dla każdego branch/fork, wraz z metadanymi i evidence references.
+    - Brak snapshotu nie psuje starych sesji.
+    - Awaria w dowolnym punkcie snapshot/manifest/archive pozwala odzyskać poprzedni lub nowy kompletny stan; nigdy stan częściowy.
+    - Rozmiar aktywnego pliku jest ograniczony przez snapshot + tail; archiwum ma osobną politykę retencji.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_session_manager.py -k snapshot`
+    - Test restartu: zapis, restart, porównanie wiadomości.
+
+- [x] **T034 — Ewiction preimages checkpointów**
+  - **Description:** `CheckpointManager` ma ewiction FIFO do `MAX_STORAGE` z licznikiem `evicted`. Nie usuwa aktywnego checkpointu ani checkpointów przypiętych przez aktywną sesję, undo/recovery, snapshot lub branch. Najpierw usuwa wyłącznie nieprzypięte, najstarsze preimages.
+  - **Files:** `one/core/checkpoints.py`, `tests/test_checkpoints.py`
+  - **Dependencies:** T002
+  - **Acceptance criteria:**
+    - Po przekroczeniu `MAX_STORAGE` najstarsze preimages są usuwane.
+    - Aktywny i referencjonowany checkpoint pozostaje.
+    - Jeśli limitu nie da się dotrzymać bez usunięcia przypiętych danych, zapis zwraca jawny `storage_limit` zamiast łamać odwołania.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_checkpoints.py -k evict`
+
+### Phase 5 — TUI i UX
+
+- **Objective:** użytkownik widzi prawdziwą przyczynę i postęp kompaktacji.
+- **Prerequisites:** T001, T002.
+- **Outcome:** brak mylących komunikatów i 160 s ciszy.
 - **Effort / confidence:** M / High
 
-- [x] **S009 — Testy core**
-  - **Description:** Nowe `tests/test_models_manager.py`: `models_entries`
-    (builtin + persisted + suppressed, bez kluczy), `models_save`
-    (dodanie/edycja, klucz w `auth.json`, brak klucza w `models.json`,
-    `clearKey`, `makeDefault`), `models_delete` (wpis i builtin tombstone),
-    walidacje (provider, URL, ID, kontekst), konflikt projektu, streaming,
-    `is_current=False` bez mutacji. Nowy
-    `tests/test_model_registry_suppression.py`: filtr, reload, upsert,
-    delete, malformed file. Testy bez sieci (mock `httpx` tylko dla
-    `models_discover`).
-  - **Files:** `tests/test_models_manager.py`,
-    `tests/test_model_registry_suppression.py`
-  - **Dependencies:** S001–S008
-  - **Acceptance criteria:** testy przechodzą; brak realnych połączeń;
-    `auth.json`/`models.json` używają `tmp_path` i `ONE_CODING_AGENT_DIR`.
+- [x] **T040 — Poprawne komunikaty failure/skip/auto-summary**
+  - **Description:** `_write_compaction_result` ma obsługiwać `compaction_failed`, mapować konkretne `skipReason` (`no_safe_reduction`, `oversized_exchange`, `failure_latch`, `busy`, `already_sendable`, `impossible`, `backoff`) i rozróżniać no-op od błędu. Dla `auto` pokazuj krótkie podsumowanie statusu/tieru i opcjonalnie bounded checkpoint summary (np. pierwsze 4 KB) z adnotacją o skróceniu. Nigdy nie pokazuj częściowego summary/model thinking. Dla `manual` zachowaj dotychczasowe zachowanie.
+  - **Files:** `one/modes/tui_mode.py`, `tests/test_tui_rendering.py`
+  - **Dependencies:** T001
+  - **Acceptance criteria:**
+    - Każdy `skipReason` ma własny komunikat; `already_sendable` jest informacją/no-op, nie warningiem.
+    - `compaction_failed` jest widoczne z powodem i informacją, czy tura została uratowana fallbackiem.
+    - Auto pokazuje bounded status/checkpoint, nie surową treść promptu ani pełne summary.
   - **Verification (for implementer):**
-    `export ONE_CODING_AGENT_DIR="$(mktemp -d)"` a następnie
-    `.venv/bin/python -m pytest -q tests/test_models_manager.py tests/test_model_registry_suppression.py`
+    - `.venv/bin/python -m pytest -q tests/test_tui_rendering.py -k compaction`
 
-- [x] **S010 — Testy TUI i runtime**
-  - **Description:** Nowy `tests/test_tui_models_screen.py`: otwarcie z
-    command center, lista, add (z kluczem), edit (pusty klucz), remove key,
-    delete z potwierdzeniem, błąd zapisu nie zamyka, streaming blokuje,
-    rozmiary 120×40 i 60×20. Rozszerz
-    `tests/test_tui_command_catalog.py` (nowa akcja i kolejność),
-    `tests/test_tui_command_center.py` (Models → `ModelsManager`),
-    `tests/test_tui_model_picker.py` (brak configure, placeholder →
-    Models), `tests/test_tui_local_provider_setup.py` (brak wejścia z
-    pickera), `tests/test_tui_runtime_boundary.py` (`models_entries`,
-    `models_save` przez facade, epoch).
-  - **Files:** `tests/test_tui_models_screen.py`,
-    `tests/test_tui_command_catalog.py`, `tests/test_tui_command_center.py`,
-    `tests/test_tui_model_picker.py`, `tests/test_tui_local_provider_setup.py`,
-    `tests/test_tui_runtime_boundary.py`
-  - **Dependencies:** S009
-  - **Acceptance criteria:** testy keyboard-only (pilot.press), brak
-    ambient host state, brak sekretów w snapshotach/logach.
+- [x] **T041 — Event `compaction_progress` i spinner**
+  - **Description:** Rdzeń emituje `compaction_progress` z `phase` (`planning|pruning|summarizing|validating|rehydrating|truncating|committing`), `tier`, `elapsedMs`, `attempt`. Facade przepuszcza wyłącznie te pola. Throttle'uj aktualizacje, aby nie powodować render churn. TUI pokazuje status w `#waiting_status`.
+  - **Files:** `one/core/agent_session.py`, `one/core/agent_runtime_facade.py`, `one/modes/tui_mode.py`, `tests/test_agent_runtime_facade.py`, `tests/test_tui_runtime_boundary.py`
+  - **Dependencies:** T002, T040
+  - **Acceptance criteria:**
+    - Podczas kompaktacji widać fazę i upływ czasu.
+    - Event nie zawiera treści promptu ani summary.
   - **Verification (for implementer):**
-    `.venv/bin/python -m pytest -q tests/test_tui_models_screen.py tests/test_tui_command_catalog.py tests/test_tui_command_center.py tests/test_tui_model_picker.py tests/test_tui_runtime_boundary.py`
+    - `.venv/bin/python -m pytest -q tests/test_agent_runtime_facade.py tests/test_tui_runtime_boundary.py -k compaction`
 
-- [x] **S011 — Dokumentacja, CHANGELOG, wersja, snapshoty**
-  - **Description:** Zaktualizuj
-    `website/src/content/docs/handbook/choose-a-mode.md` (nowa sekcja
-    „Models manager (Ctrl+P → Models)”, picker bez Configure, opis klucza
-    per provider), `website/src/content/docs/handbook/providers-and-authentication.md`
-    (ścieżka dodawania modelu z kluczem) oraz `website/src/content/docs/reference/one-config-reference.md`
-    (`models.json` + `disabled` tombstone, `auth.json` apiKeys). Dodaj wpis
-    `Unreleased`/`Changed` w `CHANGELOG.md`, podbij `one/config.py:VERSION`
-    z `0.1.159` na `0.1.160` (zmiana user-visible) i regeneruj snapshoty TUI
-    (`ONE_UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q tests/test_tui_snapshots.py`).
-    Jeśli inventory CLI/settings się zmienia, uruchom
-    `scripts/generate_docs_reference.py` z izolowanym stanem.
-  - **Files:** `website/src/content/docs/handbook/choose-a-mode.md`,
-    `website/src/content/docs/handbook/providers-and-authentication.md`,
-    `website/src/content/docs/reference/one-config-reference.md`,
-    `CHANGELOG.md`, `one/config.py`, `tests/snapshots/*` (generowane)
-  - **Dependencies:** S010
-  - **Acceptance criteria:** dokumentacja zgodna z UI (brak wzmianek o
-    „Ctrl+K → Configure Ollama”); brak driftu generatora; wersja podbita;
-    snapshoty zregenerowane.
+- [x] **T042 — Nie eksponuj thinking ani częściowych wyników modelu**
+  - **Description:** Nie dodawaj eventu `compaction_thinking_delta`. Postęp użytkownika ma opierać się na fazach, czasie i tierze z T041, nie na wewnętrznym reasoning ani częściowym checkpoint summary. `thinking=off` pozostaje domyślną i wymuszoną polityką kompaktacji.
+  - **Files:** `one/core/agent_session.py`, `one/core/agent_runtime_facade.py`, `one/modes/tui_mode.py`, `tests/test_agent_runtime_facade.py`, `tests/test_tui_rendering.py`
+  - **Dependencies:** T013, T041
+  - **Acceptance criteria:**
+    - Żaden event/UI nie ujawnia thinking, promptu ani delty częściowego summary.
+    - Użytkownik nadal widzi fazę, tier i elapsed time.
+    - Wyłączenie/odwołanie operacji nie pozostawia otwartego statusu.
   - **Verification (for implementer):**
-    `ONE_UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q tests/test_tui_snapshots.py`
+    - `.venv/bin/python -m pytest -q tests/test_agent_runtime_facade.py tests/test_tui_rendering.py -k compaction`
 
-- [x] **S012 — Pełna weryfikacja**
-  - **Description:** Uruchom pełną bramkę z AGENTS.md w izolowanym stanie;
-    sprawdź `git diff --check`; potwierdź brak martwych referencji do
-    usuniętych przycisków (`grep model-picker-configure`).
-  - **Files:** —
-  - **Dependencies:** S011
-  - **Acceptance criteria:** wszystkie kroki zielone.
+- [x] **T043 — Panel zdrowia kontekstu**
+  - **Description:** Sidebar pokazuje `ledgerUsage`, `evidenceUsage`, `sessionBytes`, `avgGrowthTokensPerTurn`, `consecutiveFailures`, `lastFailure`, `lastTier`; ostrzeżenie przy 70% każdego capa.
+  - **Files:** `one/core/tui_runtime_host.py`, `one/modes/tui_mode.py`, `tests/test_tui_rendering.py`
+  - **Dependencies:** T031, T033
+  - **Acceptance criteria:**
+    - Wartości pochodzą z realnych statystyk.
+    - Brak wycieku ścieżek i treści.
   - **Verification (for implementer):**
-    `export ONE_CODING_AGENT_DIR="$(mktemp -d)"`;
-    `.venv/bin/python -m pytest -q`;
-    `.venv/bin/ruff check .`;
-    `git diff --check`
+    - `.venv/bin/python -m pytest -q tests/test_tui_rendering.py -k sidebar`
+
+### Phase 6 — Weryfikacja i rollout
+
+- **Objective:** dowieść invariantów i bezpiecznie wydać zmianę.
+- **Prerequisites:** wszystkie fazy powyżej.
+- **Outcome:** zielone testy, dokumentacja, changelog.
+- **Effort / confidence:** M / High
+
+- [x] **T050 — Harness soak i fault injection**
+  - **Description:** Harness generujący do 200k wiadomości (30% `toolResult` po 12k znaków) i przepuszczający je przez ladder. Wstrzykiwanie: idle timeout, wall-clock timeout, HTTP 500, błąd auth/quota, ENOSPC, SIGINT podczas snapshot/manifest/archive, restart, zmiana branch/fork i oversized atomowy payload. Asercje INV-P/S/D/B/L/A/R po każdej turze. Mierz request po serializacji/estymacji, nie tylko liczbę message tokens.
+  - **Files:** `tests/test_compaction_soak.py`, `scripts/` (nowy runner), `tests/conftest.py` jeśli nodig
+  - **Dependencies:** T003, T009, T021, T030, T031, T032, T033, T034
+  - **Acceptance criteria:**
+    - Każda iteracja kończy się wysyłalnym requestem albo jawnym `impossible` z metrykami i przyczyną atomowej blokady.
+    - Brak utraty historii/evidence/branch state po fault injection; po restarcie stan jest poprzedni albo kompletnie nowy.
+    - Brak powtarzania tego samego nieudanego tieru dla niezmienionego fingerprintu.
+    - Czas preflight nie rośnie kwadratowo; raport zawiera peak RSS, p50/p95 czasu, bytes on disk, tier counts, cache hit rate i rozmiar pełnego payloadu.
+  - **Verification (for implementer):**
+    - `.venv/bin/python -m pytest -q tests/test_compaction_soak.py`
+    - Raport: peak RSS, czas preflight, rozmiary plików, liczba tierów.
+
+- [x] **T051 — Walidacja końcowa i dokumentacja**
+  - **Description:** Uruchomić pełny zestaw, ruff i `git diff --check`. Zaktualizować `website/src/content/docs/library/compaction.md`, `reference/settings.md`, `one-config-reference.md` oraz `CHANGELOG.md` (Unreleased) zgodnie z AGENTS.md. Zmianę `one/config.py:VERSION` wykonać wyłącznie, jeśli polityka wydawnicza projektu/AGENTS.md wymaga bumpa w tym PR; nie podbijaj wersji automatycznie w ramach samej implementacji.
+  - **Files:** `website/src/content/docs/library/compaction.md`, `website/src/content/docs/reference/settings.md`, `website/src/content/docs/reference/one-config-reference.md`, `CHANGELOG.md`, `one/config.py`
+  - **Dependencies:** T050, T042
+  - **Acceptance criteria:**
+    - `.venv/bin/python -m pytest -q` zielone.
+    - `.venv/bin/ruff check .` czyste.
+    - `git diff --check` czyste.
+    - Dokumentacja opisuje nowe ustawienia, limity providerów, zachowanie `impossible`, pinning evidence i INV.
+    - Wersja projektu jest zmieniana zgodnie z repo release policy, a nie domyślnie.
+  - **Verification (for implementer):**
+    - `scripts/test-changed.sh --base origin/main`
+    - Pełny `.venv/bin/python -m pytest -q` przed merge.
 
 ## Rollout and rollback
 
-- Zmiana jest lokalna dla TUI/core; brak migracji danych.
-- Rollback: usuń nowe pliki i przywróć `_ModelPicker`/akcję katalogu;
-  `models.json` z tombstone jest kompatybilny wstecz (starsze wersje zignorują
-  `disabled` i pokażą builtin — to akceptowalne, dopóki tombstone nie jest
-  jedynym sposobem usunięcia).
-- Przed pierwszym uruchomieniem po wdrożeniu zalecany backup
-  `~/.config/one/models.json` i `auth.json` (poza kodem; użytkownik).
+- Rollout: najpierw feature flag `compaction.ladderV3=true`, domyślnie false do zakończenia T050. Włączaj stopniowo (testy, dogfood, mały procent sesji), z telemetry tierów i sendability.
+- Rollback: wyłączenie flagi przywraca dotychczasową ścieżkę. Nie usuwaj snapshotów/archiwów podczas rollbacku; starszy kod ma ignorować nieznane, opcjonalne typy audytowe.
+- Migracja: niedestrukcyjna i lazy; stare sesje ładują się dotychczasową ścieżką. Przed rotacją musi istnieć zweryfikowany snapshot/manifest.
+- Promote to default dopiero po soak, crash-recovery i potwierdzeniu limitów providerów; możliwość wyłączenia poszczególnych tierów pozostaje.
 
 ## Risks and mitigations
 
-- **Risk:** zapis `models.json` psuje istniejące wpisy lub uprawnienia.
-  **Mitigation:** `atomic_write_text`, `ensure_private_file(0600)`, walidacja
-  całego pliku przed zapisem, testy malformed/locked (S001, S009).
-- **Risk:** klucz API wycieknie do DTO/logów/snapshotów.
-  **Mitigation:** klucz tylko w `AuthStorage`; `models_entries` nie zawiera
-  klucza; formularz go nie odczytuje; testy asercji braku sekretu (S009, S010).
-- **Risk:** tombstone builtina zdezorientuje użytkownika, bo model „znika” z
-  pickera. **Mitigation:** Models pokazuje wpisy suppressed w trybie
-  „show disabled” (opcjonalne) / co najmniej komunikat po usunięciu.
-- **Risk:** usunięcie bieżącego/default modelu zostawi sesję w złym stanie.
-  **Mitigation:** `models_delete` blokuje usunięcie modelu bieżącego/default
-  albo po usunięciu przełącza na pierwszy dostępny i czyści default; wybór w
-  S003 z testem.
-- **Risk:** rozjazd schematów `ui_operation` i UI. **Mitigation:** jawne
-  schematy + testy `test_tui_runtime_boundary.py`.
-- **Risk:** usunięcie przycisków configure łamie istniejące testy TUI.
-  **Mitigation:** S008/S010 aktualizują testy i snapshoty w tym samym commicie.
+- **Risk:** Obniżenie `generation.maxOutputTokens` pogarsza jakość odpowiedzi. **Mitigation:** zmiana tylko w gate/min_output; globalny default bez zmian.
+- **Risk:** Deterministyczne obcięcie gubi ważny kontekst. **Mitigation:** projekcja-only, marker + evidenceId, pinowanie aktywnych references, jawne `impossible` dla atomowych payloadów.
+- **Risk:** Pruning tool results usuwa jedyne źródło ważnego faktu. **Mitigation:** prune tylko po potwierdzeniu durable evidence; digest + evidenceId w projekcji.
+- **Risk:** Latch/skip tworzy pętlę lub blokuje ratowanie. **Mitigation:** fingerprint + histereza/backoff, rozdzielenie płatnych prób i bezmodelowych tierów, bounded fallback.
+- **Risk:** `min_output` jest za duże lub za małe dla modelu. **Mitigation:** auto/per-model config, respektowanie endpoint caps, testy payloadu i ostrzeżenie.
+- **Risk:** Rotacja evidence usuwa aktywne constraints/references. **Mitigation:** pin/refcount i usuwanie tylko nieprzypiętych danych.
+- **Risk:** Snapshot pliku sesji psuje stare sesje lub crash recovery. **Mitigation:** temp + fsync + checksum + atomic manifest swap, archiwizacja dopiero po trwałym snapshot; testy SIGINT/ENOSPC.
+- **Risk:** Cache zwraca kontekst z innego branch/modelu. **Mitigation:** cache key z branch/version/provider/model/tool schemas/settings oraz pełna invalidacja.
+- **Risk:** Soak testy są wolne. **Mitigation:** mark `slow`, uruchamiane nocą; osobne krótkie property/regression tests w CI.
 
 ## Open questions / blockers
 
-- **Otwarte (nieblokujące):** czy `ModelsManager` ma pokazywać providerów bez
-  żadnego wpisu (lista `supported_provider_names()`), czy tylko tych z
-  modelami? Rekomendacja: Select providerów w formularzu pokazuje wszystkich
-  wspieranych; lista pokazuje tylko wpisy.
-- **Otwarte (nieblokujące):** docelowe usunięcie `BUILTIN_MODELS` z kodu —
-  osobny migration task po ustabilizowaniu tombstone; poza tym planem.
-- **Rozstrzygnięte:** „docelowo wbudowane modele znikną” realizujemy przez
-  trwałe wyłączanie (tombstone), bez natychmiastowego usuwania z kodu.
+- Jaki jest rzeczywisty limit input/output dla każdego wspieranego endpointu/provider/modelu i jak dokładnie liczony jest narzut tool schemas/multimodal payload? T002/T003/T012.
+- Czy timeout obejmuje SSE idle czy cały wall-clock request? T002/T013.
+- Jakie błędy providerowe powinny uruchamiać extractive fallback, a które powinny być traktowane jako konfiguracja/integrity failure? T014.
+- Czy istnieje atomowa granica podziału dla każdego typu provider payload/native replay? T020.
+- Jak długo przechowywać evidence nieprzypięte i jak zwalniać referencje po usunięciu branch/snapshot? T030/T031.
+- Czy native compaction jest potwierdzone dla konkretnego adaptera/endpointu? Pozostaje opcjonalne L4; bez potwierdzenia tier jest pomijany.
 
 ## Project acceptance criteria
 
-- [x] Ctrl+P → „Models” otwiera okno z listą wszystkich wpisów; Ctrl+K nadal
-      otwiera wyłącznie picker bez przycisków Configure.
-- [x] Dodanie modelu z API key zapisuje `models.json` i `auth.json`; klucz nie
-      jest widoczny po zapisie ani w żadnym DTO/logu.
-- [x] Edycja modelu (w tym builtina) trwale nadpisuje wpis; usunięcie wpisu
-      `models.json` znika po restarcie, a usunięcie builtina tworzy tombstone i
-      znika z pickera po restarcie.
-- [x] Konfiguracja Ollama / llama.cpp / Strata dostępna jest wyłącznie z okna
-      Models (formularz + opcjonalny „Fetch models”).
-- [x] `pytest -q`, `ruff check .`, `git diff --check` zielone; CHANGELOG i
-      dokumentacja zaktualizowane; wersja `0.1.160`; snapshoty TUI
-      zregenerowane.
+- [ ] Request, którego pełny payload mieści się w zweryfikowanym limicie endpointu wraz z minimalnym outputem i marginesem estymacji, jest wysyłany; sam `input_budget` nie jest powodem abortu.
+- [ ] Jeśli atomiczny payload przekracza limit i nie ma bezpiecznej granicy redukcji, system zwraca jawne `impossible`, nie obcina po cichu danych.
+- [ ] Po porażkach modelowych zwykła tura próbuje ograniczonych ścieżek model-free; latch blokuje ponowne płatne próby dla tego samego fingerprintu.
+- [ ] Ten sam skip/failure nie uruchamia się ponownie w pętli dla niezmienionego wejścia.
+- [ ] `compaction_failed` i każdy `skipReason` mają czytelny komunikat w TUI; UI nie ujawnia thinking ani częściowych promptów/summary.
+- [ ] Auto-kompaktacja pokazuje bounded status/checkpoint bez ujawniania wrażliwej treści.
+- [ ] Ledger, evidence, plik sesji i checkpointy mają capy; aktywne/pinowane odwołania nie są usuwane przez rotację.
+- [ ] Snapshoty są crash-safe, zachowują branch/fork semantics i pozwalają na recovery po SIGINT/ENOSPC.
+- [ ] `build_session_context` jest liniowe i cache’owane z poprawną invalidacją.
+- [x] Wszystkie INV-P/S/D/B/L/A/R są pokryte testami; soak przechodzi.
+- [ ] Pełny suite, ruff i `git diff --check` są zielone; dokumentacja zaktualizowana.

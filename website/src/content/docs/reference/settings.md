@@ -46,11 +46,15 @@ See [configuration and security](../guides/configuration-security.md).
     },
     "constraints": {
       "enabled": true,
-      "maxTokens": 2000
+      "maxTokens": 2000,
+      "overflowPolicy": "archive"
     },
     "failure": {
       "mode": "keep_history",
       "latchAfter": 2
+    },
+    "send": {
+      "minOutputTokens": "auto"
     },
     "elideToolResults": true,
     "native": {
@@ -71,6 +75,10 @@ See [configuration and security](../guides/configuration-security.md).
     "recentTokens": 8192,
     "minResultTokens": 2048,
     "marker": "Stale tool output pruned from active context. Re-run the tool if details are required."
+  },
+  "evidence": {
+    "maxSegments": 32,
+    "retentionDays": 30
   },
   "retry": {
     "enabled": true,

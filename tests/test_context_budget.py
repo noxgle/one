@@ -165,3 +165,62 @@ def test_v2_threshold_uses_resolved_input_and_window():
     resolved = resolve_context_budget(ModelInfo("openai", "small", context_window=32000))
     assert resolved.input_budget == 28000
     assert trigger_threshold(resolved.input_budget, resolved.selected_context_window) == 12000
+
+
+def test_effective_limits_prefers_observed_caps_and_reports_unknown():
+    from one.core.context_budget import effective_limits
+
+    model = ModelInfo("llama.cpp", "local", context_window=100_000,
+                      max_context_window=1_000_000, server_context_window=131_072,
+                      output_limit=32_768, server_output_limit=16_384)
+    window, output = effective_limits(model)
+    assert window == 131_072  # observed server cap wins
+    assert output == 16_384   # observed server output cap wins
+    assert effective_limits(None) == (None, None)
+    # No facts -> both unknown, never a fabricated cap.
+    assert effective_limits(ModelInfo("openai", "x")) == (None, None)
+
+
+def test_measure_payload_exact_vs_estimate_margin():
+    from one.core.context_budget import measure_payload
+
+    exact = measure_payload(raw_tokens=1_000, exact_tokens=1_200, context_window=131_072)
+    assert exact.source == "exact" and exact.tokens == 1_200 and exact.margin == 1.0
+    est = measure_payload(raw_tokens=1_000, exact_tokens=None, context_window=131_072)
+    assert est.source == "estimate" and est.tokens == 1_150 and est.margin == 1.15
+    # Invalid exact (0/negative/bool) falls back to estimate.
+    assert measure_payload(raw_tokens=100, exact_tokens=0, context_window=None).source == "estimate"
+    assert measure_payload(raw_tokens=None, exact_tokens=None, context_window=None).tokens == 0
+    # Invalid margin falls back to the conservative default.
+    bad = measure_payload(raw_tokens=100, exact_tokens=None, context_window=None, margin=0.5)
+    assert bad.margin == 1.15
+
+
+def test_min_output_auto_and_configured_override():
+    from one.core.context_budget import min_output_tokens
+
+    # auto derives from the output cap, clamped to a usable floor.
+    assert min_output_tokens(configured=None, output_cap=32768, request_tokens=0,
+                             context_window=131072) == 8192
+    # explicit configuration wins but never exceeds the cap.
+    assert min_output_tokens(configured=4096, output_cap=32768, request_tokens=0,
+                             context_window=131072) == 4096
+    assert min_output_tokens(configured=40000, output_cap=32768, request_tokens=0,
+                             context_window=131072) == 32768
+    # no cap -> floor.
+    assert min_output_tokens(configured=None, output_cap=None, request_tokens=0,
+                             context_window=None) == 2048
+
+
+def test_is_sendable_uses_window_not_input_budget():
+    from one.core.context_budget import is_sendable
+
+    # T012: the reported incident (117929 in a 131072 window, min_output 4096) is
+    # sendable even though it exceeds the conservative planning input_budget.
+    ok, remaining = is_sendable(request_tokens=117929, context_window=131072, min_output=4096)
+    assert ok is True and remaining == 13143
+    # A request leaving less than the minimum output is not sendable.
+    ok, remaining = is_sendable(request_tokens=130000, context_window=131072, min_output=4096)
+    assert ok is False and remaining == 1072
+    # An unknown window is never claimed sendable.
+    assert is_sendable(request_tokens=10, context_window=None, min_output=4096) == (False, 0)

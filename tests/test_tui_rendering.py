@@ -2229,8 +2229,10 @@ async def test_tui_renders_compaction_end_result(tmp_path: Path):
         assert "Compaction complete." in stream
         assert "Tokens before: 5000" in stream
         assert "Messages kept: 12" in stream
-        # Automatic compaction stays a single status line, not the full summary.
-        assert "Do the thing" not in stream
+        # T040: automatic compaction shows only a bounded checkpoint excerpt,
+        # never the full model summary/thinking.
+        assert "Checkpoint:" in stream
+        assert "Do the thing" in stream
 
 
 @pytest.mark.asyncio
@@ -2267,3 +2269,98 @@ async def test_tui_renders_compaction_skip(tmp_path: Path):
         await pilot.pause()
         stream = "\n".join(app._stream_lines)
         assert "Compaction skipped" in stream
+
+
+@pytest.mark.asyncio
+async def test_tui_compaction_failed_reason_is_visible(tmp_path: Path):
+    """T040: a failed compaction shows its concrete reason (not a silent skip)."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        session._emit({
+            "type": "compaction_failed", "reason": "auto_preflight",
+            "failureReason": "provider_error", "tier": "L2",
+        })
+        session._emit({
+            "type": "compaction_end", "reason": "auto_preflight", "aborted": False,
+            "willRetry": False,
+            "result": {"aborted": False, "skipped": True, "failureReason": "provider_error",
+                       "kept": 40},
+        })
+        await pilot.pause()
+        stream = "\n".join(app._stream_lines)
+        assert "Compaction failed" in stream
+        assert "provider rejected the summarization request" in stream
+
+
+@pytest.mark.asyncio
+async def test_tui_compaction_skip_reasons_are_distinct(tmp_path: Path):
+    """T040: each skipReason has its own message; busy stays informational."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for reason, needle in (
+            ("oversized_exchange", "latest exchange alone exceeds"),
+            ("already_sendable", "already fits the context window"),
+            ("failure_latch", "latched"),
+            ("impossible", "cannot be reduced"),
+        ):
+            app._stream_lines.clear()
+            session._emit({
+                "type": "compaction_end", "reason": "auto_preflight", "aborted": False,
+                "willRetry": False,
+                "result": {"aborted": False, "skipped": True, "skipReason": reason, "kept": 5},
+            })
+            await pilot.pause()
+            stream = "\n".join(app._stream_lines)
+            assert needle in stream, (reason, stream)
+
+
+@pytest.mark.asyncio
+async def test_tui_auto_compaction_checkpoint_is_bounded(tmp_path: Path):
+    """T040: an auto compaction shows a bounded checkpoint excerpt, not 20 KB."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        big = "# Objective\n" + ("x" * 20000)
+        session._emit({
+            "type": "compaction_end", "reason": "auto_preflight", "aborted": False,
+            "willRetry": False,
+            "result": {"aborted": False, "skipped": False, "tokensBefore": 5000, "kept": 9,
+                       "summary": big, "strategy": "local_separate"},
+        })
+        await pilot.pause()
+        stream = "\n".join(app._stream_lines)
+        assert "Checkpoint:" in stream
+        assert "[summary truncated]" in stream
+        assert len(stream) < 20000
+
+
+@pytest.mark.asyncio
+async def test_tui_compaction_progress_clears_on_end(tmp_path: Path):
+    """T041/T042: phase status is shown and always cleared on compaction_end."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        session._emit({"type": "compaction_start", "reason": "auto_preflight"})
+        session._emit({"type": "compaction_progress", "reason": "auto_preflight",
+                       "phase": "summarizing", "elapsedMs": 120})
+        await pilot.pause()
+        assert app._compaction_phase  # a phase label is active
+        session._emit({"type": "compaction_end", "reason": "auto_preflight",
+                       "aborted": False, "willRetry": False,
+                       "result": {"aborted": False, "skipped": True, "busy": True}})
+        await pilot.pause()
+        assert app._compaction_phase == ""

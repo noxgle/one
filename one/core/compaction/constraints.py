@@ -24,27 +24,17 @@ class Constraint:
     entry_id: str | None = None
 
 
-def extract_constraints(
+def _merge_constraints(
     messages: Sequence[Mapping[str, Any]],
     previous: Sequence[Constraint] = (),
     *,
-    estimate_tokens: Callable[[str], int],
-    max_tokens: int = 2000,
     index_offset: int = 0,
     supersede: Mapping[Constraint, Constraint] | None = None,
 ) -> tuple[Constraint, ...]:
     """Merge exact directives; explicit caller-verified replacements only.
 
-    User lines may explicitly say ``Replace constraint: <exact old> => <new>``
-    or ``Zastąp ograniczenie: <exact old> => <new>``. The old text must
-    match an existing ledger entry exactly; the new segment is stored verbatim.
-    A caller-supplied replacement must itself be extracted from this batch, and the old entry
-    must exist. No natural-language contradiction or semantic matching is inferred.
-    Overflow raises rather than silently losing a constraint. Index offset refers
-    to the source history, not the position within this batch.
+    This performs no size validation; callers enforce their own token policy.
     """
-    if not 0 <= max_tokens <= 2000:
-        raise ValueError("max_tokens must be between 0 and 2000")
     found: list[Constraint] = []
     corrections: list[tuple[str, Constraint]] = []
     for index, message in enumerate(messages, index_offset):
@@ -91,12 +81,81 @@ def extract_constraints(
         if entry.text not in seen:
             result.append(entry)
             seen.add(entry.text)
+    return tuple(result)
+
+
+def extract_constraints(
+    messages: Sequence[Mapping[str, Any]],
+    previous: Sequence[Constraint] = (),
+    *,
+    estimate_tokens: Callable[[str], int],
+    max_tokens: int = 2000,
+    index_offset: int = 0,
+    supersede: Mapping[Constraint, Constraint] | None = None,
+) -> tuple[Constraint, ...]:
+    """Merge exact directives and enforce the historical strict token ceiling.
+
+    User lines may explicitly say ``Replace constraint: <exact old> => <new>``
+    or ``Zastąp ograniczenie: <exact old> => <new>``. The old text must
+    match an existing ledger entry exactly; the new segment is stored verbatim.
+    A caller-supplied replacement must itself be extracted from this batch, and the old entry
+    must exist. No natural-language contradiction or semantic matching is inferred.
+    Overflow raises rather than silently losing a constraint. Index offset refers
+    to the source history, not the position within this batch.
+    """
+    if not 0 <= max_tokens <= 2000:
+        raise ValueError("max_tokens must be between 0 and 2000")
+    result = _merge_constraints(messages, previous, index_offset=index_offset, supersede=supersede)
     cost = estimate_tokens(render_ledger(result))
     if cost < 0 or cost > max_tokens:
         raise ValueError("constraint ledger exceeds token limit or estimator returned a negative value")
-    return tuple(result)
+    return result
 
 
 def render_ledger(entries: Sequence[Constraint]) -> str:
     """Render provenance alongside each unchanged directive."""
     return "\n".join(f"[{e.entry_index}{' id=' + e.entry_id if e.entry_id else ''}] {e.text}" for e in entries)
+
+
+def extract_constraints_with_archive(
+    messages: Sequence[Mapping[str, Any]],
+    previous: Sequence[Constraint] = (),
+    *,
+    estimate_tokens: Callable[[str], int],
+    max_tokens: int = 2000,
+    index_offset: int = 0,
+    supersede: Mapping[Constraint, Constraint] | None = None,
+    overflow_policy: str = "archive",
+) -> tuple[tuple[Constraint, ...], tuple[Constraint, ...]]:
+    """T030: merge constraints, evicting old non-active entries on overflow.
+
+    ``overflow_policy="fail"`` preserves the historical strict behaviour (raise
+    ``ValueError`` when the ledger exceeds ``max_tokens``).  ``"archive"``
+    returns ``(kept, archived)``: constraints extracted from the *current* batch
+    and any not-yet-superseded recent directives are pinned, and the oldest
+    previously-kept entries are moved to ``archived`` (caller persists them to
+    evidence with provenance) until the rendered ledger fits.  If even the pinned
+    set exceeds the limit, ``ValueError`` is raised rather than silently
+    truncating an active constraint.
+    """
+    if not 0 <= max_tokens <= 2000:
+        raise ValueError("max_tokens must be between 0 and 2000")
+    if overflow_policy == "fail":
+        return extract_constraints(
+            messages, previous, estimate_tokens=estimate_tokens, max_tokens=max_tokens,
+            index_offset=index_offset, supersede=supersede,
+        ), ()
+    if overflow_policy != "archive":
+        raise ValueError(f"unknown constraint overflow policy: {overflow_policy!r}")
+    working = list(_merge_constraints(
+        messages, previous, index_offset=index_offset, supersede=supersede,
+    ))
+    # Entries from this batch are always pinned; identify them by their index.
+    batch_indices = {index_offset + i for i, _ in enumerate(messages)}
+    archived: list[Constraint] = []
+    while len(working) > 0 and estimate_tokens(render_ledger(working)) > max_tokens:
+        victim = next((i for i, e in enumerate(working) if e.entry_index not in batch_indices), None)
+        if victim is None:
+            raise ValueError("constraint ledger exceeds token limit even after archiving inactive entries")
+        archived.append(working.pop(victim))
+    return tuple(working), tuple(archived)

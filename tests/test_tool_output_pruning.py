@@ -191,3 +191,30 @@ def test_pruning_uses_copy_on_write_without_mutating_input_data() -> None:
     assert repeated[0] is view[0]
     assert repeated[1] is view[1]
     assert repeated_stats == {"count": 0, "tokensReclaimed": 0}
+
+
+def test_evidence_gated_pruning_only_elides_backed_outputs() -> None:
+    """T009: prune only results whose evidenceId is readable; keep digest+id."""
+    from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
+
+    backed = _tool("read", "BACKED-SECRET " * 40, evidenceId="ev-123", toolCallId="c1")
+    unbacked = _tool("bash", "UNBACKED-SECRET " * 40)
+    recent = _tool("grep", "RECENT " * 40)
+    messages = [{"role": "user", "content": "go"}, unbacked, backed, recent]
+
+    view, stats = prune_tool_outputs_with_evidence(
+        messages, recent_tokens=50, min_result_tokens=10, marker="stale",
+        estimate_tokens=_tokens, evidence_exists=lambda eid: eid == "ev-123",
+    )
+    assert stats["count"] == 1 and stats["tokensReclaimed"] > 0
+    # Unbacked output and recent output are untouched.
+    assert view[1] is unbacked and view[3] is recent
+    # The backed output is a marker that still resolves and keeps a digest.
+    marker = json.loads(view[2]["content"])
+    assert marker["pruned"] is True
+    assert marker["evidenceId"] == "ev-123"
+    assert marker["tool"] == "read"
+    assert "BACKED-SECRET" in marker["digest"]
+    assert "BACKED-SECRET" not in json.dumps({k: v for k, v in marker.items() if k != "digest"})
+    # Original message unchanged.
+    assert "BACKED-SECRET" in backed["content"]

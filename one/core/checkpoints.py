@@ -148,6 +148,33 @@ class CheckpointManager:
         finally:
             os.close(fd)
 
+    def _encode_payload(self) -> bytes:
+        payload = {'version': 2, 'session': self.session_id, 'workspace': self.identity, 'records': self.records}
+        encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
+        return json.dumps({'payload': payload, 'sha256': hashlib.sha256(encoded).hexdigest()}).encode()
+
+    def _evict_for_space(self, reserve: int) -> int:
+        """T034: FIFO-evict the oldest completed checkpoints until the manifest fits.
+
+        Only records whose status is terminal (``complete``/``undone``) are
+        eligible; the active checkpoint and any still-pending mutation are always
+        pinned.  Returns the number of evicted records.  If eviction cannot make
+        room without dropping a pinned record, this leaves the list unchanged and
+        the caller raises a precise ``storage_limit`` error.
+        """
+        evicted = 0
+        while len(self._encode_payload()) + reserve > self.MAX_STORAGE:
+            victim = next((i for i, r in enumerate(self.records)
+                           if r.get('status') in ('complete', 'undone')), None)
+            if victim is None:
+                break
+            self.records.pop(victim)
+            evicted += 1
+        if evicted:
+            self.tokens.clear()
+            self.evicted = getattr(self, 'evicted', 0) + evicted
+        return evicted
+
     def _save(self, reserve: int = 0) -> None:
         info = os.fstat(self.storage_fd)
         if info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -156,11 +183,12 @@ class CheckpointManager:
             self._validate_records(self.records)
         except (ValueError, KeyError, TypeError) as exc:
             raise CheckpointError('Corrupt checkpoint data') from exc
-        payload = {'version': 2, 'session': self.session_id, 'workspace': self.identity, 'records': self.records}
-        encoded = json.dumps(payload, sort_keys=True, separators=(',', ':')).encode()
-        data = json.dumps({'payload': payload, 'sha256': hashlib.sha256(encoded).hexdigest()}).encode()
+        data = self._encode_payload()
         if len(data) + reserve > self.MAX_STORAGE:
-            raise CheckpointError('Checkpoint storage limit exceeded')
+            self._evict_for_space(reserve)
+            data = self._encode_payload()
+        if len(data) + reserve > self.MAX_STORAGE:
+            raise CheckpointError('Checkpoint storage limit exceeded (storage_limit)')
         lock_name = self.file + '.lock'
         lock = os.open(lock_name, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self.storage_fd)
         try:

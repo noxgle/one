@@ -32,9 +32,17 @@ def test_offline_deterministic_and_failure_safety(monkeypatch):
         assert row["constraint_total"] == 1
         assert row["latency_ms"] is None
         if row["provider"] == "failure":
-            assert row["failures"] == 1 and row["synthetic_usage"] is None
+            # T014: legacy has no model-free fallback, so its provider failure is
+            # terminal (1 failure).  V2 rescues the turn with a deterministic
+            # extractive fallback, so no ``compaction_failed`` is committed even
+            # though the paid model request still failed exactly once.
+            assert row["synthetic_usage"] is None
             assert row["usage_covered_requests"] == 0
-            assert row["failure_history_changed"] == (row["mode"] == "legacy")
+            if row["mode"] == "legacy":
+                assert row["failures"] == 1
+                assert row["failure_history_changed"] == 1
+            else:
+                assert row["failures"] == 0
         else:
             assert row["failures"] == 0 and row["constraint_exact_retained"] == 1
             assert row["task_success_proxy"] == 1 and row["usage_covered_requests"] == 1

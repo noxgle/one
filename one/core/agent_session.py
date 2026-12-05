@@ -18,7 +18,7 @@ import sys
 import tempfile
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -28,12 +28,12 @@ from urllib.parse import urlsplit, urlunsplit
 
 from one.core.activity_watchdog import ActivityWatchdog
 from one.core.compaction.checkpoint import CheckpointFailure, generate_checkpoint
-from one.core.compaction.constraints import extract_constraints
+from one.core.compaction.constraints import extract_constraints_with_archive, render_ledger
 from one.core.compaction.native import NativeCompactionView, native_eligible, native_retryable
 from one.core.compaction.policy import should_compact, trigger_threshold
 from one.core.compaction.projection import project_compaction_summary
 from one.core.compaction.rehydrate import rehydrate_files, required_blocks
-from one.core.compaction.retention import native_replay_keep_start, plan_retention
+from one.core.compaction.retention import force_truncate, native_replay_keep_start, plan_retention
 from one.core.context_budget import (
     DEFAULT_OUTPUT_RESERVE as _DEFAULT_OUTPUT_RESERVE,
 )
@@ -41,7 +41,11 @@ from one.core.context_budget import (
     FALLBACK_CONTEXT_WINDOW as _FALLBACK_CONTEXT_WINDOW,
 )
 from one.core.context_budget import (
+    effective_limits,
+    is_sendable,
     legacy_models_json_manual_fields,
+    measure_payload,
+    min_output_tokens,
     resolve_context_budget,
     valid_limit,
 )
@@ -55,14 +59,17 @@ from one.core.session_manager import COMPACTION_DERIVATIVE_TYPES, SessionManager
 from one.core.settings_manager import THINKING_LEVELS, SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.temperature import nearest_temperature_mode, normalize_temperature, temperature_for_mode
-from one.core.tool_output_pruning import prune_stale_tool_outputs
+from one.core.tool_output_pruning import (
+    prune_stale_tool_outputs,
+    prune_tool_outputs_with_evidence,
+)
 from one.core.tool_policy import RESERVED_READONLY_POLICIES, ToolPolicy
 from one.core.tool_text_protocols import is_dsml_tool_call_candidate, parse_dsml_tool_calls
 from one.core.types import ModelInfo
 from one.mcp import McpManager
 from one.providers.codex_responses import PromptCacheUnsupportedError
 from one.providers.native_compaction import NativeCompactionProtocolError
-from one.providers.openai_compatible import OpenAICompatibleAdapter
+from one.providers.openai_compatible import NONSTREAM_TIMEOUT_SEC, OpenAICompatibleAdapter
 from one.providers.registry import build_provider_registry
 from one.resources.extension_runtime import ExtensionContext, ExtensionRuntime, find_worktree
 from one.tools.index import all_tools, native_tool_definitions
@@ -318,6 +325,9 @@ class AgentSession:
         self.session_manager = session_manager
         self.settings_manager = settings_manager
         self._codex_affinity_id = codex_affinity_id or session_manager.get_effective_affinity_id()
+        # T031: apply evidence rotation limits from settings onto the session
+        # manager (which intentionally does not depend on the settings schema).
+        self._apply_evidence_limits()
         self.model_registry = model_registry
         self.resource_loader = resource_loader
         # Local metadata must be available to status and admission immediately,
@@ -356,6 +366,8 @@ class AgentSession:
         self._compaction_generation = 0
         self._v2_compaction_failures = 0
         self._v2_preflight_compactions = 0
+        # T043: last-built constraint ledger token estimate (content-free metric).
+        self._constraint_ledger_tokens_cache: int = 0
         self._retrying = False
         self._prompt_cache_disabled = False
         self._prewarm_done = False
@@ -3909,6 +3921,8 @@ class AgentSession:
         purpose: str = "response",
         disable_tool_calls: bool = False,
         cache_prefix_length: int | None = None,
+        internal_stream: bool = False,
+        force_thinking_off: bool = False,
     ) -> dict[str, Any]:
         async def invoke() -> dict[str, Any]:
             # Buffer native attempts until validated: a failed stream must not
@@ -3920,6 +3934,7 @@ class AgentSession:
                     count_output_generation=count_output_generation, purpose=purpose,
                     disable_tool_calls=disable_tool_calls, cache_prefix_length=cache_prefix_length,
                     safe_native_errors=safe, buffer_native_stream=buffered,
+                    internal_stream=internal_stream, force_thinking_off=force_thinking_off,
                 )
             try:
                 return await attempt(allow_live_stream, safe=native, buffered=native)
@@ -3985,6 +4000,8 @@ class AgentSession:
         cache_prefix_length: int | None = None,
         safe_native_errors: bool = False,
         buffer_native_stream: bool = False,
+        internal_stream: bool = False,
+        force_thinking_off: bool = False,
     ) -> dict[str, Any]:
         if not self.model:
             raise RuntimeError("No model selected")
@@ -4046,6 +4063,10 @@ class AgentSession:
                 stream_activity.set()
                 self._report_activity("provider_text")
             streamed_buffer += delta
+            if internal_stream:
+                # Internal sink (e.g. compaction): keep the idle watchdog alive
+                # and collect the buffer, but never emit UI delta events.
+                return
             if streamed_suppressed:
                 return
             if not streamed_started:
@@ -4089,6 +4110,10 @@ class AgentSession:
                 self._report_activity("provider_reasoning")
             had_thinking = had_thinking or bool(delta.strip())
             # Emit exact original delta — no whitespace stripping.
+            if internal_stream:
+                # Internal sink: keep the watchdog alive but never emit UI
+                # thinking events for an internal (compaction) call.
+                return
             stream_emit({"type": "thinking_delta", "delta": delta})
 
         # Native tool-call argument fragments keep the streaming watchdog alive
@@ -4124,7 +4149,9 @@ class AgentSession:
             "api_key": auth["apiKey"],
             "model": self.model.id,
             "messages": messages,
-            "thinking_level": self.thinking_level,
+            # T013: internal calls (compaction) never pay for reasoning tokens;
+            # the summary is structural and thinking=off is enforced.
+            "thinking_level": "off" if force_thinking_off else self.thinking_level,
             "headers": auth.get("headers"),
         }
         # Images are transient — stored on the session, not in message history.
@@ -4219,8 +4246,10 @@ class AgentSession:
         if is_streaming:
             chat_kwargs["on_delta"] = _on_delta
         # Non-live calls (notably compaction) must collect the adapter's final
-        # result without emitting assistant/thinking UI events.
-        if allow_live_stream and "on_thinking_delta" in sig.parameters:
+        # result without emitting assistant/thinking UI events.  Attach the
+        # thinking sink for live UI calls and internal (compaction) calls only;
+        # the internal_stream guard suppresses all UI emission.
+        if (allow_live_stream or internal_stream) and "on_thinking_delta" in sig.parameters:
             chat_kwargs["on_thinking_delta"] = _on_thinking_delta
         if is_streaming and "on_tool_call_delta" in sig.parameters:
             chat_kwargs["on_tool_call_delta"] = _on_tool_call_delta
@@ -4230,7 +4259,7 @@ class AgentSession:
         # longer than this attempt's token-idle interval so AgentSession is the
         # authoritative source of the user-visible streaming timeout.
         if is_streaming and "stream_transport_timeout" in sig.parameters:
-            chat_kwargs["stream_transport_timeout"] = max(float(provider_timeout) * 2, 600.0)
+            chat_kwargs["stream_transport_timeout"] = max(float(provider_timeout) * 2, float(NONSTREAM_TIMEOUT_SEC))
 
         generation_started_at = self._generation_clock() if count_output_generation else None
         provider_request_id = str(uuid.uuid4())
@@ -4296,7 +4325,12 @@ class AgentSession:
             task = asyncio.create_task(provider.chat(**chat_kwargs))
             self._active_chat_tasks.add(task)
             if not is_streaming:
-                res = await asyncio.wait_for(task, timeout=provider_timeout)
+                # T013: an internal (compaction) non-streaming call gets a longer
+                # wall-clock budget than the ordinary provider timeout, because a
+                # structured summary at low tokens/sec can legitimately take
+                # minutes.  UI calls keep the configured provider timeout.
+                effective_timeout = max(float(provider_timeout), float(NONSTREAM_TIMEOUT_SEC)) if internal_stream else provider_timeout
+                res = await asyncio.wait_for(task, timeout=effective_timeout)
             else:
                 # Each retry enters this loop anew, therefore it receives a
                 # fresh idle window.  Metadata and whitespace intentionally do
@@ -4946,17 +4980,68 @@ class AgentSession:
                             ),
                         })
                     # Progress resets the guard; anything else is one more strike.
+                    # T011: only an attempt that actually invoked the model (or a
+                    # deterministically reduced the projection without a model)
+                    # and still made no progress counts as a strike.  Busy skips,
+                    # failure_latch, structural refusals and proper no-ops must
+                    # not inflate the guard and block a later real compaction.
+                    skip_reason = None
+                    if isinstance(result, dict) and result.get("skipped"):
+                        skip_reason = result.get("skipReason")
                     if result and not result.get("skipped") and tokens < tokens_before_compaction:
                         self._v2_preflight_compactions = 0
+                    elif skip_reason in {"busy", "failure_latch", "already_sendable"}:
+                        # Not an attempt: leave the guard untouched.
+                        pass
+                    elif (isinstance(result, dict) and result.get("skipped")
+                          and skip_reason in {"no_safe_reduction", "oversized_exchange"}
+                          and self._v2_request_sendable()):
+                        # T015/T040: the history is still sendable with output
+                        # room; this skip is a no-op, not a structural strike.
+                        # Counting it would exhaust the guard now and make a
+                        # later, genuinely oversized turn abort instead of
+                        # compacting -- the reported 80% skip -> 90% abort path.
+                        pass
                     else:
                         self._v2_preflight_compactions += 1
             budget = self._context_budget()
-            if tokens > budget.input_budget:
+            # T012/T015: gate on real sendability (window - min_output) instead
+            # of the planning-only ``input_budget``.  A request that leaves
+            # enough output room for the effective minimum is sendable even when
+            # it exceeds the conservative planning reserve.  Only a genuinely
+            # unsendable request (unknown window or no output room) aborts.
+            window, output_cap = effective_limits(self.model)
+            # Fall back to the resolved input budget when the endpoint does not
+            # advertise a window (``selected_context_window``/``window`` can be
+            # None).  ``input_budget`` is always a positive resolved cap (at
+            # minimum the fallback window), so a small request is never aborted
+            # merely because the model metadata lacked a context window.
+            send_window = budget.selected_context_window or window or budget.input_budget
+            min_output = min_output_tokens(
+                configured=self.settings_manager.get_compaction_min_output_tokens(),
+                output_cap=output_cap, request_tokens=tokens, context_window=send_window,
+            )
+            sendable, remaining = is_sendable(
+                request_tokens=tokens, context_window=send_window, min_output=min_output,
+            )
+            if not sendable:
                 raise _CompactionInputError(
-                    f"Request needs {tokens} tokens but the input budget is {budget.input_budget}; "
+                    f"Request needs {tokens} tokens; the effective window is {send_window} "
+                    f"and only {remaining} output tokens remain (minimum {min_output} required). "
                     "compaction could not reduce the context — shorten the latest exchange, "
                     "enable toolOutputPruning, or raise the server context window."
                 )
+            if remaining < (self.settings_manager.get_generation_max_output_tokens()):
+                self._emit({
+                    "type": "warning", "warning": "compaction_output_reduced",
+                    "tokens": tokens, "effectiveContextWindow": send_window,
+                    "remainingOutputTokens": remaining, "minOutputTokens": min_output,
+                    "countSource": "exact" if exact_tokens is not None else "estimate",
+                    "message": (
+                        f"Available output reduced to {remaining} tokens to send the "
+                        f"request ({tokens} input tokens in a {send_window} window)."
+                    ),
+                })
             return
         usage = self.get_context_usage()
         if usage and exact_tokens is not None:
@@ -4983,6 +5068,70 @@ class AgentSession:
         return should_compact(tokens, budget.input_budget, budget.selected_context_window,
                               self.settings_manager.get_compaction_threshold_percent(),
                               buffer["percent"], buffer["minTokens"])
+
+    def _v2_request_sendable(self) -> bool:
+        """Return whether the *current* request still fits with minimum output.
+
+        Used to distinguish a genuine "nothing to shrink yet, but the request is
+        still sendable" no-op from a structural refusal that must count as a
+        preflight strike.  The former must not exhaust the preflight guard, or a
+        later, larger turn finds the guard already spent and aborts.
+        """
+        window, output_cap = effective_limits(self.model)
+        budget = self._context_budget()
+        send_window = budget.selected_context_window or window or budget.input_budget
+        tokens = self._estimate_request_tokens()
+        minimum = min_output_tokens(
+            configured=self.settings_manager.get_compaction_min_output_tokens(),
+            output_cap=output_cap, request_tokens=tokens, context_window=send_window,
+        )
+        sendable, _ = is_sendable(
+            request_tokens=tokens, context_window=send_window, min_output=minimum,
+        )
+        return sendable
+
+    def _plan_projection_truncation(
+        self,
+        summary_message: dict[str, Any],
+        derivatives: list[dict[str, Any]],
+        tail: list[dict[str, Any]],
+        *,
+        budget: Any,
+    ) -> dict[str, Any]:
+        """T021/L5: compute a projection-only truncation of the retained tail.
+
+        The summary and derivative blocks (constraints/plan) are pinned; only the
+        retained *tail* is shrunk to the newest replay-safe suffix that fits the
+        real send window with output room.  Returns a plan with ``tail_pos`` (how
+        many leading tail messages to drop) or ``reason="impossible"`` with a
+        stable ``blocked_reason``.
+        """
+        window, output_cap = effective_limits(self.model)
+        send_window = budget.selected_context_window or window or budget.input_budget
+        minimum = min_output_tokens(
+            configured=self.settings_manager.get_compaction_min_output_tokens(),
+            output_cap=output_cap, request_tokens=budget.input_budget, context_window=send_window,
+        )
+        prefix = [summary_message, *derivatives]
+        combined = [*prefix, *tail]
+        preserve_from = len(prefix)
+
+        def serialize(messages: Sequence[dict[str, Any]]) -> int:
+            return self._estimate_request_tokens(list(messages))
+
+        plan = force_truncate(
+            combined, self._approx_message_tokens,
+            input_budget=send_window, min_output_tokens=minimum,
+            serialize_tokens=serialize, preserve_from=preserve_from,
+        )
+        if plan.reason != "ok":
+            return {"reason": "impossible", "blocked_reason": plan.blocked_reason or "atomic_tail_exceeds_budget"}
+        tail_pos = max(0, plan.keep_start - preserve_from)
+        projected = [*prefix, *tail[tail_pos:]]
+        tokens_after = serialize(projected)
+        if tokens_after > send_window - minimum:
+            return {"reason": "impossible", "blocked_reason": "atomic_tail_exceeds_budget"}
+        return {"reason": "ok", "tail_pos": tail_pos, "tokens_after": tokens_after}
 
     async def _inject_pending_steering(self) -> None:
         """Make one pending steer visible before the next provider request.
@@ -5582,7 +5731,19 @@ class AgentSession:
                             if not will_retry:
                                 terminal_error = True
                                 status = getattr(getattr(e, "response", None), "status_code", None)
-                                if not isinstance(e, _CompactionInputError) and (status in {401, 403, 404} or not self._is_retryable_error(error_text)):
+                                if not isinstance(e, _CompactionInputError) and self._is_connection_error(error_text):
+                                    # A transport failure means the model endpoint was
+                                    # unreachable; say so plainly instead of echoing a
+                                    # raw socket error or a compaction hint.
+                                    model_label = (f"{self.model.provider}/{self.model.id}"
+                                                   if self.model else "the selected model")
+                                    error_text = self._redact_provider_error(
+                                        f"No connection to the model ({model_label}). "
+                                        "Check your network connection and the provider base URL, then retry. "
+                                        f"{error_text}"
+                                    )
+                                    self._subagent_provider_failure = error_text
+                                elif not isinstance(e, _CompactionInputError) and (status in {401, 403, 404} or not self._is_retryable_error(error_text)):
                                     self._subagent_provider_failure = self._redact_provider_error(
                                         f"Provider/model unavailable: {self.model.provider}/{self.model.id}. "
                                         "Check the model ID, provider credentials and model access. "
@@ -5867,12 +6028,20 @@ class AgentSession:
     ) -> dict[str, Any]:
         if self._is_compacting:
             raise BusySessionError("Compaction is already running")
+        # T010: the failure latch restricts only *paid model attempts*; the
+        # model-free tiers (L1 pruning, L3 extractive) must still be able to
+        # rescue a turn while latched.  ``_compact_impl`` receives ``latch_active``
+        # and, when set, skips the model invocation and goes straight to
+        # extractive/deterministic reduction instead of returning a bare skip.
+        latch_active = False
         if (reason != "manual" and self.settings_manager.get_compaction_experimental_v2()
                 and self._v2_compaction_failures >= self.settings_manager.get_compaction_failure()["latchAfter"]):
-            return {"aborted": False, "summary": "", "tokensBefore": 0, "kept": len(self.messages),
-                    "skipped": True, "skipReason": "failure_latch"}
+            latch_active = True
         async def operation() -> dict[str, Any]:
-            return await self._compact_impl(custom_instructions, reason, allow_during_prompt=allow_during_prompt)
+            return await self._compact_impl(
+                custom_instructions, reason, allow_during_prompt=allow_during_prompt,
+                latch_active=latch_active,
+            )
         if self._is_streaming and not allow_during_prompt:
             return await operation()
         return await self._run_operation(operation)
@@ -5883,6 +6052,7 @@ class AgentSession:
         reason: str = "manual",
         *,
         allow_during_prompt: bool = False,
+        latch_active: bool = False,
     ) -> dict[str, Any]:
         # The outer check precedes run admission, which can yield to another caller.
         if self._is_compacting:
@@ -5932,6 +6102,24 @@ class AgentSession:
                 raise _CompactionStale()
         compaction_started_at = self._compaction_clock()
         self._emit({"type": "compaction_start", "reason": reason})
+
+        def _progress(phase: str, *, tier: str | None = None) -> None:
+            """T041: bounded, content-free compaction progress for the UI.
+
+            Only the v2 ladder reports phases; the legacy path keeps its exact
+            two-event (start/end) contract.
+            """
+            if not v2:
+                return
+            self._emit({
+                "type": "compaction_progress",
+                "reason": reason,
+                "phase": phase,
+                "tier": tier,
+                "elapsedMs": int(max(0.0, self._compaction_clock() - compaction_started_at) * 1000),
+            })
+
+        _progress("planning")
         try:
             if v2:
                 snapshot = (copy.deepcopy(self.messages), self.session_manager.get_message_entry_ids(),
@@ -5967,6 +6155,24 @@ class AgentSession:
                 else:
                     fixed = self._estimate_request_tokens([])
                     available = max(0, int((self._context_budget().input_budget - fixed - reserve) / 1.15))
+                # L1: safe, evidence-gated pruning of old tool outputs.  Only
+                # results backed by readable durable evidence are elided, and the
+                # projection keeps a digest + evidenceId.  Skipped silently when
+                # evidence is unavailable or the tier yields no real reduction.
+                if self.settings_manager.get_compaction_elide_tool_results():
+                    l1_source, l1_stats = prune_tool_outputs_with_evidence(
+                        source_messages,
+                        recent_tokens=self.settings_manager.get_effective_compaction_recent_tokens(),
+                        min_result_tokens=512,
+                        marker="Elided from the provider view to fit the budget. "
+                               "Full output remains in session evidence; re-read it with evidence_read.",
+                        estimate_tokens=self._approx_message_tokens,
+                        evidence_exists=lambda eid: self.session_manager.read_evidence(eid) is not None,
+                    )
+                    if l1_stats["count"]:
+                        source_messages = l1_source
+                        elision_stats = _merge_elision_stats(elision_stats, l1_stats)
+                _progress("pruning")
                 retention = plan_retention(
                     source_messages, self._approx_message_tokens,
                     self.settings_manager.get_effective_compaction_recent_tokens(),
@@ -6129,6 +6335,7 @@ class AgentSession:
                                             and "disable_tool_calls" in inspect.signature(provider.chat).parameters)
                             response = await self._invoke_provider(
                                 request, allow_live_stream=False, count_output_generation=False, purpose="compaction",
+                                internal_stream=True, force_thinking_off=True,
                                 **({"disable_tool_calls": True} if safe_disable else {}),
                                 **({"cache_prefix_length": len(cache_snapshot)} if use_cache
                                    and request[:len(cache_snapshot)] == cache_snapshot else {}),
@@ -6151,11 +6358,37 @@ class AgentSession:
                             if entry.get("type") not in self.session_manager._MESSAGE_ENTRY_TYPES:
                                 continue
                             message = entry.get("message", {}) if entry.get("type") == "message" else {}
-                            ledger = extract_constraints(
+                            # T030: on overflow, archive old non-active directives
+                            # to durable evidence instead of failing the turn.
+                            ledger, archived = extract_constraints_with_archive(
                                 [{**message, "id": entry.get("id")}], ledger, estimate_tokens=estimate_text,
                                 max_tokens=constraint_settings["maxTokens"], index_offset=index,
+                                overflow_policy=constraint_settings.get("overflowPolicy", "archive"),
                             )
+                            if archived:
+                                try:
+                                    self.session_manager.append_evidence({
+                                        "id": uuid.uuid4().hex,
+                                        "timestamp": datetime.now().astimezone().isoformat(),
+                                        "tool": "compaction_archived_constraints",
+                                        "ok": True,
+                                        "args": {},
+                                        "status": {},
+                                        "rawResult": {
+                                            "archived": [
+                                                {"text": c.text, "entryIndex": c.entry_index,
+                                                 "entryId": c.entry_id}
+                                                for c in archived
+                                            ],
+                                        },
+                                    })
+                                except Exception:
+                                    pass
                             index += 1
+                    try:
+                        self._constraint_ledger_tokens_cache = int(estimate_text(render_ledger(ledger)))
+                    except Exception:
+                        pass
                     previous_entry = next((e for e in reversed(branch) if e.get("type") == "compaction"), {})
                     previous = str(previous_entry.get("summary") or "")
                     objective_match = re.search(r"(?ms)^# Objective\s*\n(.*?)(?=^# |\Z)", previous)
@@ -6170,6 +6403,7 @@ class AgentSession:
                                   and "disable_tool_calls" in inspect.signature(provider.chat).parameters)
                     use_cache = (safe_cache and not self._all_images() and not context_items and self.settings_manager.get_compaction_cache_aware()
                                  and self.settings_manager.get_compaction_strategy() in ("auto", "local_cache_aware"))
+                    _progress("summarizing")
                     checkpoint = await generate_checkpoint(
                         history, ledger, invoke_provider=invoke, estimate_tokens=estimate_text,
                         request_fits=request_fits, max_output_tokens=config["maxOutputTokens"],
@@ -6177,7 +6411,8 @@ class AgentSession:
                         clip_chars=config["clipChars"],
                         retry_on_invalid=min(config["retryOnInvalid"], 1), hint=custom_instructions or "",
                         previous_summary=previous, previous_objective=previous_objective,
-                        model_enabled=bool(self.model and self.settings_manager.get_compaction_summarize_with_model()
+                        model_enabled=bool(self.model and not latch_active
+                                           and self.settings_manager.get_compaction_summarize_with_model()
                                            and self.settings_manager.get_compaction_strategy() != "extractive"),
                         fatal_exceptions=(_RunAdmissionError, _AbortSignal, asyncio.CancelledError, _CompactionStale),
                         cache_prefix=cache_snapshot if use_cache else None,
@@ -6187,8 +6422,54 @@ class AgentSession:
                         or getattr(getattr(exc, "response", None), "status_code", None) in (400, 422),
                     )
                 except (CheckpointFailure, ValueError) as exc:
-                    raise CheckpointFailure(exc.reason if isinstance(exc, CheckpointFailure) else "invalid_constraints",
-                                            exc.attempts if isinstance(exc, CheckpointFailure) else 0) from None
+                    failure_reason = exc.reason if isinstance(exc, CheckpointFailure) else "invalid_constraints"
+                    failure_attempts = exc.attempts if isinstance(exc, CheckpointFailure) else 0
+                    # T014: model-dependent generation failures (timeout,
+                    # provider error, empty/invalid output, oversize) get exactly
+                    # one deterministic extractive retry.  Integrity failures
+                    # (invalid_constraints / invalid_fallback) and fatal signals
+                    # are not retried; they map to a precise failure.
+                    if failure_reason in {"timeout", "provider_error", "empty", "error", "oversize"}:
+                        try:
+                            checkpoint = await generate_checkpoint(
+                                history, ledger, invoke_provider=invoke, estimate_tokens=estimate_text,
+                                request_fits=request_fits, max_output_tokens=config["maxOutputTokens"],
+                                max_input_tokens=self.settings_manager.get_compaction_max_summary_input_tokens(),
+                                clip_chars=config["clipChars"],
+                                retry_on_invalid=0, hint=custom_instructions or "",
+                                previous_summary=previous, previous_objective=previous_objective,
+                                model_enabled=False,
+                                fatal_exceptions=(_RunAdmissionError, _AbortSignal, asyncio.CancelledError, _CompactionStale),
+                            )
+                            check_current()
+                            summary_text = checkpoint.summary
+                            strategy, attempts, fallback = checkpoint.strategy, checkpoint.attempts, True
+                            summary_usage, constraint_counts = checkpoint.usage, checkpoint.constraints
+                            # Keep the original model failure visible in telemetry
+                            # while recording that an extractive fallback rescued
+                            # the turn.
+                            try:
+                                self.session_manager.append_compaction_failed(
+                                    reason, failure_reason, strategy="local_separate",
+                                    attempts=failure_attempts,
+                                    provider=self.model.provider if self.model else None,
+                                    model=self.model.id if self.model else None,
+                                    tier="L3", transactional_v2=True,
+                                )
+                            except Exception:
+                                pass
+                            self._emit({"type": "warning", "warning": "compaction_extractive_fallback",
+                                        "reason": reason, "failureReason": failure_reason,
+                                        "message": f"Model compaction failed ({failure_reason}); used extractive fallback."})
+                        except (_RunAdmissionError, _AbortSignal, asyncio.CancelledError):
+                            raise
+                        except (CheckpointFailure, ValueError) as fallback_exc:
+                            reason2 = fallback_exc.reason if isinstance(fallback_exc, CheckpointFailure) else "invalid_fallback"
+                            raise CheckpointFailure(reason2,
+                                                    fallback_exc.attempts if isinstance(fallback_exc, CheckpointFailure)
+                                                    else failure_attempts) from None
+                    else:
+                        raise CheckpointFailure(failure_reason, failure_attempts) from None
                 summary_text = checkpoint.summary
                 strategy, attempts, fallback = checkpoint.strategy, checkpoint.attempts, checkpoint.fallback
                 summary_usage, constraint_counts = checkpoint.usage, checkpoint.constraints
@@ -6247,6 +6528,7 @@ class AgentSession:
                                               self.settings_manager.get_compaction_threshold_percent(),
                                               buffer["percent"], buffer["minTokens"])
                 rehydrate_config = self.settings_manager.get_compaction_rehydrate()
+                _progress("rehydrating")
                 reread = rehydrate_files(
                     summary_text, self.session_manager.cwd, estimate_tokens=estimate_text,
                     read_allowed=lambda: "read" in self._active_tools and self._tool_policy.permits("read"),
@@ -6257,6 +6539,7 @@ class AgentSession:
                 )
                 if reread.blocks:
                     derivatives.append({"role": "custom", "customType": "compaction_file_context", "content": list(reread.blocks)})
+                _progress("validating")
                 candidate = [summary_message, *derivatives, *tail]
                 candidate_tokens = await self._exact_request_tokens(candidate)
                 check_current()
@@ -6304,12 +6587,61 @@ class AgentSession:
                                 # reduction of zero.
                                 elision_stats = _merge_elision_stats(elision_stats, tail_elision)
                 if candidate_tokens > limit or (not survival and self._v2_should_compact(candidate_tokens)):
-                    result = {"aborted": False, "summary": "", "tokensBefore": 0, "kept": total,
-                              "skipped": True, "skipReason": "no_safe_reduction"}
-                    record_skip(skip_reason="no_safe_reduction", tokens_before=candidate_tokens,
-                                available_tokens=limit)
-                    self._emit({"type": "compaction_end", "reason": reason, "result": result, "aborted": False, "willRetry": False})
-                    return result
+                    # T021 (L5): deterministic truncation is an *emergency*
+                    # reduction.  It only runs when the compacted request is
+                    # genuinely unsendable (no room for the minimum output), not
+                    # merely above the soft hysteresis trigger -- otherwise a
+                    # normal auto compaction that already has headroom would keep
+                    # filling the budget.  When it would abort, drop the oldest
+                    # retained messages instead.
+                    send_min = min_output_tokens(
+                        configured=self.settings_manager.get_compaction_min_output_tokens(),
+                        output_cap=effective_limits(self.model)[1],
+                        request_tokens=candidate_tokens,
+                        context_window=(budget.selected_context_window
+                                        or effective_limits(self.model)[0]
+                                        or budget.input_budget),
+                    )
+                    candidate_sendable, _ = is_sendable(
+                        request_tokens=candidate_tokens,
+                        context_window=(budget.selected_context_window
+                                        or effective_limits(self.model)[0]
+                                        or budget.input_budget),
+                        min_output=send_min,
+                    )
+                    # T021: L5 is a *survival* last resort only.  A manual
+                    # compaction or an auto compaction above the soft trigger is
+                    # deliberately declined when it cannot beat the trigger;
+                    # truncating there would silently over-reduce and defeat the
+                    # hysteresis.  Against an abort (preflight / context-limit
+                    # recovery that is genuinely unsendable), truncation runs.
+                    l5 = (self._plan_projection_truncation(
+                        summary_message, derivatives, tail, budget=budget,
+                    ) if survival and not candidate_sendable else {"reason": "impossible",
+                                                                    "blocked_reason": "no_safe_reduction"})
+                    if l5["reason"] == "ok":
+                        _progress("truncating", tier="L5")
+                        # Drop the oldest retained messages from the durable
+                        # branch too, so firstKeptEntryId points at the first
+                        # message actually kept (not a dropped one).
+                        tail = tail[l5["tail_pos"]:]
+                        keep_start += l5["tail_pos"]
+                        candidate = [summary_message, *derivatives, *tail]
+                        candidate_tokens = l5["tokens_after"]
+                        strategy = "truncate"
+                        self._emit({"type": "warning", "warning": "compaction_truncated",
+                                    "tier": "L5", "strategy": "truncate",
+                                    "dropped": l5["tail_pos"], "tokensAfter": l5["tokens_after"],
+                                    "message": "Compaction could not fit the summary plus tail; "
+                                               "the oldest retained messages were dropped (history preserved)."})
+                    else:
+                        result = {"aborted": False, "summary": "", "tokensBefore": 0, "kept": total,
+                                  "skipped": True,
+                                  "skipReason": l5.get("blocked_reason") or "no_safe_reduction"}
+                        record_skip(skip_reason=result["skipReason"], tokens_before=candidate_tokens,
+                                    available_tokens=limit)
+                        self._emit({"type": "compaction_end", "reason": reason, "result": result, "aborted": False, "willRetry": False})
+                        return result
 
             # Map the first kept message back to its session-tree entry id. Message
             # indexes in self.messages are aligned with message-producing entries
@@ -6345,6 +6677,7 @@ class AgentSession:
                 live_candidate = [summary_message, *derivatives, *retained]
                 tokens_kept = sum(self._approx_message_tokens(message) for message in retained)
                 tokens_after = sum(self._approx_message_tokens(message) for message in live_candidate)
+            _progress("committing")
             compaction_id = self.session_manager.append_compaction(
                 summary_text,
                 first_kept_id,
@@ -6411,6 +6744,7 @@ class AgentSession:
             stale = isinstance(exc, _CompactionStale)
             failure = exc.reason if isinstance(exc, CheckpointFailure) else "error"
             attempts = exc.attempts if isinstance(exc, CheckpointFailure) else 0
+            failure_elapsed_ms = int(max(0.0, self._compaction_clock() - compaction_started_at) * 1000)
             metadata = compaction_failure_metadata(reason, failure, "local_separate", attempts,
                                                    self.model.provider if self.model else None,
                                                    self.model.id if self.model else None)
@@ -6418,10 +6752,12 @@ class AgentSession:
                 self._v2_compaction_failures += 1
                 try:
                     self.session_manager.append_compaction_failed(reason, failure, strategy="local_separate",
-                        attempts=attempts, provider=metadata["provider"], model=metadata["model"], transactional_v2=True)
+                        attempts=attempts, provider=metadata["provider"], model=metadata["model"],
+                        tier="L2" if reason != "manual" else "manual", elapsed_ms=failure_elapsed_ms,
+                        transactional_v2=True)
                 except Exception:
                     pass
-                self._emit({"type": "compaction_failed", **metadata})
+                self._emit({"type": "compaction_failed", **metadata, "elapsedMs": failure_elapsed_ms})
             result = {"aborted": stale, "summary": "", "tokensBefore": 0, "kept": len(self.messages),
                       "skipped": True, **({} if stale else {"failureReason": metadata["failureReason"]})}
             self._emit({"type": "compaction_end", "reason": reason, "result": result, "aborted": stale, "willRetry": False})
@@ -6488,7 +6824,8 @@ class AgentSession:
                     self._exact_context_tokens = exact_summary_tokens
                     self._exact_context_signature = self._request_signature(msgs)
                 res = await self._invoke_provider(
-                    msgs, allow_live_stream=False, count_output_generation=False, purpose="compaction"
+                    msgs, allow_live_stream=False, count_output_generation=False, purpose="compaction",
+                    internal_stream=True, force_thinking_off=True,
                 )
             finally:
                 self._exact_context_tokens, self._exact_context_signature = old_tokens, old_signature
@@ -6715,6 +7052,13 @@ class AgentSession:
         else:
             tokens = self._estimate_request_tokens()
         resolved = self._context_budget(request_tokens=tokens)
+        # Record the shared measurement source and applied margin so the gauge,
+        # sendability and INV-P all agree on one definition of the payload size.
+        measurement = measure_payload(
+            raw_tokens=self._estimate_wire_request_tokens(request),
+            exact_tokens=tokens if exact else None,
+            context_window=resolved.selected_context_window,
+        )
         trusted = self.model.context_window
         known = not resolved.estimated
         effective_percent = (tokens / resolved.input_budget) * 100 if resolved.input_budget else None
@@ -6723,6 +7067,8 @@ class AgentSession:
             # Distinguish a provider tokenizer measurement from a local estimate;
             # without this the gauge cannot be interpreted after an incident.
             "countSource": "exact" if exact else "estimate",
+            "measurementSource": measurement.source,
+            "measurementMargin": measurement.margin,
             "contextWindow": trusted if known else None,
             "percent": effective_percent if effective_percent is not None and known else None,
             "effectiveContextWindow": resolved.input_budget,
@@ -6814,6 +7160,27 @@ class AgentSession:
         )
 
     @staticmethod
+    def _is_connection_error(error_text: str) -> bool:
+        """Detect transport/connection failures (no reachable model endpoint).
+
+        These are distinct from auth/model-config errors: the endpoint could not
+        be reached at all, so the user-facing message should say so plainly
+        instead of echoing a raw transport string or a compaction hint.
+        """
+        lower = error_text.lower()
+        markers = (
+            "connection refused", "connection reset", "connection aborted",
+            "connect error", "connecterror", "connection error",
+            "failed to establish", "name or service not known",
+            "nodename nor servname", "no route to host", "network is unreachable",
+            "temporary failure in name resolution", "getaddrinfo",
+            "server disconnected", "remoteprotocolerror", "connecttimeout",
+            "connect timeout", "all connection attempts failed",
+            "no connection could be made", "unreachable",
+        )
+        return any(marker in lower for marker in markers)
+
+    @staticmethod
     def _is_retryable_error(error_text: str) -> bool:
         """Keep unlimited retry for transient failures, not known bad requests.
 
@@ -6860,6 +7227,57 @@ class AgentSession:
         )
         self._exact_context_tokens = prompt_tokens
         self._exact_context_signature = self._request_signature(request)
+
+    def _constraint_ledger_tokens(self) -> int:
+        """T043: token estimate of the most recently built constraint ledger."""
+        return int(getattr(self, "_constraint_ledger_tokens_cache", 0) or 0)
+
+    def _apply_evidence_limits(self) -> None:
+        """T031: push ``evidence.maxSegments``/``retentionDays`` to the manager.
+
+        ``SessionManager`` has no settings dependency, so the owner applies the
+        configured evidence rotation limits here.  Invalid values clear the
+        override and the module defaults take over.
+        """
+        setter = getattr(self.session_manager, "set_evidence_limits", None)
+        if not callable(setter):
+            return
+        try:
+            evidence = self.settings_manager.merged().get("evidence", {})
+        except Exception:
+            return
+        if not isinstance(evidence, dict):
+            return
+        max_segments = evidence.get("maxSegments")
+        retention_days = evidence.get("retentionDays")
+        try:
+            setter(
+                max_segments=max_segments if isinstance(max_segments, int) and not isinstance(max_segments, bool) else None,
+                retention_days=retention_days if isinstance(retention_days, int) and not isinstance(retention_days, bool) else None,
+            )
+        except Exception:
+            pass
+
+    def _avg_growth_tokens_per_turn(self) -> int | None:
+        """T043: average provider-request growth per turn between compactions.
+
+        Derived from assistant usage (input tokens) on the current session,
+        bounded to a sane number; returns ``None`` when there is no data.
+        """
+        inputs: list[int] = []
+        for message in self.messages:
+            if message.get("role") != "assistant":
+                continue
+            usage = message.get("usage")
+            if not isinstance(usage, dict):
+                continue
+            value = usage.get("input")
+            if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+                inputs.append(value)
+        if len(inputs) < 2:
+            return None
+        growth = [max(0, inputs[i] - inputs[i - 1]) for i in range(1, len(inputs))]
+        return int(sum(growth) / len(growth)) if growth else None
 
     def get_session_stats(self) -> dict[str, Any]:
         user_messages = sum(1 for m in self.messages if m.get("role") == "user")
@@ -6937,6 +7355,7 @@ class AgentSession:
             "toolOutputPruning": dict(self._last_tool_output_pruning),
             "providerCache": self.session_manager.get_provider_cache_stats(),
             "compaction": self.session_manager.get_compaction_stats(),
+            "avgGrowthTokensPerTurn": self._avg_growth_tokens_per_turn(),
             "elapsedTiming": self.session_manager.get_lifecycle_timing_stats(),
             "outputGeneration": {
                 "tokensPerSecond": output_rate,

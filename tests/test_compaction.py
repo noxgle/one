@@ -519,7 +519,10 @@ async def test_compaction_does_not_supply_live_callbacks_or_emit_live_events(tmp
     result = await agent.compact()
 
     assert result["summary"] == "MODEL SUMMARY"
-    assert provider.callbacks == (False, False)
+    # T013: compaction is non-streaming (no on_delta) but attaches a thinking
+    # sink (internal_stream) purely to keep the idle watchdog alive; the guard
+    # suppresses every UI event so no assistant/thinking deltas are emitted.
+    assert provider.callbacks == (False, True)
     assert not any(event["type"] in {"message_start", "message_update", "thinking_delta"} for event in events)
 
 
@@ -1212,7 +1215,11 @@ async def test_v2_preflight_exact_threshold_and_no_stale_count(tmp_path):
     provider.count = 12000
     await agent._preflight_compact()
     assert calls == ["auto_preflight"]
+    # T012/T015: 28001 fits the 32000 window (leaving > minOutput), so it is now
+    # sendable; only a request with no output room may abort.
     provider.count = 28001
+    await agent._preflight_compact()
+    provider.count = 32000
     with pytest.raises(RuntimeError, match="shorten the latest exchange"):
         await agent._preflight_compact()
 
@@ -1447,6 +1454,10 @@ async def test_context_usage_reports_count_source(tmp_path):
     agent._exact_context_signature = agent._request_signature(request)
     usage = agent.get_context_usage()
     assert usage["countSource"] == "exact" and usage["tokens"] == 1234
+    # T003: the shared measurement records its source and applied margin.
+    assert usage["measurementSource"] == "exact" and usage["measurementMargin"] == 1.0
+    agent._exact_context_tokens = None
+    assert agent.get_context_usage()["measurementSource"] == "estimate"
 
 
 def test_merge_elision_stats_accumulates_and_rejects_zero():
@@ -1709,3 +1720,189 @@ async def test_auxiliary_requests_do_not_calibrate_the_estimator(tmp_path):
     await agent._invoke_provider(agent._flatten_messages_for_provider(), allow_live_stream=False,
                                  count_output_generation=False, purpose="response")
     assert agent._context_calibration > before, "response request must calibrate"
+
+
+@pytest.mark.asyncio
+async def test_v2_sendable_skip_does_not_exhaust_preflight_guard(tmp_path):
+    """Regression: a still-sendable skip at ~80% must not spend the guard.
+
+    The reported failure was: first auto-compaction near the threshold skipped
+    ("already within the limit"), later the history crossed the budget, but the
+    preflight guard had already been consumed so no real compaction ran and the
+    agent aborted with "Request needs N tokens".  A skipped attempt while the
+    request is still sendable is a no-op and must not count.
+    """
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
+                      model=ModelInfo("openai", "small", context_window=16000))
+    agent.messages = [{"role": "user", "content": "x" * 1000}]
+    agent.session_manager.append_message(agent.messages[0])
+    calls: list[str] = []
+
+    async def stuck(**kwargs):
+        calls.append(kwargs["reason"])
+        return {"skipped": True, "skipReason": "no_safe_reduction"}
+
+    agent.compact = stuck
+    # Deterministic preflight inputs: always above threshold, with a fixed size.
+    size = {"tokens": 12000}
+
+    async def _exact(*a, **k):
+        return size["tokens"]
+
+    agent._v2_should_compact = lambda tokens: True
+    agent._exact_request_tokens = _exact
+    agent._estimate_request_tokens = lambda *a, **k: size["tokens"]
+
+    # While the request still fits with output room, repeated skips are no-ops.
+    agent._v2_request_sendable = lambda: True
+    for _ in range(6):
+        await agent._preflight_compact()
+    assert len(calls) == 6, "sendable skips must not consume the guard"
+    assert agent._v2_preflight_compactions == 0
+
+    # Once the request is genuinely unsendable, the guard must still allow the
+    # two structural attempts before capping.
+    size["tokens"] = 40000
+    agent._v2_request_sendable = lambda: False
+    for _ in range(4):
+        with pytest.raises(RuntimeError, match="Request needs"):
+            await agent._preflight_compact()
+    assert len(calls) == 8, "unsendable skips must still be capped at two"
+
+
+def test_v2_l5_planner_shrinks_tail_to_newest_messages(tmp_path):
+    """T021: _plan_projection_truncation keeps the newest replay-safe suffix."""
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
+                      model=ModelInfo("openai", "small", context_window=8000))
+    summary = {"role": "custom", "customType": "compaction_summary", "content": "s"}
+    tail = [{"role": "assistant", "content": "a" * 2000} for _ in range(20)]
+    budget = agent._context_budget()
+    plan = agent._plan_projection_truncation(summary, [], tail, budget=budget)
+    assert plan["reason"] == "ok", plan
+    assert plan["tail_pos"] > 0
+    assert plan["tokens_after"] <= (budget.selected_context_window or 8000)
+
+
+def test_v2_l5_planner_reports_impossible_when_pins_alone_overflow(tmp_path):
+    """T021: pinned summary/derivatives alone exceeding the window is impossible."""
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
+                      model=ModelInfo("openai", "small", context_window=300))
+    summary = {"role": "custom", "customType": "compaction_summary", "content": "s" * 50000}
+    plan = agent._plan_projection_truncation(summary, [], [{"role": "assistant", "content": "x"}],
+                                             budget=agent._context_budget())
+    assert plan["reason"] == "impossible"
+    assert plan["blocked_reason"] in {"pinned_prefix_exceeds_budget", "atomic_tail_exceeds_budget"}
+
+
+@pytest.mark.asyncio
+async def test_v2_l5_wiring_commits_truncate_when_unsendable(tmp_path, monkeypatch):
+    """T021: when the retained-tail candidate is unsendable, the L5 plan is
+    applied and the compaction commits with strategy=truncate instead of a
+    no_safe_reduction skip."""
+    from one.core.compaction.retention import RetentionPlan
+
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 2000, "minKeptMessages": 2,
+    }}, model=ModelInfo("openai", "small", context_window=9000))
+    _seed_agentic_loop(agent, steps=12, tool_chars=200)
+    total = len(agent.messages)
+    # Deterministically keep a tail (so keep_start > 0) and report every
+    # summary+tail candidate as unsendable so only L5 can commit.
+    monkeypatch.setattr("one.core.agent_session.plan_retention",
+                        lambda *a, **k: RetentionPlan(total - 6, 100, "ok"))
+
+    async def fake_exact(messages=None, **kw):
+        if messages and any(isinstance(m, dict) and m.get("customType") == "compaction_summary"
+                            for m in messages):
+            return 9500
+        return 1000
+    monkeypatch.setattr(agent, "_exact_request_tokens", fake_exact)
+
+    result = await agent.compact(reason="auto_preflight")
+    assert result["skipped"] is False, result
+    assert result.get("strategy") == "truncate", result
+    assert agent.session_manager.get_last_compaction().get("strategy") == "truncate"
+
+
+@pytest.mark.asyncio
+async def test_v2_l5_reports_impossible_for_indivisible_oversize(tmp_path):
+    """T021: a single oversized atomic message still yields an explicit skip."""
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 1, "minKeptMessages": 1,
+    }}, model=ModelInfo("openai", "small", context_window=8000))
+    agent.messages = [{"role": "user", "content": "x" * 200000}]
+    agent.session_manager.append_message(agent.messages[0])
+    before = list(agent.messages)
+    result = await agent.compact(reason="auto_preflight")
+    assert result["skipped"] is True
+    assert result["skipReason"] in {
+        "oversized_exchange", "atomic_tail_exceeds_budget", "pinned_prefix_exceeds_budget",
+        "no_safe_reduction",
+    }
+    assert agent.messages == before
+
+
+@pytest.mark.asyncio
+async def test_v2_emits_phase_progress_events(tmp_path):
+    """T041: a v2 compaction emits bounded compaction_progress phase events."""
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 500, "minKeptMessages": 4,
+    }}, model=ModelInfo("openai", "small", context_window=16000))
+    _seed_agentic_loop(agent, steps=10, tool_chars=500)
+    events: list[dict] = []
+    agent._listeners.append(events.append)
+    await agent.compact(reason="auto_preflight")
+    phases = [e.get("phase") for e in events if e.get("type") == "compaction_progress"]
+    assert phases[:1] == ["planning"]
+    assert {"planning", "pruning", "summarizing"}.issubset(set(phases))
+    assert all("summary" not in e and "prompt" not in e for e in events
+               if e.get("type") == "compaction_progress")
+    assert all(isinstance(e.get("elapsedMs"), int) for e in events
+               if e.get("type") == "compaction_progress")
+
+
+@pytest.mark.asyncio
+async def test_compaction_never_emits_thinking_for_v2(tmp_path):
+    """T042: compaction must not emit thinking deltas or partial summaries."""
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 500, "minKeptMessages": 4,
+    }}, model=ModelInfo("openai", "small", context_window=16000))
+    _seed_agentic_loop(agent, steps=10, tool_chars=500)
+    events: list[dict] = []
+    agent._listeners.append(events.append)
+    await agent.compact(reason="auto_preflight")
+    types = [e.get("type") for e in events]
+    assert "thinking_delta" not in types
+    assert all("compaction_thinking_delta" != t for t in types)
+
+
+@pytest.mark.asyncio
+async def test_preflight_does_not_abort_when_model_window_unknown(tmp_path):
+    """Regression: a small request must not abort when the model advertises no
+    context window (``effective_limits`` -> ``(None, None)``).
+
+    The preflight sendability gate used ``selected_context_window or window`` and
+    treated the resulting ``None`` as unsendable, aborting the very first prompt
+    with "the effective window is None".  It must fall back to the resolved
+    ``input_budget`` (always a positive cap).
+    """
+    # Model with no context_window metadata → effective_limits returns (None, None).
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
+                      model=ModelInfo("openai", "no-window"))
+    from tests.test_compaction import _Provider
+    provider = _Provider(["ok"])
+    agent.providers = {"openai": provider}
+    budget = agent._context_budget()
+    assert budget.selected_context_window is None
+    from one.core.context_budget import effective_limits
+    assert effective_limits(agent.model) == (None, None)
+
+    # The first prompt must reach the provider without raising _CompactionInputError.
+    await agent.prompt("zrob analize rynkow finansowych")
+    # The key assertion: no _CompactionInputError aborted the turn.
+    assert provider.calls >= 1
+    assert agent.messages[-1]["role"] == "assistant"

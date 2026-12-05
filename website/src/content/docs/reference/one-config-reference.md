@@ -69,7 +69,7 @@ accept additional keys beyond this inventory.
     "cacheAware": true,
     "buffer": { "percent": 15, "minTokens": 16000 },
     "summary": { "schema": "v2", "maxOutputTokens": 4000, "toolOutputs": "clipped", "clipChars": 2000, "retryOnInvalid": 1 },
-    "constraints": { "enabled": true, "maxTokens": 2000 },
+    "constraints": { "enabled": true, "maxTokens": 2000, "overflowPolicy": "archive" },
     "failure": { "mode": "keep_history", "latchAfter": 2 },
     "native": { "chatgpt": "auto", "anthropic": "off" },
     "rehydrate": { "enabled": false, "maxFiles": 5, "maxTokens": 12000 },
@@ -81,6 +81,7 @@ accept additional keys beyond this inventory.
     "minResultTokens": 2048,
     "marker": "Stale tool output pruned from active context. Re-run the tool if details are required."
   },
+  "evidence": { "maxSegments": 32, "retentionDays": 30 },
   "retry": { "enabled": true, "mode": "on", "maxRetries": 3, "baseDelayMs": 1500, "maxDelayMs": 20000 },
   "image": { "autoResize": true, "blockImages": false },
   "sessionDir": null,
@@ -149,11 +150,18 @@ accept additional keys beyond this inventory.
   `recentTokens`, `minKeptMessages`, `summarizeWithModel`, `maxSummaryInputTokens`.
 * `strategy` `auto`, `cacheAware`, `buffer.{percent,minTokens}`,
   `summary.{schema,maxOutputTokens,toolOutputs,clipChars,retryOnInvalid}`,
-  `constraints.{enabled,maxTokens}`, `native.{chatgpt,anthropic}`,
+  `constraints.{enabled,maxTokens,overflowPolicy}`, `native.{chatgpt,anthropic}`,
+  (see the compaction library page for the ladder, `impossible` outcomes and
+  evidence pinning),
   `rehydrate.{enabled,maxFiles,maxTokens}` (file reread, opt-in),
   `precompute.enabled`, `failure.{mode,latchAfter}`, `experimentalV2` (opt-in).
 
 **Tool output pruning** — `toolOutputPruning.{enabled,recentTokens,minResultTokens,marker}`.
+
+**Evidence** — `evidence.{maxSegments,retentionDays}`. The sidecar is split into
+8 MB segments with a checksummed manifest; rotation only removes unpinned
+segments, so evidence referenced by an active ledger, snapshot or checkpoint is
+never expired.
 
 **Retry** — `retry.{enabled,mode,maxRetries,baseDelayMs,maxDelayMs}`.
 An explicit `enabled: 0` disables generic retries.

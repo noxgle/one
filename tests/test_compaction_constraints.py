@@ -88,3 +88,38 @@ def test_multimodal_user_text_only():
         {"type": "text", "text": None},
     ]}]
     assert extract_constraints(messages, estimate_tokens=len) == (Constraint("Never push.", 0, "m"),)
+
+
+def test_archive_evicts_oldest_and_pins_current_batch():
+    """T030: overflow archives old directives, never current-batch ones."""
+    from one.core.compaction.constraints import extract_constraints_with_archive
+    previous = tuple(Constraint(f"Rule {i}: must keep item {i}.", i) for i in range(5))
+    current = [{"role": "user", "content": "Always honor the newest request."}]
+    # len() estimator: rendered ledger with all 5 old + 1 new far exceeds 40.
+    kept, archived = extract_constraints_with_archive(
+        current, previous, estimate_tokens=len, max_tokens=60, index_offset=5,
+        overflow_policy="archive",
+    )
+    assert len(archived) == 5
+    assert [e.text for e in kept] == ["Always honor the newest request."]
+    assert len(render_ledger(kept)) <= 60
+
+
+def test_archive_raises_when_current_batch_alone_overflows():
+    """T030: active directives are never silently truncated."""
+    from one.core.compaction.constraints import extract_constraints_with_archive
+    current = [{"role": "user", "content": "Always do this very important thing."}]
+    with pytest.raises(ValueError):
+        extract_constraints_with_archive(
+            current, (), estimate_tokens=len, max_tokens=5, overflow_policy="archive",
+        )
+
+
+def test_fail_policy_preserves_strict_overflow():
+    """T030: overflowPolicy=fail keeps the historical ValueError."""
+    from one.core.compaction.constraints import extract_constraints_with_archive
+    previous = tuple(Constraint(f"Rule {i}: must keep item {i}.", i) for i in range(5))
+    with pytest.raises(ValueError):
+        extract_constraints_with_archive(
+            [], previous, estimate_tokens=len, max_tokens=40, overflow_policy="fail",
+        )

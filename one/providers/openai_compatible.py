@@ -20,6 +20,10 @@ from .base import ChatResult, ProviderAdapter, native_tool_replay_pairs
 # overrides it with a longer value for managed streams so its meaningful-token
 # idle timeout remains authoritative.
 _IDLE_SSE_TIMEOUT = 120
+# Non-streaming requests (notably compaction, which can legitimately take
+# minutes at low tokens/sec) use their own longer wall-clock timeout so a slow
+# summary is not killed by the short streaming idle default.
+NONSTREAM_TIMEOUT_SEC = 600
 
 # Chat Completions reasoning effort supports minimal through high.  ``xhigh``
 # has no equivalent there, so it deliberately uses the strongest supported
@@ -374,7 +378,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         transport_timeout = stream_transport_timeout or _IDLE_SSE_TIMEOUT
         req_headers = self._build_headers(api_key, headers)
         if not use_stream:
-            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as client:
+            async with httpx.AsyncClient(timeout=NONSTREAM_TIMEOUT_SEC, follow_redirects=True) as client:
                 resp = await client.post(f"{self.base_url}{self.endpoint}", json=payload, headers=req_headers)
                 if resp.is_error:
                     body = ""

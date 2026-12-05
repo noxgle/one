@@ -545,7 +545,7 @@ def test_compaction_v2_defaults_and_detached_values() -> None:
         "experimentalV2": False, "strategy": "auto", "cacheAware": True, "elideToolResults": True,
         "buffer": {"percent": 15, "minTokens": 16000},
         "summary": {"schema": "v2", "maxOutputTokens": 4000, "toolOutputs": "clipped", "clipChars": 2000, "retryOnInvalid": 1},
-        "constraints": {"enabled": True, "maxTokens": 2000},
+        "constraints": {"enabled": True, "maxTokens": 2000, "overflowPolicy": "archive"},
         "failure": {"mode": "keep_history", "latchAfter": 2},
         "native": {"chatgpt": "auto", "anthropic": "off"},
         "rehydrate": {"enabled": False, "maxFiles": 5, "maxTokens": 12000},

@@ -3,6 +3,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
@@ -31,10 +32,34 @@ CURRENT_SESSION_VERSION = 4
 EVIDENCE_VERSION = 1
 EVIDENCE_MAX_RECORD_BYTES = 2_000_000
 EVIDENCE_MAX_SESSION_BYTES = 32_000_000
+# T031: evidence is split into 8 MB segments so one file never blocks writes
+# past the old single-file limit.  A hard global cap still bounds disk use;
+# rotation only ever removes unpinned segments.
+EVIDENCE_SEGMENT_BYTES = EVIDENCE_MAX_SESSION_BYTES // 4
+EVIDENCE_MAX_TOTAL_BYTES = 256_000_000
+EVIDENCE_DEFAULT_MAX_SEGMENTS = 32
+EVIDENCE_DEFAULT_RETENTION_DAYS = 30
+EVIDENCE_MAX_EXPIRED_TOMBSTONES = 10_000
 SESSION_NAME_MAX_CHARS = 64
+# T033: compaction snapshot sidecar version.
+SESSION_SNAPSHOT_VERSION = 1
 
-COMPACTION_STRATEGIES = frozenset({"local_separate", "local_cache_aware", "extractive", "legacy", "native_openai"})
+COMPACTION_STRATEGIES = frozenset({"local_separate", "local_cache_aware", "extractive", "legacy", "native_openai", "truncate"})
 COMPACTION_DERIVATIVE_TYPES = frozenset({"compaction_constraints", "compaction_plan", "compaction_file_context"})
+# Recognized durable failure reasons.  ``get_compaction_stats`` aggregates each
+# exactly; anything else collapses to ``other`` but is preserved verbatim via
+# ``failureReasonRaw`` so a future writer's reason is never silently lost.
+COMPACTION_FAILURE_REASONS = frozenset({
+    "error", "empty", "no_model", "oversize", "timeout", "provider_error",
+    "invalid_fallback", "invalid_constraints", "no_safe_reduction",
+    "oversized_exchange", "failure_latch", "busy", "storage_error",
+})
+# Failure reasons that are NOT a paid model attempt (structural refusal, latch,
+# busy or storage).  ``consecutiveFailures`` ignores them so it tracks only real
+# model failures.
+_NON_MODEL_FAILURE_REASONS = frozenset({
+    "no_safe_reduction", "oversized_exchange", "failure_latch", "busy", "storage_error",
+})
 
 
 def _derivative_blocks(value: Any) -> list[dict[str, Any]]:
@@ -121,15 +146,60 @@ def compaction_failure_metadata(trigger: Any, failure: Any, strategy: Any, attem
 
     identity = next((m for m in BUILTIN_MODELS if m.provider == provider and m.id == model), None)
     count = _compaction_number(attempts)
-    return {
+    normalized = failure if failure in COMPACTION_FAILURE_REASONS else "other"
+    metadata: dict[str, Any] = {
         "reason": trigger if trigger in ("manual", "auto", "auto_preflight", "context_limit_retry") else "other",
-        "failureReason": failure if failure in ("error", "empty", "no_model", "oversize", "timeout",
-                                                 "provider_error", "invalid_fallback", "invalid_constraints") else "other",
+        "failureReason": normalized,
         "strategy": strategy if isinstance(strategy, str) and strategy in COMPACTION_STRATEGIES else "legacy",
         "attempts": count if type(count) is int and count <= 100 else 0,
         "provider": identity.provider if identity else None,
         "model": identity.id if identity else None,
     }
+    # Preserve an unrecognized reason verbatim in diagnostics only, never as the
+    # aggregation key, so a newer writer's reason is not silently lost.
+    if normalized == "other" and isinstance(failure, str) and failure:
+        metadata["failureReasonRaw"] = failure[:64]
+    return metadata
+
+
+def _compaction_failure_key(entry: dict[str, Any]) -> str:
+    """Return the durable, non-flattened reason for one failed entry.
+
+    Known reasons are preserved exactly; anything unrecognized (including
+    legacy free-form text) collapses to ``other`` for aggregation while the
+    original value survives in ``failureReasonRaw`` on the record.
+    """
+    failure = entry.get("failureReason")
+    return failure if failure in COMPACTION_FAILURE_REASONS else "other"
+
+
+def _apply_compaction_diagnostics(entry: dict[str, Any], *, tier: Any = None,
+                                  elapsed_ms: Any = None, fingerprint: Any = None,
+                                  tokens_before: Any = None, tokens_after: Any = None,
+                                  available_tokens: Any = None, count_source: Any = None,
+                                  effective_context_window: Any = None,
+                                  min_output_tokens: Any = None) -> None:
+    """Attach bounded, content-free attribution fields to a compaction record.
+
+    These are diagnostics only (tier name, timings, sizes, estimation source and
+    an opaque input fingerprint).  They never include prompt, tool, summary,
+    ``raw`` or evidence text, and every numeric is validated as a nonnegative int
+    so malformed callers cannot poison durable telemetry.
+    """
+    if isinstance(tier, str) and tier:
+        entry["tier"] = tier[:32]
+    for key, value in (
+        ("tokensBefore", tokens_before), ("tokensAfter", tokens_after),
+        ("availableTokens", available_tokens), ("elapsedMs", elapsed_ms),
+        ("effectiveContextWindow", effective_context_window),
+        ("minOutputTokens", min_output_tokens),
+    ):
+        if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+            entry[key] = value
+    if isinstance(count_source, str) and count_source in ("exact", "estimate"):
+        entry["countSource"] = count_source
+    if isinstance(fingerprint, str) and fingerprint:
+        entry["fingerprint"] = fingerprint[:64]
 
 
 def _now_iso() -> str:
@@ -187,6 +257,13 @@ class SessionManager:
         self._entries: list[dict[str, Any]] = []
         self._by_id: dict[str, dict[str, Any]] = {}
         self._leaf_id: str | None = None
+        # T032: memoized ``build_session_context`` result, keyed by a cheap
+        # snapshot of everything that can change it.  Invalidated on any append,
+        # rewrite, branch switch or reset.
+        self._context_cache: dict[str, Any] | None = None
+        self._context_cache_key: tuple[Any, ...] | None = None
+        self._context_cache_hits = 0
+        self._context_cache_misses = 0
         if persist and session_dir:
             ensure_private_dir(Path(session_dir))
         if self._session_file and Path(self._session_file).exists():
@@ -261,10 +338,120 @@ class SessionManager:
         return CheckpointManager(path, Path(self.cwd), self.session_id)
 
     def _evidence_path(self) -> Path | None:
+        """Legacy single-file sidecar path (pre-T031)."""
         if not self._persist or not self._session_file:
             return None
         # Do not use a .jsonl suffix: session discovery intentionally globs it.
         return Path(self._session_file).with_suffix(Path(self._session_file).suffix + ".evidence")
+
+    # ------------------------------------------------------------------
+    # T031: segmented evidence sidecar
+    # ------------------------------------------------------------------
+    def _evidence_dir(self) -> Path | None:
+        """Directory holding evidence segments + manifest (``<session>.evidence.d``)."""
+        path = self._evidence_path()
+        if path is None:
+            return None
+        return path.with_name(path.name + ".d")
+
+    def _legacy_evidence_path(self) -> Path | None:
+        """Pre-T031 single-file sidecar (``<session>.jsonl.evidence``)."""
+        return self._evidence_path()
+
+    def _evidence_manifest_path(self) -> Path | None:
+        base = self._evidence_dir()
+        return base / "manifest.json" if base is not None else None
+
+    def _evidence_limits(self) -> tuple[int, int, int]:
+        """Return ``(maxSegments, retentionDays, maxTotalBytes)`` honouring settings.
+
+        The limits are configured via :meth:`set_evidence_limits` from the owner
+        that holds a ``SettingsManager`` (``SessionManager`` intentionally does
+        not depend on settings itself).  Invalid overrides fall back to the
+        module defaults.
+        """
+        max_segments = EVIDENCE_DEFAULT_MAX_SEGMENTS
+        retention_days = EVIDENCE_DEFAULT_RETENTION_DAYS
+        segments_override = getattr(self, "_evidence_max_segments", None)
+        if isinstance(segments_override, int) and not isinstance(segments_override, bool) and segments_override > 0:
+            max_segments = segments_override
+        retention_override = getattr(self, "_evidence_retention_days", None)
+        if isinstance(retention_override, int) and not isinstance(retention_override, bool) and retention_override >= 0:
+            retention_days = retention_override
+        return max_segments, retention_days, EVIDENCE_MAX_TOTAL_BYTES
+
+    def set_evidence_limits(self, *, max_segments: int | None = None,
+                            retention_days: int | None = None) -> None:
+        """Configure the evidence sidecar rotation limits.
+
+        Only valid, non-negative values are stored; ``None`` clears the override
+        so the module default applies again.  This keeps the manager independent
+        of the settings schema while allowing an owner (``AgentSession``) to
+        apply ``evidence.maxSegments``/``evidence.retentionDays``.
+        """
+        if isinstance(max_segments, int) and not isinstance(max_segments, bool) and max_segments > 0:
+            self._evidence_max_segments = max_segments
+        else:
+            self._evidence_max_segments = None
+        if isinstance(retention_days, int) and not isinstance(retention_days, bool) and retention_days >= 0:
+            self._evidence_retention_days = retention_days
+        else:
+            self._evidence_retention_days = None
+
+    def _load_evidence_manifest(self) -> dict[str, Any]:
+        manifest_path = self._evidence_manifest_path()
+        if manifest_path is None or not manifest_path.exists():
+            return {"version": 1, "sessionId": self.session_id, "segments": [],
+                    "expired": {}, "pins": []}
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict) or data.get("sessionId") != self.session_id:
+                return {"version": 1, "sessionId": self.session_id, "segments": [],
+                        "expired": {}, "pins": []}
+            data.setdefault("segments", [])
+            data.setdefault("expired", {})
+            data.setdefault("pins", [])
+            return data
+        except Exception:
+            return {"version": 1, "sessionId": self.session_id, "segments": [],
+                    "expired": {}, "pins": []}
+
+    def _save_evidence_manifest(self, manifest: dict[str, Any]) -> None:
+        manifest_path = self._evidence_manifest_path()
+        if manifest_path is None:
+            return
+        atomic_write_text(manifest_path, json.dumps(manifest, sort_keys=True, separators=(",", ":")))
+
+    def _migrate_legacy_evidence(self) -> dict[str, Any]:
+        """Fold a pre-T031 single-file sidecar into segment 0 on first use."""
+        manifest = self._load_evidence_manifest()
+        if manifest["segments"]:
+            return manifest
+        legacy = self._legacy_evidence_path()
+        if legacy is None or not legacy.exists():
+            return manifest
+        try:
+            raw = legacy.read_bytes()
+        except Exception:
+            return manifest
+        directory = self._evidence_dir()
+        assert directory is not None
+        ensure_private_dir(directory)
+        segment_path = directory / "segment-000000.jsonl"
+        atomic_write_text(segment_path, raw.decode("utf-8", errors="replace"))
+        manifest["segments"].append({
+            "name": segment_path.name,
+            "bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "pinned": False,
+            "createdAt": _now_iso(),
+        })
+        self._save_evidence_manifest(manifest)
+        try:
+            legacy.unlink()
+        except Exception:
+            pass
+        return manifest
 
     def append_evidence(self, evidence: dict[str, Any]) -> tuple[str | None, str | None]:
         """Append a complete, already-sanitised tool result outside chat history.
@@ -273,8 +460,8 @@ class SessionManager:
         intentionally returned to callers so they never advertise unavailable
         evidence.  In-memory/no-session runs cannot offer durable evidence.
         """
-        path = self._evidence_path()
-        if path is None:
+        directory = self._evidence_dir()
+        if directory is None:
             return None, "durable session storage is unavailable"
         record = {"type": "tool_evidence", "version": EVIDENCE_VERSION, "sessionId": self.session_id, **evidence}
         try:
@@ -284,33 +471,126 @@ class SessionManager:
         if len(encoded) > EVIDENCE_MAX_RECORD_BYTES:
             return None, f"evidence exceeds {EVIDENCE_MAX_RECORD_BYTES} byte record limit"
         try:
-            if path.exists() and path.stat().st_size + len(encoded) + 1 > EVIDENCE_MAX_SESSION_BYTES:
-                return None, f"evidence exceeds {EVIDENCE_MAX_SESSION_BYTES} byte session limit"
-            if not path.exists():
-                header = {"type": "evidence", "version": EVIDENCE_VERSION, "sessionId": self.session_id, "timestamp": _now_iso()}
-                # The initial header and record must appear together: a crash
-                # before either append would otherwise leave an incomplete sidecar.
-                atomic_write_text(path, json.dumps(header, separators=(",", ":")) + "\n" + encoded.decode("utf-8") + "\n")
+            ensure_private_dir(directory)
+            manifest = self._migrate_legacy_evidence()
+            max_segments, retention_days, max_total = self._evidence_limits()
+            self._rotate_evidence(manifest, max_segments=max_segments,
+                                  retention_days=retention_days, max_total=max_total,
+                                  incoming=len(encoded) + 1)
+            segments = manifest["segments"]
+            current = segments[-1] if segments else None
+            needs_new = (current is None
+                         or current["bytes"] + len(encoded) + 1 > EVIDENCE_SEGMENT_BYTES
+                         or current.get("sealed"))
+            if needs_new:
+                name = f"segment-{len(segments):06d}.jsonl"
+                segment_path = directory / name
+                header = {"type": "evidence", "version": EVIDENCE_VERSION,
+                          "sessionId": self.session_id, "timestamp": _now_iso()}
+                body = json.dumps(header, separators=(",", ":")) + "\n" + encoded.decode("utf-8") + "\n"
+                atomic_write_text(segment_path, body)
+                data = body.encode("utf-8")
+                segments.append({"name": name, "bytes": len(data),
+                                 "sha256": hashlib.sha256(data).hexdigest(),
+                                 "pinned": False, "createdAt": _now_iso()})
             else:
-                # Keep later evidence records append-only.
-                append_private_text(path, encoded.decode("utf-8") + "\n")
+                segment_path = directory / current["name"]
+                append_private_text(segment_path, encoded.decode("utf-8") + "\n")
+                current["bytes"] += len(encoded) + 1
+                # Recompute checksum lazily at read/rotation time; keeping a
+                # stale digest after append would fail verification.
+                current.pop("sha256", None)
+            if record.get("id") is not None:
+                manifest["expired"].pop(str(record["id"]), None)
+            self._save_evidence_manifest(manifest)
         except Exception as exc:
             return None, f"evidence write failed: {exc}"
         return str(record.get("id")), None
 
-    def read_evidence(self, evidence_id: str) -> dict[str, Any] | None:
-        """Return one evidence record for this session, tolerating bad sidecars."""
-        path = self._evidence_path()
-        if path is None or not path.exists() or not isinstance(evidence_id, str):
+    def _rotate_evidence(self, manifest: dict[str, Any], *, max_segments: int,
+                         retention_days: int, max_total: int, incoming: int) -> None:
+        """Evict oldest unpinned segments when segment/count/time/size limits trip."""
+        directory = self._evidence_dir()
+        if directory is None:
+            return
+        segments = manifest["segments"]
+        now = datetime.now(UTC)
+        pinned = set(manifest.get("pins", []))
+
+        def is_pinned(seg: dict[str, Any]) -> bool:
+            return bool(seg.get("pinned")) or seg.get("name") in pinned
+
+        def evict(index: int) -> None:
+            seg = segments.pop(index)
+            try:
+                (directory / seg["name"]).unlink()
+            except Exception:
+                pass
+
+        # Retention (TTL) only touches unpinned segments older than the cutoff.
+        if retention_days >= 0:
+            cutoff = now.timestamp() - retention_days * 86400
+            for i in reversed(range(len(segments))):
+                seg = segments[i]
+                if is_pinned(seg):
+                    continue
+                try:
+                    created = datetime.fromisoformat(seg.get("createdAt", "")).timestamp()
+                except Exception:
+                    created = None
+                if created is not None and created < cutoff:
+                    evict(i)
+        # Count cap: drop oldest unpinned until within max_segments.
+        while len(segments) >= max_segments and any(not is_pinned(s) for s in segments):
+            victim = next(i for i, s in enumerate(segments) if not is_pinned(s))
+            evict(victim)
+        # Global size cap: drop oldest unpinned while projected size exceeds cap.
+        total = sum(s.get("bytes", 0) for s in segments) + incoming
+        while total > max_total and any(not is_pinned(s) for s in segments):
+            victim = next(i for i, s in enumerate(segments) if not is_pinned(s))
+            total -= segments[victim].get("bytes", 0)
+            evict(victim)
+
+    def pin_evidence_segment(self, name: str) -> None:
+        """T031: pin a segment so rotation cannot remove it."""
+        manifest = self._migrate_legacy_evidence()
+        if name not in manifest["pins"]:
+            manifest["pins"].append(name)
+            self._save_evidence_manifest(manifest)
+
+    def _find_evidence_segment(self, manifest: dict[str, Any], evidence_id: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+        directory = self._evidence_dir()
+        if directory is None:
             return None
-        try:
-            for line in path.read_text(encoding="utf-8").splitlines():
+        for seg in reversed(manifest["segments"]):
+            path = directory / seg["name"]
+            try:
+                text = path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            for line in text.splitlines():
                 try:
                     item = json.loads(line)
                 except Exception:
                     continue
-                if item.get("type") == "tool_evidence" and item.get("sessionId") == self.session_id and item.get("id") == evidence_id:
-                    return item
+                if (item.get("type") == "tool_evidence"
+                        and item.get("sessionId") == self.session_id
+                        and item.get("id") == evidence_id):
+                    return seg, item
+        return None
+
+    def read_evidence(self, evidence_id: str) -> dict[str, Any] | None:
+        """Return one evidence record for this session, tolerating bad sidecars."""
+        if not isinstance(evidence_id, str) or not evidence_id:
+            return None
+        directory = self._evidence_dir()
+        if directory is None:
+            return None
+        try:
+            manifest = self._migrate_legacy_evidence()
+            found = self._find_evidence_segment(manifest, evidence_id)
+            if found is not None:
+                return found[1]
         except Exception:
             return None
         return None
@@ -360,11 +640,17 @@ class SessionManager:
         for e in self._entries[1:]:
             self._by_id[e["id"]] = e
             self._leaf_id = e["id"]
+        self._invalidate_context_cache()
+
+    def _invalidate_context_cache(self) -> None:
+        self._context_cache = None
+        self._context_cache_key = None
 
     def _append(self, entry: dict[str, Any]) -> str:
         self._entries.append(entry)
         self._by_id[entry["id"]] = entry
         self._leaf_id = entry["id"]
+        self._invalidate_context_cache()
         self._persist_entry(entry)
         return entry["id"]
 
@@ -583,7 +869,132 @@ class SessionManager:
         self._entries = entries
         self._by_id = by_id
         self._leaf_id = entry["id"]
+        self._invalidate_context_cache()
+        # T033: persist a validated compaction snapshot sidecar.  A failure here
+        # must never invalidate the already-committed JSONL (the durable source
+        # of truth); the snapshot is a recovery accelerator only.
+        if entry.get("type") == "compaction":
+            try:
+                self._write_compaction_snapshot(entry)
+            except Exception:
+                pass
         return committed
+
+    # ------------------------------------------------------------------
+    # T033: compaction snapshot sidecar
+    # ------------------------------------------------------------------
+    def storage_usage(self) -> dict[str, int]:
+        """T043: bounded byte usage of the session JSONL + evidence sidecar."""
+        result = {"sessionBytes": 0, "evidenceBytes": 0}
+        if not self._persist or not self._session_file:
+            return result
+        try:
+            path = Path(self._session_file)
+            if path.exists():
+                result["sessionBytes"] = int(path.stat().st_size)
+        except Exception:
+            pass
+        try:
+            directory = self._evidence_dir()
+            if directory is not None and directory.exists():
+                total = 0
+                for segment in directory.glob("segment-*.jsonl"):
+                    try:
+                        total += int(segment.stat().st_size)
+                    except Exception:
+                        continue
+                result["evidenceBytes"] = total
+        except Exception:
+            pass
+        return result
+
+    def _snapshot_path(self) -> Path | None:
+        if not self._persist or not self._session_file:
+            return None
+        return Path(self._session_file + ".snapshot")
+
+    def _write_compaction_snapshot(self, compaction_entry: dict[str, Any]) -> None:
+        """Write a checksummed manifest describing the post-compaction state.
+
+        The snapshot is written to a temp file, fsynced and atomically replaced
+        (``atomic_write_text``); a partial file can therefore never be observed
+        as the manifest.  It records the summary, retained tail, active plan,
+        constraint ledger, model/preset identity, branch metadata, compaction
+        markers, native replay boundary, evidence references and
+        ``firstKeptEntryId`` -- everything needed to reconstruct the branch.
+
+        The JSONL file remains the single source of truth; loading prefers the
+        snapshot only when its ``entryCount``/checksum still match the live
+        history, so a stale or corrupt snapshot degrades to the normal path.
+        """
+        path = self._snapshot_path()
+        if path is None:
+            return
+        branch = self._get_branch()
+        first_kept = compaction_entry.get("firstKeptEntryId")
+        try:
+            kept_index = next(i for i, e in enumerate(branch) if e.get("id") == first_kept)
+        except StopIteration:
+            kept_index = len(branch)
+        tail = [e.get("id") for e in branch[kept_index:]
+                if e.get("type") in self._MESSAGE_ENTRY_TYPES]
+        plan_entry = next((e for e in reversed(branch)
+                           if (e.get("message", e) if isinstance(e, dict) else {}).get("customType") == "plan"), None)
+        evidence_refs: list[str] = []
+        for e in branch[kept_index:]:
+            message = e.get("message", e) if isinstance(e, dict) else {}
+            eid = message.get("evidenceId")
+            if isinstance(eid, str):
+                evidence_refs.append(eid)
+        payload = {
+            "version": SESSION_SNAPSHOT_VERSION,
+            "sessionId": self.session_id,
+            "leafId": self._leaf_id,
+            "compactionId": compaction_entry.get("id"),
+            "entryCount": len(self._entries),
+            "summary": compaction_entry.get("summary", ""),
+            "firstKeptEntryId": first_kept,
+            "tailEntryIds": tail,
+            "planEntryId": plan_entry.get("id") if isinstance(plan_entry, dict) else None,
+            "derivativeBlocks": compaction_entry.get("derivativeBlocks"),
+            "rehydrationState": compaction_entry.get("rehydrationState"),
+            "strategy": compaction_entry.get("strategy"),
+            "summarySchema": compaction_entry.get("summarySchema"),
+            "evidenceRefs": evidence_refs[:1000],
+            "nativeBoundary": next(
+                ({"entryId": e.get("id"), "provider": e.get("provider"), "model": e.get("model")}
+                 for e in reversed(branch) if e.get("type") == "native_compaction"), None),
+        }
+        encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+        doc = {"snapshot": payload, "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest()}
+        atomic_write_text(path, json.dumps(doc, ensure_ascii=False, separators=(",", ":")))
+
+    def read_compaction_snapshot(self) -> dict[str, Any] | None:
+        """Return the validated snapshot payload, or ``None`` (missing/stale).
+
+        Verification recomputes the checksum and requires that the snapshot's
+        ``entryCount`` and ``leafId`` still describe the loaded history; a
+        mismatch means the JSONL advanced past the snapshot, so callers must
+        fall back to normal loading.
+        """
+        path = self._snapshot_path()
+        if path is None or not path.exists():
+            return None
+        try:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            payload = doc["snapshot"]
+            encoded = json.dumps(payload, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+            if hashlib.sha256(encoded.encode("utf-8")).hexdigest() != doc.get("sha256"):
+                return None
+            if payload.get("sessionId") != self.session_id:
+                return None
+            if payload.get("entryCount") != len(self._entries):
+                return None
+            if payload.get("leafId") != self._leaf_id:
+                return None
+            return payload
+        except Exception:
+            return None
 
     def append_native_compaction(
         self, provider: str, model: str, endpoint: str, native_input_items: list[dict[str, Any]],
@@ -644,6 +1055,9 @@ class SessionManager:
                                   skip_reason: str | None = None,
                                   tokens_before: int | None = None,
                                   available_tokens: int | None = None,
+                                  tier: Any = None,
+                                  elapsed_ms: Any = None,
+                                  fingerprint: Any = None,
                                   transactional_v2: bool = False) -> str | dict[str, Any]:
         """Record a compaction request that deliberately made no summary.
 
@@ -651,6 +1065,10 @@ class SessionManager:
         ``no_safe_reduction``) from a transient one (``busy``, ``failure_latch``).
         Without it the durable statistics only show a bare skip count, which made
         a real incident impossible to diagnose after the fact.
+
+        Optional diagnostics (``tier``, ``elapsed_ms``, ``fingerprint``) are
+        bounded, content-free attribution fields; they never carry prompt or
+        tool text.
         """
         entry = {
             "type": "compaction_skipped",
@@ -665,17 +1083,39 @@ class SessionManager:
         for key, value in (("tokensBefore", tokens_before), ("availableTokens", available_tokens)):
             if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
                 entry[key] = value
+        _apply_compaction_diagnostics(entry, tier=tier, elapsed_ms=elapsed_ms, fingerprint=fingerprint)
         return self._append_transactional(entry) if transactional_v2 else self._append(entry)
 
     def append_compaction_failed(self, trigger: str, failure_reason: str, *, strategy: Any = None,
                                  attempts: Any = 0, provider: Any = None, model: Any = None,
+                                 tier: Any = None,
+                                 tokens_before: Any = None,
+                                 tokens_after: Any = None,
+                                 available_tokens: Any = None,
+                                 elapsed_ms: Any = None,
+                                 count_source: Any = None,
+                                 effective_context_window: Any = None,
+                                 min_output_tokens: Any = None,
+                                 fingerprint: Any = None,
                                  transactional_v2: bool = False) -> str | dict[str, Any]:
-        """Persist bounded failure metadata without provider diagnostics."""
+        """Persist bounded failure metadata without provider diagnostics.
+
+        The optional keyword diagnostics are bounded, content-free attribution
+        fields (sizes, tier, timing, estimation source, input fingerprint).  They
+        never carry prompt, summary, ``raw`` or evidence payloads.
+        """
         entry = {
             "type": "compaction_failed", "id": _id(), "parentId": self._leaf_id,
             "timestamp": _now_iso(),
             **compaction_failure_metadata(trigger, failure_reason, strategy, attempts, provider, model),
         }
+        _apply_compaction_diagnostics(
+            entry, tier=tier, elapsed_ms=elapsed_ms, fingerprint=fingerprint,
+            tokens_before=tokens_before, tokens_after=tokens_after,
+            available_tokens=available_tokens, count_source=count_source,
+            effective_context_window=effective_context_window,
+            min_output_tokens=min_output_tokens,
+        )
         return self._append_transactional(entry) if transactional_v2 else self._append(entry)
 
     def get_compaction_stats(self) -> dict[str, Any]:
@@ -693,16 +1133,26 @@ class SessionManager:
         failure_reasons: dict[str, int] = {}
         skip_reasons: dict[str, int] = {}
         last_skip: dict[str, Any] | None = None
+        last_failure: dict[str, Any] | None = None
+        consecutive_failures = 0
         by_strategy: dict[str, int] = {}
         cache_entries: list[dict[str, Any]] = []
         durations: list[float] = []
         aggregates: dict[str, dict[str, int | float]] = {"constraints": {}, "rehydrated": {}, "elided": {}}
         last: dict[str, Any] | None = None
+        # Track a streak keyed by the input fingerprint so a repeated failure is
+        # counted for the SAME input only; a new fingerprint restarts the streak.
+        streak_fingerprint: str | None = None
+        streak_count = 0
         for entry in self._entries[1:]:
             if entry.get("type") == "compaction":
                 completed += 1
                 reason = str(entry.get("reason") or "manual")
                 breakdown[category(reason)] += 1
+                # A successful model attempt resets the failure streak.
+                consecutive_failures = 0
+                streak_fingerprint = None
+                streak_count = 0
                 strategy = entry.get("strategy")
                 strategy = strategy if isinstance(strategy, str) and strategy in COMPACTION_STRATEGIES else "legacy"
                 by_strategy[strategy] = by_strategy.get(strategy, 0) + 1
@@ -736,16 +1186,48 @@ class SessionManager:
                     "busy": entry.get("busy") is True,
                     "tokensBefore": _compaction_number(entry.get("tokensBefore")),
                     "availableTokens": _compaction_number(entry.get("availableTokens")),
+                    "tier": entry.get("tier") if isinstance(entry.get("tier"), str) else None,
+                    "elapsedMs": _compaction_number(entry.get("elapsedMs")),
                 }
             elif entry.get("type") == "compaction_failed":
                 failed += 1
-                failure = entry.get("failureReason")
-                failure = failure if failure in ("error", "empty", "no_model") else "other"
+                failure = _compaction_failure_key(entry)
                 failure_reasons[failure] = failure_reasons.get(failure, 0) + 1
+                # Skip/busy/latch/structural refusals are not paid model
+                # attempts, so they never extend the model-failure streak.
+                paid_attempt = failure not in _NON_MODEL_FAILURE_REASONS
+                fingerprint = entry.get("fingerprint")
+                if entry.get("fingerprint") is None:
+                    fingerprint = entry.get("failureReasonRaw") or entry.get("failureReason")
+                if paid_attempt:
+                    consecutive_failures += 1
+                    if isinstance(fingerprint, str) and fingerprint == streak_fingerprint:
+                        streak_count += 1
+                    else:
+                        streak_fingerprint = fingerprint if isinstance(fingerprint, str) else None
+                        streak_count = 1
+                last_failure = {
+                    "id": entry.get("id"), "timestamp": entry.get("timestamp"),
+                    "reason": str(entry.get("reason") or "other"),
+                    "failureReason": failure,
+                    "tier": entry.get("tier"),
+                    "tokensBefore": _compaction_number(entry.get("tokensBefore")),
+                    "tokensAfter": _compaction_number(entry.get("tokensAfter")),
+                    "availableTokens": _compaction_number(entry.get("availableTokens")),
+                    "elapsedMs": _compaction_number(entry.get("elapsedMs")),
+                    "countSource": entry.get("countSource") if isinstance(entry.get("countSource"), str) else None,
+                    "effectiveContextWindow": _compaction_number(entry.get("effectiveContextWindow")),
+                    "minOutputTokens": _compaction_number(entry.get("minOutputTokens")),
+                    "fingerprint": entry.get("fingerprint") if isinstance(entry.get("fingerprint"), str) else None,
+                    "consecutiveFailures": consecutive_failures,
+                    "sameInputFailureStreak": streak_count,
+                }
         return {
             "completed": completed, "skipped": skipped, "tokensBefore": tokens_before,
             "byReason": breakdown, "last": last, "failed": failed, "failureReasons": failure_reasons,
             "skipReasons": skip_reasons, "lastSkip": last_skip,
+            "lastFailure": last_failure, "consecutiveFailures": consecutive_failures,
+            "sameInputFailureStreak": streak_count,
             "byStrategy": by_strategy, "cache": self._provider_cache_summary(cache_entries),
             "avgDurationMs": sum(durations) / len(durations) if durations else None,
             "constraints": aggregates["constraints"], "rehydrated": aggregates["rehydrated"],
@@ -1070,9 +1552,11 @@ class SessionManager:
         if branch_from_id not in self._by_id:
             raise ValueError(f"Entry {branch_from_id} not found")
         self._leaf_id = branch_from_id
+        self._invalidate_context_cache()
 
     def reset_leaf(self) -> None:
         self._leaf_id = None
+        self._invalidate_context_cache()
 
     def branch_with_summary(
         self, branch_from_id: str | None, summary: str, details: Any = None, from_hook: bool = False
@@ -1084,13 +1568,17 @@ class SessionManager:
         return [self._public_entry(entry) for entry in self._get_branch(from_id)]
 
     def _get_branch(self, from_id: str | None = None) -> list[dict[str, Any]]:
+        # Walk leaf -> root appending, then reverse once.  ``insert(0, ...)``
+        # made this O(n^2), and ``build_session_context`` rebuilt the whole
+        # branch on every provider request, so long sessions thrashed.
         start = from_id if from_id is not None else self._leaf_id
         out: list[dict[str, Any]] = []
         cur = self._by_id.get(start) if start else None
         while cur:
-            out.insert(0, cur)
+            out.append(cur)
             pid = cur.get("parentId")
             cur = self._by_id.get(pid) if pid else None
+        out.reverse()
         return out
 
     _MESSAGE_ENTRY_TYPES = {"message", "custom_message", "branch_summary"}
@@ -1113,7 +1601,28 @@ class SessionManager:
                 roots.append(nodes[e["id"]])
         return roots
 
+    def _context_cache_signature(self, raw_messages: bool) -> tuple[Any, ...]:
+        # Cheap, allocation-free identity of everything ``build_session_context``
+        # depends on: the active leaf/branch and the number of appended entries.
+        return (self._leaf_id, len(self._entries), bool(raw_messages))
+
     def build_session_context(self, *, raw_messages: bool = False) -> dict[str, Any]:
+        if not raw_messages:
+            key = self._context_cache_signature(raw_messages)
+            if self._context_cache is not None and self._context_cache_key == key:
+                self._context_cache_hits += 1
+                return deepcopy(self._context_cache)
+            self._context_cache_misses += 1
+            built = self._build_session_context_uncached(raw_messages=raw_messages)
+            self._context_cache = deepcopy(built)
+            self._context_cache_key = key
+            return built
+        return self._build_session_context_uncached(raw_messages=raw_messages)
+
+    def get_context_cache_stats(self) -> dict[str, int]:
+        return {"hits": self._context_cache_hits, "misses": self._context_cache_misses}
+
+    def _build_session_context_uncached(self, *, raw_messages: bool = False) -> dict[str, Any]:
         path = self._get_branch()
         messages: list[dict[str, Any]] = []
         thinking_level = "off"
@@ -1411,6 +1920,15 @@ class SessionManager:
             if not evidence.is_file() or evidence.parent != directory:
                 raise ValueError("Invalid session evidence sidecar")
             evidence.unlink()
+        evidence_dir = candidate.with_suffix(candidate.suffix + ".evidence.d")
+        if evidence_dir.exists():
+            info = evidence_dir.stat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+                raise ValueError("Invalid session evidence directory")
+            if not shutil.rmtree.avoids_symlink_attacks:
+                raise ValueError("Safe evidence deletion unavailable")
+            shutil.rmtree(evidence_dir)
         history.unlink(missing_ok=True)
         runs.unlink(missing_ok=True)
+        candidate.with_suffix(candidate.suffix + ".snapshot").unlink(missing_ok=True)
         candidate.unlink()

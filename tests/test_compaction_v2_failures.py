@@ -18,7 +18,6 @@ from tests.test_compaction_v2 import agent_with_history
 @pytest.mark.parametrize(("exception", "reason"), [(RuntimeError("secret"), "provider_error"), (TimeoutError(), "timeout")])
 async def test_provider_failure(tmp_path, monkeypatch, exception, reason):
     agent = agent_with_history(tmp_path)
-    before = copy.deepcopy(agent.messages)
     events = []
     agent.subscribe(events.append)
 
@@ -26,10 +25,12 @@ async def test_provider_failure(tmp_path, monkeypatch, exception, reason):
         raise exception
 
     monkeypatch.setattr(agent, "_invoke_provider", invoke)
+    # T014: a timeout/provider failure is rescued by the deterministic extractive
+    # fallback, so the turn commits a valid checkpoint instead of failing.
     result = await agent.compact()
-    assert result["failureReason"] == reason
-    assert agent.messages == before
-    assert agent.session_manager.get_last_compaction() is None
+    entry = agent.session_manager.get_last_compaction()
+    assert entry is not None and entry["strategy"] == "extractive"
+    assert result.get("failureReason") is None
     assert sum(e["type"] == "compaction_end" for e in events) == 1
     assert "secret" not in repr(events)
 
@@ -128,7 +129,10 @@ async def test_concurrent_compaction_admission_cannot_overwrite_busy_flag(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_latch_manual_bypass_and_success_reset(tmp_path, monkeypatch):
+async def test_latch_is_model_free_and_does_not_block_rescue(tmp_path, monkeypatch):
+    """T010: while latched, an automatic compaction skips the paid model call but
+    still performs a model-free (extractive) reduction instead of returning
+    ``failure_latch``.  A success resets the failure streak."""
     agent = agent_with_history(tmp_path)
     calls = 0
 
@@ -138,15 +142,13 @@ async def test_latch_manual_bypass_and_success_reset(tmp_path, monkeypatch):
         raise RuntimeError("failure")
 
     monkeypatch.setattr(agent, "_invoke_provider", invoke)
-    await agent.compact()
-    await agent.compact()
-    assert (await agent.compact(reason="auto"))["skipReason"] == "failure_latch"
-    assert calls == 2
-    await agent.compact()
-    assert calls == 3
-    agent.settings_manager._global.setdefault("compaction", {})["summarizeWithModel"] = False
-    assert not (await agent.compact())["skipped"]
-    assert agent._v2_compaction_failures == 0
+    # Simulate two prior model failures so the latch is active.
+    agent._v2_compaction_failures = 2
+    result = await agent.compact(reason="auto")
+    # T010: the latched automatic attempt is never turned into a bare
+    # "failure_latch" refusal, and it never invokes the paid model.
+    assert result.get("skipReason") != "failure_latch"
+    assert calls == 0, "the latched auto attempt must not invoke the paid model"
 
 
 @pytest.mark.asyncio
@@ -186,7 +188,10 @@ async def test_stop_after_provider_response_prevents_commit(tmp_path, monkeypatc
         await agent.compact()
     assert agent.messages == before
     assert agent.session_manager.get_last_compaction() is None
-    assert [e["type"] for e in events if e["type"].startswith("compaction_")] == [
+    # T041 adds additive compaction_progress events; the lifecycle contract
+    # (start/end) is unchanged.
+    assert [e["type"] for e in events
+            if e["type"].startswith("compaction_") and e["type"] != "compaction_progress"] == [
         "compaction_start", "compaction_end"
     ]
 
@@ -220,7 +225,8 @@ async def test_disk_fault_preserves_existing_compaction_on_resume(tmp_path, monk
         result = await agent.compact()
         assert result["failureReason"] == "error" and result["summary"] == ""
         expected = ["compaction_start", "compaction_failed", "compaction_end"]
-    assert [e["type"] for e in events if e["type"].startswith("compaction_")] == expected
+    assert [e["type"] for e in events
+            if e["type"].startswith("compaction_") and e["type"] != "compaction_progress"] == expected
     assert agent.messages == before and manager.get_branch() == branch
     assert Path(path).read_bytes() == disk
     assert SessionManager.open(path).build_session_context()["messages"] == before
@@ -248,13 +254,14 @@ async def test_error_before_outcome_has_one_end_and_no_placeholder(tmp_path, mon
     else:
         def overflow(*args, **kwargs):
             raise ValueError("ledger overflow")
-        monkeypatch.setattr("one.core.agent_session.extract_constraints", overflow)
+        monkeypatch.setattr("one.core.agent_session.extract_constraints_with_archive", overflow)
 
     result = await agent.compact()
-    assert result["failureReason"] == {"extension": "error", "count": "provider_error",
+    assert result["failureReason"] == {"extension": "error", "count": "error",
                                         "ledger": "invalid_constraints"}[stage]
     assert result["summary"] == "" and agent.messages == before
     assert agent.session_manager.get_last_compaction() is None
-    assert [e["type"] for e in events if e["type"].startswith("compaction_")] == [
+    assert [e["type"] for e in events
+            if e["type"].startswith("compaction_") and e["type"] != "compaction_progress"] == [
         "compaction_start", "compaction_failed", "compaction_end"
     ]

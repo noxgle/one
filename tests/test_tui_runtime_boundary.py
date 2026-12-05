@@ -138,13 +138,15 @@ def test_model_context_refresh_replaces_usage_without_discarding_cached_stats() 
     })
     host = object.__new__(TuiRuntimeHost)
     host._session = lambda: session
-    host._sidebar_expensive = {"usage": {"tokens": 200, "contextWindow": 100, "percent": 200.0}, "stats": {"tokens": {"total": 42}}}
+    host._sidebar_expensive = {"usage": {"tokens": 200, "contextWindow": 100, "percent": 200.0},
+                               "stats": {"tokens": {"total": 42}}, "health": {"sessionBytes": 7}}
 
     host._refresh_sidebar_context()
 
     assert host._sidebar_expensive == {
         "usage": {"tokens": 200, "contextWindow": 1_000, "percent": 20.0},
         "stats": {"tokens": {"total": 42}},
+        "health": {"sessionBytes": 7},
     }
 
 
@@ -2512,3 +2514,99 @@ async def test_detached_handoff_facade_owner_loop_and_stale_epoch(tmp_path):
             assert view.epoch == 1
     finally:
         await facade.close()
+
+
+@pytest.mark.asyncio
+async def test_facade_forwards_bounded_compaction_progress(tmp_path) -> None:
+    """T041: compaction_progress forwards only phase/tier/elapsed/attempt."""
+    from one.core.agent_runtime_facade import _event_projection
+    from tests.support.tui import _mk_app_session
+
+    session = _mk_app_session(tmp_path)
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    events = []
+    host.subscribe(events.append)
+    host._schedule_sidebar_refresh = lambda epoch: None
+    session._emit({
+        "type": "compaction_progress", "reason": "auto_preflight", "phase": "summarizing",
+        "tier": "L2", "elapsedMs": 42, "attempt": 1,
+        # Anything below must NOT cross the boundary.
+        "summary": "secret prompt text", "prompt": "raw", "raw": "x",
+    })
+    assert events, "progress event must be forwarded"
+    # The facade boundary (not the raw session subscription) performs the
+    # allowlist projection; verify it drops prompt/summary/raw content.
+    dto = _event_projection({"type": "compaction_progress", "reason": "auto_preflight",
+                             "phase": "summarizing", "tier": "L2", "elapsedMs": 42,
+                             "attempt": 1,
+                             # Anything below must NOT cross the boundary.
+                             "summary": "secret prompt text", "prompt": "raw", "raw": "x",
+                             "thinking": "hidden"})
+    assert dto["type"] == "compaction_progress"
+    assert dto["phase"] == "summarizing"
+    assert dto["elapsedMs"] == 42
+    assert dto["tier"] == "L2"
+    assert dto["attempt"] == 1
+    assert "summary" not in dto
+    assert "prompt" not in dto
+    assert "raw" not in dto
+    assert "thinking" not in dto
+    # The host still forwards the live event so the UI can render the phase.
+    assert any(e.get("type") == "compaction_progress" for e in events)
+
+
+@pytest.mark.asyncio
+async def test_sidebar_context_health_is_bounded(tmp_path) -> None:
+    """T043: the sidebar exposes real, content-free context-health metrics."""
+    from tests.support.tui import _mk_app_session
+
+    session = _mk_app_session(tmp_path)
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    sidebar = host._sidebar()
+    for key in (
+        "ledgerUsage", "ledgerCap", "ledgerPercent", "evidenceUsageBytes",
+        "evidencePercent", "sessionBytes", "avgGrowthTokensPerTurn",
+        "consecutiveFailures", "lastFailure", "lastTier", "healthWarnings",
+    ):
+        assert key in sidebar, key
+    assert isinstance(sidebar["sessionBytes"], int)
+    assert isinstance(sidebar["consecutiveFailures"], int)
+    # No raw paths or message content leaked into the health fields.
+    assert "/" not in str(sidebar["healthWarnings"])
+
+
+@pytest.mark.asyncio
+async def test_sidebar_context_health_reports_real_values(tmp_path) -> None:
+    """T043: the host health panel reports live values, not the all-empty fallback.
+
+    Regression for ``_context_health`` calling the non-existent
+    ``AgentSession.get_compaction_stats`` (swallowed by a broad except), which
+    blanked ``sessionBytes`` for a persistent session.
+    """
+    from one.core.agent_session import AgentSession
+    from one.core.auth_storage import AuthStorage
+    from one.core.model_registry import ModelRegistry
+    from one.core.session_manager import SessionManager
+    from one.core.settings_manager import SettingsManager
+    from one.core.types import ModelInfo
+    from tests.test_compaction import _Loader
+
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent = AgentSession(manager, SettingsManager.in_memory(), registry, _Loader(),
+                         ModelInfo("openai", "health", context_window=16000), "medium")
+    manager.append_message({"role": "user", "content": "hello world"})
+    host = TuiRuntimeHost(SimpleNamespace(session=agent), None)
+    # Health is computed on the expensive refresh path (never the 10 Hz paint).
+    host._refresh_sidebar_expensive()
+    sidebar = host._sidebar()
+    # A persistent session writes its JSONL on append, so the real byte count is
+    # non-zero (the old broken path always reported 0).
+    assert sidebar["sessionBytes"] > 0
+    assert sidebar["ledgerCap"] == 2000
+    assert isinstance(sidebar["consecutiveFailures"], int)
+    # Before the first refresh the sidebar still carries zeroed default keys.
+    pristine = TuiRuntimeHost(SimpleNamespace(session=agent), None)
+    assert pristine._sidebar()["sessionBytes"] == 0

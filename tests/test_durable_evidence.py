@@ -276,4 +276,6 @@ def test_first_evidence_write_is_atomic_then_later_records_append(tmp_path: Path
     monkeypatch.setattr("one.core.session_manager.append_private_text", append)
     assert manager.append_evidence({"id": "first"}) == ("first", None)
     assert manager.append_evidence({"id": "second"}) == ("second", None)
-    assert calls == ["atomic", "append"]
+    # T031: the first record atomically creates segment 0, the second appends;
+    # each write also atomically updates the manifest.
+    assert calls == ["atomic", "atomic", "append", "atomic"]
