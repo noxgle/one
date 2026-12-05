@@ -637,7 +637,8 @@ Compaction maintains a rolling summary plus recent messages:
 
 ## 20. Future directions
 
-See `TODO.md` for the complete roadmap. Active work includes:
+Active work is tracked in [issues](https://github.com/noxgle/one/issues) and pull
+requests. Directions include:
 - Normalized provider-native tool call adapter layer.
 - Windows shell support and CI.
 - Prompt-cache performance optimization (partially complete).

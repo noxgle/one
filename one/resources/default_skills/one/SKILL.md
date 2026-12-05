@@ -400,7 +400,6 @@ after publication are separate from the offline tests.
 - **GitHub:** https://github.com/noxgle/one
 - **PyPI:** https://pypi.org/project/one-agent/
 - **CHANGELOG:** https://github.com/noxgle/one/blob/main/CHANGELOG.md
-- **TODO:** https://github.com/noxgle/one/blob/main/TODO.md
 
 ### Detailed guides
 

@@ -12,8 +12,8 @@ These rules apply to issues, pull requests, and the agents that help prepare the
    [pull requests](https://github.com/noxgle/one/pulls), including closed threads. Add new evidence to an existing
    thread when it covers your problem.
 2. Read [AGENTS.md](AGENTS.md) and the documentation for the component you want to change. Canonical docs live in
-   [`website/src/content/docs/`](website/src/content/docs/); `docs/*.md` are compatibility pointers. `TODO.md` lists
-   open work and `CHANGELOG.md` lists shipped behavior.
+   [`website/src/content/docs/`](website/src/content/docs/); `docs/*.md` are compatibility pointers. `CHANGELOG.md` lists
+   shipped behavior.
 3. Get maintainer agreement on scope **before** substantial features, refactors, architecture changes, event-contract
    changes, preset or capability-policy changes, new defaults, or dependency changes. Describe the user problem, the
    proposed behavior, and the tradeoffs in an issue first. Agreement on scope does not guarantee a merge. Focused bug
