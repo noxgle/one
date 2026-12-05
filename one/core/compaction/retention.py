@@ -9,7 +9,7 @@ and keeps the active plan separately; do not duplicate it in the retained tail.
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
@@ -170,3 +170,84 @@ def plan_retention(
         if candidate > 0 and suffix[candidate] * 100 <= recent_tokens * 115 and suffix[candidate] <= available_tokens:
             start = candidate
     return RetentionPlan(start, suffix[start], "ok" if start else "no_safe_reduction")
+
+
+@dataclass(frozen=True)
+class TruncationPlan:
+    """A projection-only reduction that preserves atomic structures, or a blocker."""
+
+    keep_start: int
+    tokens_kept: int
+    reason: Literal["ok", "impossible"]
+    blocked_index: int | None = None
+    blocked_reason: str | None = None
+
+
+def force_truncate(
+    messages: Sequence[Mapping[str, Any]],
+    estimate_tokens: Callable[[Mapping[str, Any]], int],
+    *,
+    input_budget: int,
+    min_output_tokens: int,
+    serialize_tokens: Callable[[Sequence[Mapping[str, Any]]], int],
+    preserve_from: int = 0,
+) -> TruncationPlan:
+    """Projection-only last-resort reduction keeping a newest, replay-safe suffix.
+
+    The planner never mutates ``messages``.  The pinned prefix
+    (``messages[:preserve_from]``: system prompt, active constraints, plan) and
+    the mandatory tail (from the latest real user message to the end) are never
+    dropped.  The only safe reduction is dropping messages between the pinned
+    prefix and the mandatory boundary, so ``keep_start`` is the mandatory
+    boundary snapped through ``native_replay_keep_start`` so a persisted native
+    call/result pair is never cut in half.
+
+    If the pinned prefix plus that mandatory tail cannot fit ``input_budget``
+    while leaving ``min_output_tokens`` of output room, no safe reduction exists:
+    the plan returns ``impossible`` with the offending index and a stable reason
+    instead of truncating silently.
+    """
+    if input_budget < 0 or min_output_tokens < 0:
+        raise ValueError("truncation limits must be nonnegative")
+    total = len(messages)
+    if not 0 <= preserve_from <= total:
+        raise ValueError("preserve_from is out of range")
+    if total == 0:
+        return TruncationPlan(0, 0, "impossible", None, "empty_history")
+    limit = max(0, input_budget - min_output_tokens)
+    prefix_cost = serialize_tokens(list(messages[:preserve_from])) if preserve_from else 0
+    if prefix_cost > limit:
+        return TruncationPlan(total, prefix_cost, "impossible", None, "pinned_prefix_exceeds_budget")
+
+    def safe(start: int) -> int:
+        while True:
+            adjusted = native_replay_keep_start(list(messages), start)
+            if adjusted == start:
+                return start
+            start = adjusted
+
+    user_boundaries = [i for i, m in enumerate(messages) if m.get("role") == "user" and not m.get("customType")]
+    mandatory = safe(user_boundaries[-1] if user_boundaries else total - 1)
+    if mandatory < preserve_from:
+        mandatory = preserve_from
+    # The mandatory tail is the newest safe suffix.  It may already fit, in
+    # which case no reduction is needed; otherwise move the boundary forward
+    # (dropping the oldest kept messages) while preserving atomic pairs until a
+    # suffix fits, or the boundary reaches the single newest atomic message.
+    cost = prefix_cost + serialize_tokens(list(messages[mandatory:]))
+    if cost <= limit:
+        return TruncationPlan(mandatory, cost, "ok")
+
+    start = mandatory
+    while start < total - 1:
+        nxt = safe(start + 1)
+        if nxt <= start:
+            nxt = start + 1  # a native pair pulled it back; force progress
+        start = nxt
+        cost = prefix_cost + serialize_tokens(list(messages[start:]))
+        if cost <= limit:
+            return TruncationPlan(start, cost, "ok")
+
+    # Even the single newest atomic message does not fit alongside the pins.
+    cost = prefix_cost + serialize_tokens(list(messages[start:]))
+    return TruncationPlan(total, cost, "impossible", start, "atomic_tail_exceeds_budget")

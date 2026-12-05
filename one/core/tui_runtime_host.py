@@ -295,6 +295,14 @@ class TuiRuntimeHost:
         self._off_session: Any = None
         self._off_monitor: Any = None
         self._sidebar_expensive: dict[str, Any] | None = None
+        # T043: zeroed health defaults so the sidebar always carries the keys,
+        # even before the first expensive refresh runs.
+        self._context_health_default: dict[str, Any] = {
+            "ledgerUsage": None, "ledgerCap": None, "ledgerPercent": None,
+            "evidenceUsageBytes": 0, "evidencePercent": None, "sessionBytes": 0,
+            "avgGrowthTokensPerTurn": None, "consecutiveFailures": 0,
+            "lastFailure": None, "lastTier": None, "healthWarnings": [],
+        }
         self._sidebar_refresh_task: asyncio.Task[None] | None = None
         self._sidebar_refresh_epoch = 0
         self._sidebar_refresh_dirty = False
@@ -604,9 +612,13 @@ class TuiRuntimeHost:
 
     def _refresh_sidebar_expensive(self) -> None:
         session = self._session()
+        stats = session.get_session_stats() or {}
         self._sidebar_expensive = {
             "usage": session.get_context_usage() or {},
-            "stats": session.get_session_stats() or {},
+            "stats": stats,
+            # Health walks compaction stats (and storage size); compute it only
+            # on this refresh path so the 10 Hz sidebar paint never touches it.
+            "health": self._context_health(session, stats),
         }
 
     def _refresh_sidebar_context(self) -> None:
@@ -615,6 +627,7 @@ class TuiRuntimeHost:
         self._sidebar_expensive = {
             "usage": self._session().get_context_usage() or {},
             "stats": cache.get("stats", {}),
+            "health": cache.get("health", {}),
         }
 
     def _sidebar(self) -> dict[str, Any]:
@@ -704,6 +717,103 @@ class TuiRuntimeHost:
             "plan": safe_plan_items,
             "planText": _bounded_snapshot_text(plan) if isinstance(plan, str) else "",
             "planPresent": plan is not None,
+            **(cache.get("health") if isinstance(cache, dict) and cache.get("health")
+               else getattr(self, "_context_health_default", {})),
+        }
+
+    def _context_health(self, session: Any, stats: dict[str, Any] | None = None) -> dict[str, Any]:
+        """T043: bounded, content-free context-health metrics for the sidebar.
+
+        Values come from real session/compaction stats; never file contents or
+        absolute paths beyond what the sidebar already exposes.
+        """
+        empty = {
+            "ledgerUsage": None, "ledgerCap": None, "ledgerPercent": None,
+            "evidenceUsageBytes": 0, "evidencePercent": None,
+            "sessionBytes": 0, "avgGrowthTokensPerTurn": None,
+            "consecutiveFailures": 0, "lastFailure": None, "lastTier": None,
+            "healthWarnings": [],
+        }
+        if stats is None:
+            try:
+                stats = session.get_session_stats() or {}
+            except (AttributeError, TypeError, ValueError):
+                return empty
+        try:
+            # Compaction stats live on the SessionManager; AgentSession has no
+            # ``get_compaction_stats`` of its own (calling it raised AttributeError
+            # and silently blanked the whole health panel).
+            compaction = session.session_manager.get_compaction_stats() or {}
+        except (AttributeError, TypeError, ValueError):
+            return empty
+        try:
+            constraints_cfg = session.settings_manager.get_compaction_constraints()
+            ledger_cap = int(constraints_cfg.get("maxTokens") or 0) or None
+        except Exception:
+            ledger_cap = None
+        # Ledger usage: prefer the live ledger tokens if the session exposes it,
+        # else fall back to the last committed preserved-constraint count.
+        ledger_usage = None
+        try:
+            token_fn = getattr(session, "_constraint_ledger_tokens", None)
+            if callable(token_fn):
+                measured = token_fn()
+                if isinstance(measured, int) and not isinstance(measured, bool):
+                    ledger_usage = measured
+        except Exception:
+            ledger_usage = None
+        ledger_percent = (
+            (ledger_usage / ledger_cap) * 100 if ledger_usage is not None and ledger_cap else None
+        )
+        # Evidence + session byte usage: computed lazily and bounded.
+        evidence_bytes = 0
+        session_bytes = 0
+        try:
+            usage = getattr(session.session_manager, "storage_usage", None)
+            if callable(usage):
+                measured = usage() or {}
+                evidence_bytes = int(measured.get("evidenceBytes") or 0)
+                session_bytes = int(measured.get("sessionBytes") or 0)
+            else:
+                session_file = getattr(session.session_manager, "session_file", "") or ""
+                if session_file:
+                    from pathlib import Path as _P
+                    session_bytes = _P(session_file).stat().st_size if _P(session_file).exists() else 0
+        except Exception:
+            pass
+        from one.core.session_manager import EVIDENCE_MAX_TOTAL_BYTES
+        evidence_percent = (evidence_bytes / EVIDENCE_MAX_TOTAL_BYTES) * 100 if EVIDENCE_MAX_TOTAL_BYTES else None
+        avg_growth = stats.get("avgGrowthTokensPerTurn")
+        last_failure = compaction.get("lastFailure")
+        last_tier = None
+        if isinstance(last_failure, dict):
+            last_tier = last_failure.get("tier")
+        # Prefer the latest completed tier when there is no recent failure.
+        if not last_tier:
+            last_comp = compaction.get("last")
+            if isinstance(last_comp, dict):
+                last_tier = last_comp.get("tier")
+        warnings: list[str] = []
+        if ledger_percent is not None and ledger_percent >= 70:
+            warnings.append(f"ledger {ledger_percent:.0f}%")
+        if evidence_percent is not None and evidence_percent >= 70:
+            warnings.append(f"evidence {evidence_percent:.0f}%")
+        return {
+            "ledgerUsage": ledger_usage,
+            "ledgerCap": ledger_cap,
+            "ledgerPercent": ledger_percent,
+            "evidenceUsageBytes": evidence_bytes,
+            "evidencePercent": evidence_percent,
+            "sessionBytes": session_bytes,
+            "avgGrowthTokensPerTurn": avg_growth if isinstance(avg_growth, (int, float)) and not isinstance(avg_growth, bool) else None,
+            "consecutiveFailures": int(compaction.get("consecutiveFailures") or 0),
+            "lastFailure": (
+                {"failureReason": _bounded_snapshot_text(last_failure.get("failureReason"))[:48],
+                 "tier": last_failure.get("tier")}
+                if isinstance(last_failure, dict) else None
+            ),
+            "lastTier": last_tier if isinstance(last_tier, str) else None,
+            "healthWarnings": warnings,
         }
 
     def _monitor_projection(self) -> dict[str, Any]:

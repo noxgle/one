@@ -37,8 +37,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "cacheAware": True,
         "buffer": {"percent": 15, "minTokens": 16000},
         "summary": {"schema": "v2", "maxOutputTokens": 4000, "toolOutputs": "clipped", "clipChars": 2000, "retryOnInvalid": 1},
-        "constraints": {"enabled": True, "maxTokens": 2000},
+        "constraints": {"enabled": True, "maxTokens": 2000, "overflowPolicy": "archive"},
         "failure": {"mode": "keep_history", "latchAfter": 2},
+        "send": {"minOutputTokens": "auto"},
         "elideToolResults": True,
         "native": {"chatgpt": "auto", "anthropic": "off"},
         "rehydrate": {"enabled": False, "maxFiles": 5, "maxTokens": 12000},
@@ -49,6 +50,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "recentTokens": 8192,
         "minResultTokens": 2048,
         "marker": "Stale tool output pruned from active context. Re-run the tool if details are required.",
+    },
+    # T031: segmented evidence sidecar retention.  Only unpinned segments expire.
+    "evidence": {
+        "maxSegments": 32,
+        "retentionDays": 30,
     },
     # A normal enabled retry mode has a finite, useful default.  An explicitly
     # configured zero remains meaningful: it disables generic retries.
@@ -434,7 +440,7 @@ class SettingsManager:
         boolean(settings, "cacheAware", True)
         boolean(settings, "elideToolResults", True)
         choice(settings, "strategy", "auto", ("auto", "local_cache_aware", "local_separate", "extractive", "native_openai"))
-        for key in ("buffer", "summary", "constraints", "failure", "native", "rehydrate", "precompute"):
+        for key in ("buffer", "summary", "constraints", "failure", "send", "native", "rehydrate", "precompute"):
             if not isinstance(settings.get(key), dict):
                 settings[key] = deepcopy(defaults[key])
 
@@ -450,9 +456,14 @@ class SettingsManager:
         constraints = settings["constraints"]
         boolean(constraints, "enabled", True)
         integer(constraints, "maxTokens", 2000, 1)
+        choice(constraints, "overflowPolicy", "archive", ("archive", "fail"))
         failure = settings["failure"]
         choice(failure, "mode", "keep_history", ("keep_history",))
         integer(failure, "latchAfter", 2, 1)
+        send = settings["send"]
+        value = send.get("minOutputTokens")
+        if value != "auto" and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+            send["minOutputTokens"] = "auto"
         native = settings["native"]
         choice(native, "chatgpt", "auto", ("auto", "off"))
         choice(native, "anthropic", "off", ("auto", "off"))
@@ -487,6 +498,16 @@ class SettingsManager:
 
     def get_compaction_failure(self) -> dict[str, Any]:
         return self.get_compaction_settings()["failure"]
+
+    def get_compaction_min_output_tokens(self) -> int | None:
+        """Return the configured minimum output reservation, or ``None`` for auto.
+
+        An explicit positive ``compaction.send.minOutputTokens`` is honored; any
+        other value (including the default ``"auto"``) returns ``None`` so the
+        caller derives a per-model minimum from the observed output cap.
+        """
+        value = self.get_compaction_settings()["send"].get("minOutputTokens")
+        return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
 
     def get_compaction_native(self) -> dict[str, Any]:
         return self.get_compaction_settings()["native"]

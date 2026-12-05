@@ -167,7 +167,8 @@ case "$suite" in
             tests/test_compaction_prefix_reuse.py tests/test_compaction_projection_cache.py \
             tests/test_compaction_rehydrate.py tests/test_compaction_rehydrate_session.py \
             tests/test_compaction_retention.py tests/test_compaction_summary.py \
-            tests/test_compaction_v2.py tests/test_compaction_v2_failures.py "$@"
+            tests/test_compaction_v2.py tests/test_compaction_v2_failures.py \
+            tests/test_compaction_soak.py "$@"
         ;;
     runs)
         set -- tests/test_run_budget.py tests/test_run_budget_runtime.py tests/test_run_cancellation.py \

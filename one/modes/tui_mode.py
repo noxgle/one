@@ -459,6 +459,72 @@ except Exception:  # pragma: no cover
     TEXTUAL_AVAILABLE = False
 
 
+def _build_context_health(session: Any, stats: dict[str, Any]) -> dict[str, Any]:
+    """T043: bounded context-health metrics for a direct session (no host)."""
+    empty = {
+        "ledgerUsage": None, "ledgerCap": None, "ledgerPercent": None,
+        "evidenceUsageBytes": 0, "evidencePercent": None, "sessionBytes": 0,
+        "avgGrowthTokensPerTurn": None, "consecutiveFailures": 0,
+        "lastFailure": None, "lastTier": None, "healthWarnings": [],
+    }
+    try:
+        compaction = session.session_manager.get_compaction_stats() or {}
+    except Exception:
+        compaction = {}
+    try:
+        ledger_cap = int(session.settings_manager.get_compaction_constraints().get("maxTokens") or 0) or None
+    except Exception:
+        ledger_cap = None
+    ledger_usage = None
+    try:
+        token_fn = getattr(session, "_constraint_ledger_tokens", None)
+        if callable(token_fn):
+            measured = token_fn()
+            if isinstance(measured, int) and not isinstance(measured, bool):
+                ledger_usage = measured
+    except Exception:
+        ledger_usage = None
+    ledger_percent = (ledger_usage / ledger_cap) * 100 if ledger_usage is not None and ledger_cap else None
+    evidence_bytes = 0
+    session_bytes = 0
+    try:
+        usage = getattr(session.session_manager, "storage_usage", None)
+        if callable(usage):
+            measured = usage() or {}
+            evidence_bytes = int(measured.get("evidenceBytes") or 0)
+            session_bytes = int(measured.get("sessionBytes") or 0)
+    except Exception:
+        pass
+    from one.core.session_manager import EVIDENCE_MAX_TOTAL_BYTES
+    evidence_percent = (evidence_bytes / EVIDENCE_MAX_TOTAL_BYTES) * 100 if EVIDENCE_MAX_TOTAL_BYTES else None
+    last_failure = compaction.get("lastFailure")
+    last_tier = last_failure.get("tier") if isinstance(last_failure, dict) else None
+    if not last_tier:
+        last_comp = compaction.get("last")
+        if isinstance(last_comp, dict):
+            last_tier = last_comp.get("tier")
+    warnings: list[str] = []
+    if ledger_percent is not None and ledger_percent >= 70:
+        warnings.append(f"ledger {ledger_percent:.0f}%")
+    if evidence_percent is not None and evidence_percent >= 70:
+        warnings.append(f"evidence {evidence_percent:.0f}%")
+    growth = stats.get("avgGrowthTokensPerTurn")
+    return {
+        "ledgerUsage": ledger_usage, "ledgerCap": ledger_cap, "ledgerPercent": ledger_percent,
+        "evidenceUsageBytes": evidence_bytes, "evidencePercent": evidence_percent,
+        "sessionBytes": session_bytes,
+        "avgGrowthTokensPerTurn": growth if isinstance(growth, (int, float)) and not isinstance(growth, bool) else None,
+        "consecutiveFailures": int(compaction.get("consecutiveFailures") or 0),
+        "lastFailure": (
+            {"failureReason": sanitize_display_text(str(last_failure.get("failureReason") or ""))[:48],
+             "tier": last_failure.get("tier")}
+            if isinstance(last_failure, dict) else None
+        ),
+        "lastTier": last_tier if isinstance(last_tier, str) else None,
+        "healthWarnings": warnings,
+    }
+
+
 def build_sidebar_snapshot(
     session: Any,
     retry_state: str = "idle",
@@ -555,6 +621,8 @@ def build_sidebar_snapshot(
             auto_retry = bool(auto_retry)
         retry_display = "on" if auto_retry else "off"
 
+    # T043: context-health metrics for the direct (non-view) session path.
+    health = _build_context_health(session, stats)
     return {
         "model": f"{session.model.provider}/{session.model.id}" if session.model else "none",
         "thinking": getattr(session, "thinking_level", "medium"),
@@ -598,6 +666,7 @@ def build_sidebar_snapshot(
         "tokenCacheWrite": int(tokens.get("cacheWrite") or 0),
         "tokenTotal": int(tokens.get("total") or 0),
         "cost": float(stats.get("cost") or 0.0),
+        **health,
         "subagentsHardDisabled": bool(getattr(session, "subagents_hard_disabled", False)),
         "subagents": not bool(getattr(session, "subagents_hard_disabled", False))
         and bool(getattr(getattr(session, "settings_manager", None), "get_subagents_enabled", lambda: True)()),
@@ -796,6 +865,69 @@ TUI_SHORTCUTS: tuple[tuple[str, str], ...] = (
 def format_tui_shortcuts() -> str:
     """Render the current application shortcuts for the sidebar and overlay."""
     return "\n".join(f"{key} {description}" for key, description in TUI_SHORTCUTS)
+
+
+# T040: precise, user-facing text for each compaction skip/failure reason.
+_COMPACTION_REASON_TEXT: dict[str, str] = {
+    "no_safe_reduction": "there is no safe reduction for the current history",
+    "oversized_exchange": "the latest exchange alone exceeds the input budget",
+    "invalid_constraints": "the constraint ledger cannot fit the limit",
+    "invalid_fallback": "the fallback summary was invalid",
+    "failure_latch": "a previous compaction failure is latched; retry after history changes",
+    "busy": "the session is busy",
+    "already_sendable": "the request already fits the context window",
+    "impossible": "the request cannot be reduced within the context window",
+    "truncated": "the provider view was truncated to fit (history preserved)",
+    "atomic_tail_exceeds_budget": "the newest message alone exceeds the window",
+    "pinned_prefix_exceeds_budget": "the pinned prefix alone exceeds the window",
+    "backoff": "a recent failure is backing off; retry shortly",
+    # Failure reasons (compaction_failed):
+    "error": "the summarizer hit an unexpected error",
+    "empty": "the summarizer returned an empty summary",
+    "no_model": "no model is available to summarize",
+    "oversize": "the summarization request was too large",
+    "timeout": "the summarizer timed out",
+    "provider_error": "the provider rejected the summarization request",
+    "storage_error": "the compaction result could not be persisted",
+    "other": "compaction could not complete",
+}
+
+# Reasons that are structurally benign: the request still fits or nothing can be
+# done, so they are informational no-ops, never warnings.
+_COMPACTION_NOOP_REASONS = frozenset({
+    "already_sendable", "busy", "failure_latch", "no_safe_reduction",
+    "oversized_exchange", "atomic_tail_exceeds_budget", "pinned_prefix_exceeds_budget",
+})
+
+# T041: short labels for the emitted compaction phases.
+_COMPACTION_PHASE_LABELS: dict[str, str] = {
+    "planning": "planning",
+    "pruning": "pruning",
+    "summarizing": "summarizing",
+    "validating": "validating",
+    "rehydrating": "rehydrating",
+    "truncating": "truncating",
+    "committing": "committing",
+}
+
+
+def _compaction_reason_text(result: dict[str, Any]) -> str:
+    """Return the precise human-readable reason for a compaction outcome."""
+    if result.get("busy"):
+        return _COMPACTION_REASON_TEXT["busy"]
+    reason = result.get("skipReason") or result.get("failureReason")
+    if isinstance(reason, str) and reason in _COMPACTION_REASON_TEXT:
+        return _COMPACTION_REASON_TEXT[reason]
+    if result.get("skipped"):
+        return "the history is already within the configured limit"
+    return "compaction could not complete"
+
+
+def _is_benign_skip(result: dict[str, Any]) -> bool:
+    reason = result.get("skipReason")
+    if result.get("busy"):
+        return True
+    return isinstance(reason, str) and reason in _COMPACTION_NOOP_REASONS
 
 
 def evaluate_waiting(
@@ -2776,6 +2908,10 @@ if TEXTUAL_AVAILABLE:
             # before the tool block appears at tool_call_start.
             self._tool_progress_tool = ""
             self._tool_progress_chars = 0
+            # T041: current compaction phase label (content-free) for the
+            # waiting footer; cleared on compaction_end.
+            self._compaction_phase: str = ""
+            self._compaction_phase_started: float = 0.0
             self._thinking_label_shown = False
             self._thinking_buffer: str = ""
             self._thinking_line_idx: int | None = None
@@ -4915,6 +5051,42 @@ if TEXTUAL_AVAILABLE:
                 pass
             self._thinking_active = False
 
+        def _is_compacting_or_pending(self) -> bool:
+            """True while a compaction is actually running (phase status valid)."""
+            if isinstance(self.session, TuiSessionView):
+                return bool(self.session.snapshot["sidebar"].get("compacting", False))
+            return bool(getattr(self.session, "is_compacting", False))
+
+        def _render_compaction_phase(self) -> None:
+            """T041: draw the current, content-free compaction phase + elapsed."""
+            if not self._compaction_phase:
+                return
+            elapsed = ""
+            if self._compaction_phase_started:
+                elapsed_s = max(0.0, time.monotonic() - self._compaction_phase_started)
+                elapsed = f" {elapsed_s:.1f}s"
+            line = (
+                f"[{self._theme.info}]compacting: "
+                f"{self._compaction_phase}{elapsed}[/]"
+            )
+            try:
+                self.query_one("#waiting_status", Static).update(Content.from_markup(line))
+            except Exception:
+                pass
+            self._thinking_active = True
+
+        def _clear_compaction_phase(self) -> None:
+            """T042: close the compaction progress status (never leave it open)."""
+            self._compaction_phase = ""
+            self._compaction_phase_started = 0.0
+            if not self._thinking_active:
+                return
+            try:
+                self.query_one("#waiting_status", Static).update("")
+            except Exception:
+                pass
+            self._thinking_active = False
+
         def _finalize_thinking_block(self) -> None:
             """Close/reset the thinking-text block so the next turn starts clean.
 
@@ -4957,6 +5129,13 @@ if TEXTUAL_AVAILABLE:
                     self._render_agents_panel()
             now = time.monotonic()
             if not evaluate_waiting(self._turn_active, self._last_delta_ts, now):
+                if self._compaction_phase:
+                    # T041/T042: keep the compaction phase visible while the
+                    # compaction itself is running (it produces no text deltas),
+                    # but never after the turn/compaction has ended.
+                    if self._is_compacting_or_pending():
+                        self._render_compaction_phase()
+                        return
                 if self._thinking_active:
                     self._remove_thinking_line()
                 return
@@ -5048,21 +5227,33 @@ if TEXTUAL_AVAILABLE:
         def _write_compaction_result(self, result: dict[str, Any], *, reason: str = "manual") -> None:
             """Render a compact human-readable result for the TUI.
 
-            A manual ``/compact`` shows the summary. Automatic compaction can
-            fire several times in one turn, so it prints a single status line
-            (token counts) instead of repeating the full summary each time.
+            A manual ``/compact`` shows the full summary. Automatic compaction
+            can fire several times per turn and must never leak model thinking
+            or an unbounded summary, so it prints a bounded status line + a
+            short checkpoint excerpt. Structural skips and failures get a
+            precise reason instead of a misleading generic message.
             """
             if result.get("aborted"):
                 self._write("Compaction aborted.", "warn")
                 return
 
-            if result.get("skipped"):
-                reason_text = (
-                    "the session is busy"
-                    if result.get("busy")
-                    else "the history is already within the configured limit"
+            if result.get("failureReason"):
+                # T040: a real failure (not a benign skip) is visible with its
+                # reason; a structural refusal is a no-op, not an error.
+                failure = str(result.get("failureReason"))
+                if failure in _COMPACTION_NOOP_REASONS:
+                    self._write(f"Compaction skipped: {_compaction_reason_text(result)}.", "info")
+                    return
+                salvaged = " (turn preserved; history kept)" if result.get("fallback") else ""
+                self._write(
+                    f"Compaction failed: {_compaction_reason_text(result)}.{salvaged}", "error"
                 )
-                self._write(f"Compaction skipped: {reason_text}.", "info")
+                return
+
+            if result.get("skipped"):
+                text = _compaction_reason_text(result)
+                kind = "info" if _is_benign_skip(result) else "warn"
+                self._write(f"Compaction skipped: {text}.", kind)
                 return
 
             summary = str(result.get("summary") or "").strip()
@@ -5070,11 +5261,26 @@ if TEXTUAL_AVAILABLE:
             kept = result.get("kept")
             if reason != "manual":
                 parts = ["Compaction complete."]
+                tier = result.get("tier")
+                strategy = result.get("strategy")
+                if strategy == "truncate" or tier == "L5":
+                    parts.append("(L5 truncation, history preserved)")
+                elif strategy:
+                    parts.append(f"({sanitize_display_text(str(strategy))})")
                 if tokens_before is not None:
                     parts.append(f"Tokens before: {tokens_before}")
+                tokens_after = result.get("tokensAfter")
+                if tokens_after is not None:
+                    parts.append(f"after: {tokens_after}")
                 if kept is not None:
                     parts.append(f"Messages kept: {kept}")
                 self._write(" ".join(parts), "info")
+                # A bounded excerpt only; never the full model summary for an
+                # automatic compaction, and never partial/thinking content.
+                if summary:
+                    excerpt = summary[:4000]
+                    suffix = "\n…[summary truncated]" if len(summary) > 4000 else ""
+                    self._write(f"Checkpoint: {excerpt}{suffix}", "info", render=False)
                 return
 
             lines = ["Compaction complete."]
@@ -5896,6 +6102,36 @@ if TEXTUAL_AVAILABLE:
             filled = min(10, max(0, round(percent / 10)))
             return f"{'#' * filled}{'-' * (10 - filled)} {percent:.1f}%"
 
+        def _context_health_lines(self, s: dict[str, Any]) -> list[tuple[str, bool]]:
+            """T043: build bounded, content-free context-health lines.
+
+            Returns ``(text, warn)`` pairs; ``warn`` is set at >=70% of a cap.
+            Only numeric statistics and short enum labels are shown -- never
+            file paths, message text, or summary content.
+            """
+            lines: list[tuple[str, bool]] = []
+            ledger_pct = s.get("ledgerPercent")
+            if isinstance(ledger_pct, (int, float)) and not isinstance(ledger_pct, bool):
+                lines.append((f"Ledger: {ledger_pct:.0f}%", ledger_pct >= 70))
+            evidence_pct = s.get("evidencePercent")
+            if isinstance(evidence_pct, (int, float)) and not isinstance(evidence_pct, bool):
+                lines.append((f"Evidence: {evidence_pct:.0f}%", evidence_pct >= 70))
+            session_bytes = s.get("sessionBytes")
+            if isinstance(session_bytes, (int, float)) and session_bytes > 0:
+                kb = float(session_bytes) / 1024.0
+                label = f"{kb:.0f} KiB" if kb < 1024 else f"{kb / 1024.0:.1f} MiB"
+                lines.append((f"Session size: {label}", False))
+            growth = s.get("avgGrowthTokensPerTurn")
+            if isinstance(growth, (int, float)) and not isinstance(growth, bool):
+                lines.append((f"Growth: ~{int(growth)} tok/turn", False))
+            failures = s.get("consecutiveFailures")
+            if isinstance(failures, int) and failures > 0:
+                lines.append((f"Compaction failures: {failures}", True))
+            last_tier = s.get("lastTier")
+            if isinstance(last_tier, str) and last_tier:
+                lines.append((f"Last tier: {sanitize_display_text(last_tier)}", False))
+            return lines
+
         def _refresh_sidebar(self) -> None:
             if self._is_unmounting:
                 return
@@ -5939,6 +6175,14 @@ if TEXTUAL_AVAILABLE:
             info_block.append(f"Tool Limit: {limit if limit else 'unlimited'}\n")
             info_block.append(f"Status: {sanitize_display_text(status)}\n")
             info_block.append(f"Delivery: {sanitize_display_text(s['deliveryMode'])}\n")
+            # T043: context health block (real stats, content-free).
+            health_lines = self._context_health_lines(s)
+            for hline, hwarn in health_lines:
+                style = self._theme.warn if hwarn else ""
+                if style:
+                    info_block.append(hline + "\n", style=style)
+                else:
+                    info_block.append(hline + "\n")
             info_block.append(f"Coop: {'on' if s['coop'] == 'on' or self._approval_pending is not None else 'off'}\n")
             running_agents = sum(
                 1 for child in self._monitor_snapshot.get("children", []) if child.get("status") == "running"
@@ -9280,7 +9524,25 @@ if TEXTUAL_AVAILABLE:
                     self._turn_provider_measurements += 1
             elif et == "compaction_start":
                 self._write_lifecycle_separator()
+            elif et == "compaction_progress":
+                # T041: show the current phase + elapsed time in the waiting
+                # footer. Content-free: only the phase label crosses here.
+                phase = str(event.get("phase") or "")
+                if phase:
+                    self._compaction_phase = _COMPACTION_PHASE_LABELS.get(phase, phase)
+                    self._compaction_phase_started = time.monotonic()
+                    self._render_compaction_phase()
+            elif et == "compaction_failed":
+                # T040: surface failures with their reason (the compaction_end
+                # that follows may carry only the skip/no-op result).
+                reason_text = _compaction_reason_text({
+                    "failureReason": event.get("failureReason"),
+                })
+                saved = " (turn preserved)" if event.get("used") else ""
+                self._write(f"Compaction failed: {reason_text}.{saved}", "error")
             elif et == "compaction_end":
+                # T042: never leave an open progress status behind.
+                self._clear_compaction_phase()
                 # Render the compaction outcome so the user sees the summary and
                 # token counts instead of jumping straight to the next thinking
                 # block. The facade projects a bounded ``result`` DTO.
@@ -9473,6 +9735,8 @@ if TEXTUAL_AVAILABLE:
                 self._assistant_stream_open = False
                 self._tool_progress_tool = ""
                 self._tool_progress_chars = 0
+                # T042: an aborted turn must not leave an open compaction status.
+                self._clear_compaction_phase()
                 self._finalize_thinking_block()
                 self._remove_thinking_line()
                 self._schedule_stream_render()

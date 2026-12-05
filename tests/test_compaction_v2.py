@@ -48,7 +48,10 @@ async def test_hint_repair_and_fallback(tmp_path, monkeypatch):
     monkeypatch.setattr(agent, "_invoke_provider", invoke)
     result = await agent.compact("Focus on files")
     assert "Focus on files" in requests[0][0][1]["content"]
-    assert requests[0][1] == {"allow_live_stream": False, "count_output_generation": False, "purpose": "compaction", "disable_tool_calls": True}
+    assert requests[0][1]["allow_live_stream"] is False
+    assert requests[0][1]["count_output_generation"] is False
+    assert requests[0][1]["purpose"] == "compaction"
+    assert requests[0][1]["disable_tool_calls"] is True
     assert len(requests) == 2 and result["summary"].startswith("# Objective")
     entry = agent.session_manager.get_last_compaction()
     assert entry["attempts"] == 2 and entry["strategy"] == "extractive"
@@ -91,8 +94,11 @@ async def test_provider_failure_preserves_history_and_sanitizes(tmp_path, monkey
 
     monkeypatch.setattr(agent, "_invoke_provider", invoke)
     result = await agent.compact()
-    assert result["failureReason"] == "provider_error"
-    assert agent.messages == before and agent.session_manager.get_last_compaction() is None
+    # T014: a transient model failure is rescued by the extractive fallback, so
+    # the turn still commits a deterministic checkpoint instead of failing.
+    assert result.get("failureReason") is None
+    assert agent.session_manager.get_last_compaction() is not None
+    assert agent.session_manager.get_last_compaction()["strategy"] == "extractive"
     assert "private provider detail" not in repr(events + agent.session_manager.get_branch())
 
 
@@ -156,5 +162,7 @@ async def test_oversize_request_fails_without_provider_or_history_change(tmp_pat
     monkeypatch.setattr(agent, "_exact_request_tokens", exact)
     monkeypatch.setattr(agent, "_invoke_provider", invoke)
     result = await agent.compact()
-    assert result["failureReason"] == "oversize"
-    assert agent.messages == before
+    # T014: an oversize model request is retried once as deterministic extraction.
+    assert result.get("failureReason") is None
+    entry = agent.session_manager.get_last_compaction()
+    assert entry is not None and entry["strategy"] == "extractive"

@@ -10,6 +10,15 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Compaction soak + fault-injection harness** — `tests/test_compaction_soak.py`
+  drives scaled synthetic history (30% tool results) through the compaction
+  ladder and asserts INV-P/S/D/B/L/A/R after each turn, with fault injection for
+  timeout/HTTP 500/auth/ENOSPC/restart/branch/oversized payloads. The full-size
+  run is gated behind `ONE_SOAK_FULL=1`; the default is CI-fast. An offline
+  report runner (`scripts/soak_compaction.py`) prints bounded aggregate metrics
+  (request sizes, p50/p95 preflight, bytes on disk, cache requests, tier) with
+  no prompts or paths.
+
 - **Models manager (Ctrl+P → Models)** — a dedicated TUI screen to add, edit,
   delete, and set a default model across builtin and `models.json` entries. The
   add/edit form accepts provider, model ID, optional base URL, context window,
@@ -20,6 +29,65 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `models.json` or the UI, and cannot be read back after saving.
 
 ### Changed
+
+- **Compaction review fixes** — `evidence.maxSegments`/`retentionDays` are now
+  actually applied (the session manager had no settings handle, so the limits
+  were silently ignored); `AgentSession` pushes them via
+  `SessionManager.set_evidence_limits`. The TUI context-health panel now reads
+  real values (`get_compaction_stats` lives on `SessionManager`, not
+  `AgentSession`, a mistake that previously blanked the whole panel) and is
+  computed on the refresh path so the 10 Hz sidebar paint never walks stats.
+  The compaction non-streaming timeout is now a single shared constant.
+
+- **First-prompt abort fix** — the preflight sendability gate used the model's
+  advertised context window alone; when a model was unavailable at prompt
+  time (no window metadata, "Input budget: unknown"), it computed an effective
+  window of `None` and aborted even a tiny request with "Request needs N
+  tokens; the effective window is None". It now falls back to the resolved
+  `input_budget` (always a positive cap), so the first prompt proceeds. A
+  genuine transport failure now shows a clear "No connection to the model
+  (provider/model)" message with a network/base-URL hint instead of a raw
+  socket error or a misleading compaction suggestion.
+
+- **Compaction UI feedback (Phase 5)** — the TUI now shows the precise
+  compaction outcome instead of a generic "already within the limit" line:
+  every `skipReason`/`failureReason` has its own message, a real failure is
+  reported as `Compaction failed: … (turn preserved)` while benign no-ops stay
+  informational, and automatic compactions print a bounded (up to 4 KB) checkpoint
+  excerpt rather than the full model summary. A new content-free
+  `compaction_progress` event drives a `compacting: phase elapsed` footer
+  (`planning/pruning/summarizing/validating/rehydrating/truncating/committing`)
+  that is always cleared on `compaction_end` or an aborted turn; no thinking or
+  partial summary ever reaches the UI. The sidebar gains a context-health panel
+  (constraint-ledger %, evidence %, session size, average growth per turn,
+  consecutive failures, last tier) with warnings at 70% of each cap.
+
+- **Deterministic emergency reduction (L5)** — when a compaction summary plus
+  its retained tail still exceed the send window, `force_truncate` now drops the
+  oldest retained messages (newest replay-safe suffix kept, constraints/plan
+  pinned) and commits a `truncate`-strategy compaction instead of returning a
+  bare `no_safe_reduction`. If even the newest atomic message cannot fit, the
+  skip reports an explicit `atomic_tail_exceeds_budget` /
+  `pinned_prefix_exceeds_budget` reason. Session history and evidence remain
+  authoritative; the reduction is a real, audited provider-view change.
+
+- **Compaction reliability (v2 preflight)** — a compaction that is skipped
+  while the request is still sendable no longer consumes the preflight guard,
+  so a near-threshold no-op at ~80% can no longer make a later, genuinely
+  oversized turn abort with "Request needs N tokens …". The TUI now prints the
+  specific skip reason (e.g. *no safe reduction*, *latest exchange exceeds the
+  input budget*) instead of the misleading "history is already within the
+  configured limit".
+
+- **Bounded growth (ledger, evidence, snapshots, checkpoints)** — the constraint
+  ledger archives old non-active directives to durable evidence on overflow
+  (`constraints.overflowPolicy: archive|fail`); the evidence sidecar is split
+  into 8 MB segments with a checksummed manifest and pin-aware
+  `evidence.retentionDays`/`maxSegments` rotation; a post-compaction snapshot
+  sidecar is written atomically (with fallback to the JSONL when stale/corrupt);
+  and `CheckpointManager` FIFO-evicts the oldest completed checkpoint preimages
+  when its storage limit is hit. `build_session_context` is memoized per
+  branch/leaf/history version.
 
 - **Test feedback loop** — added `scripts/test-changed.sh` (backed by
   `scripts/test_changed.py`), which maps changed files to related unit,

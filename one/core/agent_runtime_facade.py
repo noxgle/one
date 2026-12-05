@@ -194,11 +194,24 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
                 result.update(_fields(event, ("completed", "completedRef", "completedSource")))
         return result
 
+    if event_type == "compaction_progress":
+        # T041: bounded, content-free phase progress.  Only phase/tier/elapsed
+        # and a reason label cross the boundary; never prompt or summary text.
+        result.update(_fields(event, ("reason", "phase", "tier", "elapsedMs", "attempt")))
+        return result
+
     if event_type == "compaction_failed":
         result.update(compaction_failure_metadata(
             event.get("reason"), event.get("failureReason"), event.get("strategy"), event.get("attempts"),
             event.get("provider"), event.get("model"),
         ))
+        # Content-free attribution only; never prompt, summary, raw or evidence.
+        result.update(_fields(event, (
+            "tier", "tokensBefore", "tokensAfter", "availableTokens", "elapsedMs",
+            "countSource", "effectiveContextWindow", "minOutputTokens",
+        )))
+        if isinstance(event.get("fingerprint"), str):
+            result["fingerprint"] = _bounded_text(event["fingerprint"], 64)
         return result
 
     lifecycle_fields = (
@@ -211,7 +224,7 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
         "agent_start", "agent_end", "turn_start", "turn_end", "ask_user", "ask_user_answered",
         "ask_user_released", "tool_approval_rejected", "tool_call_error", "tool_call_parse_failed",
         "subagent_start", "subagent_end", "warning", "error", "budget_exceeded", "compaction_start",
-        "compaction_end", "auto_retry_start", "auto_retry_end", "tool_call_nudge_start", "tool_call_nudge_end",
+        "compaction_end", "compaction_progress", "auto_retry_start", "auto_retry_end", "tool_call_nudge_start", "tool_call_nudge_end",
         "tool_response_repair_start", "tool_response_repair_end", "cooperation_changed", "temperature_change",
         "provider_request_start", "provider_request_end",
     }
@@ -229,7 +242,8 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
                 projected = _fields(raw_result, (
                     "aborted", "skipped", "busy", "tokensBefore", "kept",
                     "skipReason", "failureReason", "summarySchema", "strategy",
-                    "attempts", "fallback",
+                    "attempts", "fallback", "tier", "tokensAfter", "availableTokens", "truncated",
+                    "elapsedMs", "countSource", "effectiveContextWindow", "minOutputTokens",
                 ))
                 summary = raw_result.get("summary")
                 if isinstance(summary, str) and summary:

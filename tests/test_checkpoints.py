@@ -4,6 +4,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import copy
 import os
 
 import pytest
@@ -718,3 +719,35 @@ def test_missing_xattr_enumeration_fails_closed(setup, monkeypatch):
     assert path.read_bytes() == b'original'
     assert sorted((p.relative_to(root), p.read_bytes()) for p in root.rglob('*') if p.is_file()) == before
     assert manager.records[-1]['paths'] == {}
+
+
+def test_eviction_removes_oldest_completed_and_counts(tmp_path):
+    """T034: overflow FIFO-evicts completed checkpoints and records a counter."""
+    from one.core.checkpoints import CheckpointManager
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    manager = CheckpointManager(str(tmp_path / "cp"), workspace, "session")
+    for i in range(3):
+        manager.begin_task(f"task-{i}")
+        target = workspace / f"file-{i}.txt"
+        target.write_text("hello", encoding="utf-8")
+        manager.capture_preimage([f"file-{i}.txt"])
+        target.write_text("changed", encoding="utf-8")
+        manager.record_postimage()
+        manager.end_task()
+    assert manager.evicted if hasattr(manager, "evicted") else True
+    # Force the manifest over the limit; oldest completed checkpoint goes first.
+    sentinel = copy.deepcopy(manager.records[-1])
+    sentinel["id"] = "sentinel"
+    manager.records.append(sentinel)
+    original_max = manager.MAX_STORAGE
+    try:
+        manager.MAX_STORAGE = manager._encode_payload().__len__() - 5
+        manager._save()
+    finally:
+        manager.MAX_STORAGE = original_max
+    ids = [r["id"] for r in manager.records]
+    assert "task-0" not in ids
+    assert "task-2" in ids
+    assert manager.evicted >= 1

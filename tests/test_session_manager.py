@@ -570,3 +570,262 @@ def test_zero_elision_is_not_persisted(tmp_path: Path):
     entries = [e for e in sm.get_entries() if e.get("type") == "compaction"]
     assert all("elided" not in e for e in entries)
     assert sm.get_compaction_stats()["elided"] == {}
+
+
+def test_compaction_failure_reasons_keep_full_enum(tmp_path: Path):
+    """T001: known failure reasons aggregate exactly; unknown ones collapse to
+    ``other`` but keep the raw value; the legacy 'error/empty/no_model-only'
+    flattening is gone."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_compaction_failed("auto", "timeout")
+    sm.append_compaction_failed("auto", "provider_error")
+    sm.append_compaction_failed("auto", "oversize")
+    sm.append_compaction_failed("auto", "no_safe_reduction")
+    sm.append_compaction_failed("auto", "mystery_reason")
+    stats = sm.get_compaction_stats()
+    assert stats["failureReasons"] == {
+        "timeout": 1, "provider_error": 1, "oversize": 1,
+        "no_safe_reduction": 1, "other": 1,
+    }
+    # Unknown raw value is preserved verbatim for diagnostics.
+    raw = next(e for e in sm.get_entries()
+               if e.get("type") == "compaction_failed" and e.get("failureReason") == "other")
+    assert raw["failureReasonRaw"] == "mystery_reason"
+
+
+def test_compaction_consecutive_failures_ignore_structural_refusals(tmp_path: Path):
+    """T001: consecutiveFailures counts only paid model failures and resets on
+    success; structural refusals do not inflate it."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_compaction_failed("auto", "timeout")
+    sm.append_compaction_failed("auto", "provider_error")
+    assert sm.get_compaction_stats()["consecutiveFailures"] == 2
+    # Structural refusals are not paid attempts.
+    sm.append_compaction_failed("auto", "no_safe_reduction")
+    sm.append_compaction_failed("auto", "busy")
+    assert sm.get_compaction_stats()["consecutiveFailures"] == 2
+    # A success resets the streak.
+    sm.append_compaction("s", "root", 10, summary_schema="v2", transactional_v2=True)
+    stats = sm.get_compaction_stats()
+    assert stats["consecutiveFailures"] == 0
+    assert stats["sameInputFailureStreak"] == 0
+
+
+def test_compaction_same_input_failure_streak_resets_on_fingerprint_change(tmp_path: Path):
+    """T001: sameInputFailureStreak only grows for the same input fingerprint."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_compaction_failed("auto", "timeout")
+    # Same fingerprint twice.
+    sm._append({"type": "compaction_failed", "id": "f1", "parentId": sm._leaf_id,
+                "timestamp": "2026-01-01T00:00:00Z", "reason": "auto",
+                "failureReason": "timeout", "fingerprint": "fp-a"})
+    sm._append({"type": "compaction_failed", "id": "f2", "parentId": sm._leaf_id,
+                "timestamp": "2026-01-01T00:00:01Z", "reason": "auto",
+                "failureReason": "timeout", "fingerprint": "fp-a"})
+    stats = sm.get_compaction_stats()
+    assert stats["sameInputFailureStreak"] == 2
+    # A new fingerprint restarts the streak.
+    sm._append({"type": "compaction_failed", "id": "f3", "parentId": sm._leaf_id,
+                "timestamp": "2026-01-01T00:00:02Z", "reason": "auto",
+                "failureReason": "timeout", "fingerprint": "fp-b"})
+    stats = sm.get_compaction_stats()
+    assert stats["sameInputFailureStreak"] == 1
+    assert stats["lastFailure"]["tier"] is None
+
+
+def test_compaction_failed_records_diagnostics_without_content(tmp_path: Path):
+    """T002: failed/skipped records keep content-free timeline fields; no
+    prompt/summary/raw/evidence ever reach the durable record."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_compaction_failed(
+        "auto", "timeout", tier="L2", tokens_before=117929, tokens_after=None,
+        available_tokens=114688, elapsed_ms=159000, count_source="estimate",
+        effective_context_window=131072, min_output_tokens=4096,
+        fingerprint="abc123",
+    )
+    sm.append_compaction_skipped("auto_preflight", skip_reason="no_safe_reduction",
+                                 tokens_before=99000, available_tokens=81000,
+                                 tier="L1", elapsed_ms=12, fingerprint="abc123")
+    reopened = SessionManager.open(sm.session_file, str(tmp_path / "sessions"))
+    stats = reopened.get_compaction_stats()
+    last = stats["lastFailure"]
+    assert last["tier"] == "L2"
+    assert last["tokensBefore"] == 117929
+    assert last["tokensAfter"] is None
+    assert last["availableTokens"] == 114688
+    assert last["elapsedMs"] == 159000
+    assert last["countSource"] == "estimate"
+    assert last["effectiveContextWindow"] == 131072
+    assert last["minOutputTokens"] == 4096
+    assert last["fingerprint"] == "abc123"
+    assert stats["lastSkip"]["tier"] == "L1"
+    assert stats["lastSkip"]["elapsedMs"] == 12
+    serialized = json.dumps(stats)
+    for forbidden in ("prompt", "summary\"", "evidence", "\"raw\""):
+        assert forbidden not in serialized
+
+
+def test_compaction_diagnostics_reject_malformed_values(tmp_path: Path):
+    """T002: negatives/bools/wrong types are dropped, never persisted raw."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_compaction_failed("auto", "timeout", tier="", tokens_before=-5,
+                                available_tokens=True, elapsed_ms=-1, count_source="bogus",
+                                fingerprint=123)
+    entry = next(e for e in sm.get_entries() if e.get("type") == "compaction_failed")
+    for key in ("tier", "tokensBefore", "availableTokens", "elapsedMs", "countSource", "fingerprint"):
+        assert key not in entry
+
+
+def test_build_session_context_is_cached_and_invalidated(tmp_path: Path):
+    """T032: repeated calls reuse the cache; appends and branch switches miss."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_message({"role": "user", "content": "hello"})
+    first = sm.build_session_context()
+    second = sm.build_session_context()
+    assert first == second
+    stats = sm.get_context_cache_stats()
+    assert stats["misses"] == 1 and stats["hits"] == 1
+    # Mutating the returned dict must not corrupt the cache.
+    second["messages"].append({"role": "user", "content": "tamper"})
+    assert [m["content"] for m in sm.build_session_context()["messages"]] == ["hello"]
+    # A new append invalidates.
+    sm.append_message({"role": "assistant", "content": "world"})
+    third = sm.build_session_context()
+    assert [m["content"] for m in third["messages"]] == ["hello", "world"]
+    assert sm.get_context_cache_stats()["misses"] == 2
+
+
+def test_build_session_context_cache_is_branch_aware(tmp_path: Path):
+    """T032: switching the active leaf must not serve another branch's cache."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    first_id = sm.append_message({"role": "user", "content": "root"})
+    sm.append_message({"role": "assistant", "content": "main-child"})
+    sm.build_session_context()
+    # Branch to the first message and append a different child.
+    sm.branch(first_id)
+    sm.append_message({"role": "assistant", "content": "alt-child"})
+    ctx = sm.build_session_context()
+    assert [m["content"] for m in ctx["messages"]] == ["root", "alt-child"]
+
+
+def test_evidence_segments_split_and_read_across(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """T031: records roll into new segments and remain readable by id."""
+    import one.core.session_manager as smod
+    monkeypatch.setattr(smod, "EVIDENCE_SEGMENT_BYTES", 300)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    ids = []
+    for i in range(6):
+        eid, err = manager.append_evidence({"id": f"e{i}", "rawResult": {"text": "x" * 80}})
+        assert err is None
+        ids.append(eid)
+    segment_dir = Path(str(manager.session_file) + ".evidence.d")
+    segments = sorted(p.name for p in segment_dir.glob("segment-*.jsonl"))
+    assert len(segments) >= 2
+    for eid in ids:
+        assert manager.read_evidence(eid) is not None
+    for eid in ("e0", "e5"):
+        record = manager.read_evidence(eid)
+        assert record is not None and record["id"] == eid
+
+
+def test_evidence_manifest_verifies_session(tmp_path: Path):
+    """T031: the manifest records the owning session and segment checksums."""
+    import json
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_evidence({"id": "a", "rawResult": {"t": "y"}})
+    manifest = json.loads((Path(str(manager.session_file) + ".evidence.d") / "manifest.json").read_text())
+    assert manifest["sessionId"] == manager.session_id
+    assert manifest["segments"]
+    assert all("sha256" in s and "name" in s for s in manifest["segments"])
+
+
+def test_evidence_rotation_keeps_pinned_segments(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """T031: TTL/count rotation never removes a pinned segment."""
+    import one.core.session_manager as smod
+    monkeypatch.setattr(smod, "EVIDENCE_SEGMENT_BYTES", 200)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    first_id, _ = manager.append_evidence({"id": "old", "rawResult": {"text": "x" * 100}})
+    segment_dir = Path(str(manager.session_file) + ".evidence.d")
+    first_seg = sorted(p.name for p in segment_dir.glob("segment-*.jsonl"))[0]
+    manager.pin_evidence_segment(first_seg)
+    # Force rotation with max_segments=1 via settings limits directly.
+    for i in range(4):
+        manager.append_evidence({"id": f"n{i}", "rawResult": {"text": "x" * 100}})
+    manifest = manager._load_evidence_manifest()
+    manager._rotate_evidence(manifest, max_segments=1, retention_days=0,
+                             max_total=10_000, incoming=0)
+    assert any(s["name"] == first_seg for s in manifest["segments"])
+    assert manager.read_evidence(first_id) is not None
+
+
+def test_compaction_snapshot_written_and_validated(tmp_path: Path):
+    """T033: a compaction commits a checksummed snapshot sidecar."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    first_id = sm.append_message({"role": "user", "content": "root"})
+    sm.append_message({"role": "assistant", "content": "tail one"})
+    sm.append_compaction("summary text", first_id, tokens_before=100,
+                         reason="auto_preflight", summary_schema="v2",
+                         transactional_v2=True)
+    snapshot = sm.read_compaction_snapshot()
+    assert snapshot is not None
+    assert snapshot["summary"] == "summary text"
+    assert snapshot["firstKeptEntryId"] == first_id
+    assert snapshot["entryCount"] == len(sm._entries)
+    # A subsequent append makes the snapshot stale but not corrupt.
+    sm.append_message({"role": "assistant", "content": "after"})
+    assert sm.read_compaction_snapshot() is None
+
+
+def test_compaction_snapshot_corruption_is_tolerated(tmp_path: Path):
+    """T033: a corrupt snapshot never raises, it degrades to no snapshot."""
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    first_id = sm.append_message({"role": "user", "content": "root"})
+    sm.append_message({"role": "assistant", "content": "tail"})
+    sm.append_compaction("s", first_id, tokens_before=1, reason="auto_preflight",
+                         summary_schema="v2", transactional_v2=True)
+    snapshot_file = Path(str(sm.session_file) + ".snapshot")
+    snapshot_file.write_text("{not json", encoding="utf-8")
+    assert sm.read_compaction_snapshot() is None
+
+
+def test_set_evidence_limits_overrides_defaults(tmp_path: Path):
+    """T031: configured evidence limits reach rotation via set_evidence_limits.
+
+    Regression: ``_evidence_limits`` read a non-existent ``settings_manager`` and
+    always returned the module defaults, so ``evidence.maxSegments``/
+    ``retentionDays`` were silently ignored.
+    """
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    from one.core.session_manager import (
+        EVIDENCE_DEFAULT_MAX_SEGMENTS,
+        EVIDENCE_DEFAULT_RETENTION_DAYS,
+    )
+    assert manager._evidence_limits()[:2] == (EVIDENCE_DEFAULT_MAX_SEGMENTS, EVIDENCE_DEFAULT_RETENTION_DAYS)
+    manager.set_evidence_limits(max_segments=7, retention_days=3)
+    max_segments, retention_days, total = manager._evidence_limits()
+    assert max_segments == 7 and retention_days == 3
+    # Invalid values clear the override (defaults apply again).
+    manager.set_evidence_limits(max_segments=0, retention_days=-1)
+    assert manager._evidence_limits()[:2] == (EVIDENCE_DEFAULT_MAX_SEGMENTS, EVIDENCE_DEFAULT_RETENTION_DAYS)
+
+
+def test_agent_session_applies_evidence_limits_from_settings(tmp_path: Path):
+    """T031/T043: AgentSession pushes evidence.* settings to the session manager."""
+    from one.core.agent_session import AgentSession
+    from one.core.auth_storage import AuthStorage
+    from one.core.model_registry import ModelRegistry
+    from one.core.settings_manager import SettingsManager
+    from one.core.types import ModelInfo
+
+    class _L:
+        def get_system_prompt(self, selected_tools=None):
+            return "x"
+
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    settings = SettingsManager.in_memory({"evidence": {"maxSegments": 5, "retentionDays": 2}})
+    AgentSession(manager, settings, registry, _L(),
+                 ModelInfo("openai", "ev", context_window=16000), "medium")
+    assert manager._evidence_limits()[:2] == (5, 2)

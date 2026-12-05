@@ -254,3 +254,64 @@ def test_indivisible_tail_above_target_but_below_budget_is_kept():
     # keep_start == 0 is the explicit "nothing to drop" signal; the tail fits.
     assert result.keep_start == 0
     assert result.reason == "no_safe_reduction"
+
+
+def _serialize(messages):
+    return sum(m["tokens"] for m in messages) if messages else 0
+
+
+def test_force_truncate_keeps_mandatory_tail_when_it_fits():
+    from one.core.compaction.retention import force_truncate
+
+    messages = [msg("user", 10), msg("assistant", 100), msg("toolResult", 400)]
+    result = force_truncate(messages, lambda m: m["tokens"], input_budget=10_000,
+                            min_output_tokens=100, serialize_tokens=_serialize, preserve_from=1)
+    assert result.reason == "ok"
+    assert result.keep_start >= 1
+    assert result.tokens_kept <= 9_900
+
+
+def test_force_truncate_shrinks_to_newest_atomic_message():
+    from one.core.compaction.retention import force_truncate
+
+    messages = [msg("user", 10)] + [msg("assistant", 500, _nativeToolCalls=[{"id": "x"}])
+                                    for _ in range(5)]
+    # Limit just enough for the pinned prefix plus a single assistant message.
+    result = force_truncate(messages, lambda m: m["tokens"], input_budget=600,
+                            min_output_tokens=50, serialize_tokens=_serialize, preserve_from=1)
+    assert result.reason == "ok"
+    assert result.keep_start == len(messages) - 1
+    assert result.tokens_kept <= 550
+
+
+def test_force_truncate_reports_impossible_for_oversized_atomic_message():
+    from one.core.compaction.retention import force_truncate
+
+    messages = [msg("user", 10), msg("assistant", 5_000)]
+    result = force_truncate(messages, lambda m: m["tokens"], input_budget=1_000,
+                            min_output_tokens=100, serialize_tokens=_serialize, preserve_from=1)
+    assert result.reason == "impossible"
+    assert result.blocked_reason in {"atomic_tail_exceeds_budget", "pinned_prefix_exceeds_budget"}
+    assert result.keep_start == len(messages)
+
+
+def test_force_truncate_rejects_negative_and_bad_range():
+    from one.core.compaction.retention import force_truncate
+
+    messages = [msg("user", 10)]
+    with pytest.raises(ValueError):
+        force_truncate(messages, lambda m: m["tokens"], input_budget=-1, min_output_tokens=0,
+                       serialize_tokens=_serialize)
+    with pytest.raises(ValueError):
+        force_truncate(messages, lambda m: m["tokens"], input_budget=10, min_output_tokens=0,
+                       serialize_tokens=_serialize, preserve_from=5)
+
+
+def test_force_truncate_never_mutates_input():
+    from one.core.compaction.retention import force_truncate
+
+    messages = [msg("user", 10), msg("assistant", 100), msg("toolResult", 400)]
+    before = deepcopy(messages)
+    force_truncate(messages, lambda m: m["tokens"], input_budget=300, min_output_tokens=50,
+                   serialize_tokens=_serialize, preserve_from=1)
+    assert messages == before

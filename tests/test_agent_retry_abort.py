@@ -313,3 +313,37 @@ async def test_live_retry_off_stops_generic_retry_after_backoff(tmp_path: Path) 
     agent.subscribe(disable_on_backoff)
     await agent.prompt("stop retry")
     assert provider.calls == 1
+
+
+class _ConnectionRefusedProvider:
+    async def chat(self, *args: Any, **kwargs: Any) -> Any:
+        raise ConnectionError("All connection attempts failed")
+
+
+@pytest.mark.asyncio
+async def test_connection_failure_reports_no_connection_message(tmp_path: Path):
+    """A transport failure must surface a clear "No connection to the model"."""
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    settings = SettingsManager.in_memory({"retry": {"enabled": False}})
+    session = SessionManager.in_memory(str(tmp_path))
+    agent = AgentSession(session, settings, registry, _Loader(), model, "medium")
+    agent.providers = {"openai": _ConnectionRefusedProvider()}
+    await agent.prompt("analiza rynkow finansowych")
+    text = str(agent.messages[-1].get("content"))
+    assert "No connection to the model" in text
+
+
+@pytest.mark.parametrize("message,expected", [
+    ("All connection attempts failed", True),
+    ("HTTPConnectionPool: connection refused", True),
+    ("[Errno -3] Temporary failure in name resolution", True),
+    ("401 unauthorized: bad api key", False),
+    ("model not found", False),
+    ("plain other error", False),
+])
+def test_connection_error_classifier(message: str, expected: bool):
+    assert AgentSession._is_connection_error(message) is expected

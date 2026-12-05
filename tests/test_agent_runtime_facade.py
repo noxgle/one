@@ -647,3 +647,40 @@ def test_compaction_end_projection_keeps_skip_reason():
     projected = _event_projection(event)
     assert projected["result"]["skipped"] is True
     assert projected["result"]["skipReason"] == "no_safe_reduction"
+
+
+def test_compaction_failed_projection_forwards_diagnostics_not_content():
+    """T002: compaction_failed forwards tier/sizes/elapsed/fingerprint only."""
+    event = {
+        "type": "compaction_failed", "reason": "auto", "failureReason": "timeout",
+        "strategy": "local_separate", "attempts": 2, "provider": "openai", "model": "gpt-4.1",
+        "tier": "L2", "tokensBefore": 117929, "availableTokens": 114688,
+        "elapsedMs": 159000, "countSource": "estimate",
+        "effectiveContextWindow": 131072, "minOutputTokens": 4096,
+        "fingerprint": "abc123", "summary": "SECRET", "raw": {"x": 1},
+    }
+    projected = _event_projection(event)
+    assert projected["type"] == "compaction_failed"
+    assert projected["failureReason"] == "timeout"
+    assert projected["tier"] == "L2"
+    assert projected["tokensBefore"] == 117929
+    assert projected["elapsedMs"] == 159000
+    assert projected["countSource"] == "estimate"
+    assert projected["effectiveContextWindow"] == 131072
+    assert projected["minOutputTokens"] == 4096
+    assert projected["fingerprint"] == "abc123"
+    assert "summary" not in projected and "raw" not in projected
+
+
+def test_compaction_end_projection_keeps_tier_and_sizes():
+    event = {
+        "type": "compaction_end", "reason": "auto_preflight", "aborted": False, "willRetry": False,
+        "result": {"aborted": False, "skipped": False, "tokensBefore": 117929, "tokensAfter": 40000,
+                   "kept": 12, "summary": "ok", "tier": "L2", "elapsedMs": 100,
+                   "availableTokens": 114688, "countSource": "estimate", "minOutputTokens": 4096},
+    }
+    projected = _event_projection(event)
+    result = projected["result"]
+    assert result["tier"] == "L2" and result["tokensAfter"] == 40000
+    assert result["elapsedMs"] == 100 and result["countSource"] == "estimate"
+    assert result["minOutputTokens"] == 4096

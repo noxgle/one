@@ -333,6 +333,107 @@ verbatim retention separately on 14 directive patterns and 24 concrete
 English/Polish directives, including exact provenance assertions. These are
 finite probes, not a guarantee for arbitrary natural language or model output.
 
+## Deterministic ladder, L5 truncation and `impossible`
+
+The V2 reduction ladder is ordered and each tier is a real, measurable
+projection of the request (never a mutation of durable history unless a
+compaction is committed):
+
+- **L1 pruning** — stale tool outputs may be replaced with a bounded marker plus
+  a digest and `evidenceId`, but only when readable durable evidence exists.
+- **L2/L3 summary** — model or extractive checkpoint. `thinking` is forced off
+  for all compaction calls and internal streams are not rendered.
+- **L4 native fallback** — the opt-in native replay window where supported.
+- **L5 truncation** (`force_truncate`) — a deterministic, projection-only last
+  resort. It keeps the summary and required constraint/plan/derivative blocks
+  pinned, then keeps the newest replay-safe suffix of the retained tail. It
+  runs only for a survival compaction (`auto_preflight` / `context_limit_retry`)
+  whose candidate is genuinely unsendable, and commits with `strategy:
+  "truncate"`. It never cuts an atomic message/tool pair or a provider payload
+  larger than the window.
+
+When even the pinned summary/derivatives or the newest atomic message cannot
+fit, the planner returns an explicit `impossible` outcome rather than truncating
+silently. The skip carries a stable reason (`atomic_tail_exceeds_budget`,
+`pinned_prefix_exceeds_budget`) and the candidate measurements, so the operator
+can tell an indivisible payload apart from an unexpected failure. A request is
+otherwise only ever aborted with the real `Request needs …` error after the
+ladder and the limited preflight guard are exhausted.
+
+## Constraint-ledger eviction (`constraints.overflowPolicy`)
+
+When the rendered constraint ledger would exceed `constraints.maxTokens`:
+
+- `archive` (default) moves the oldest **non-active** directives into durable
+  evidence (with provenance and entry IDs) and keeps the current-batch
+  directives pinned. Active/safety-critical entries never expire by age.
+- `fail` keeps the historical strict behaviour: an overflowing ledger raises
+  `invalid_constraints` instead of archiving.
+
+If the active/pinned entries alone cannot fit, the ledger is never silently
+truncated — the outcome is an explicit `invalid_constraints`/`impossible`
+failure. Archived entries are recoverable later via their `evidenceId`.
+
+## Evidence segmentation and pinning
+
+The evidence sidecar is split into 8 MB segments under `<session>.jsonl.evidence.d/`
+with a checksummed `manifest.json`; the pre-T031 single-file sidecar is migrated
+on first use. `evidence.maxSegments` and `evidence.retentionDays` bound the
+store, but rotation **only** removes unpinned segments. Evidence referenced by
+an active ledger, snapshot, checkpoint, branch or session marker is pinned and
+never expired; a hard global byte cap still bounds disk use. A read by
+`evidenceId` searches all live segments and returns an explicit not-found rather
+than empty content when a record is gone.
+
+## Session snapshot and checkpoint eviction
+
+After a V2 compaction commit, a checksummed snapshot sidecar
+(`<session>.jsonl.snapshot`) records the summary, retained tail ids, active
+plan, ledger derivatives, evidence references, native boundary and
+`firstKeptEntryId`. It is written atomically (temp file, fsync, checksum,
+replace) and the JSONL stays the source of truth: loading prefers the snapshot
+only when its checksum and `entryCount`/`leafId` still match, otherwise it
+degrades to the normal path. `CheckpointManager` FIFO-evicts the oldest
+completed checkpoint preimages when its storage limit is hit, never dropping the
+active/pending record, and raises an explicit `storage_limit` error only when
+pinned data alone exceeds the limit.
+
+## UI feedback and context health
+
+Compaction emits a content-free `compaction_progress` event per phase
+(`planning`, `pruning`, `summarizing`, `validating`, `rehydrating`,
+`truncating`, `committing`) carrying only `phase`, `tier`, `elapsedMs` and
+`attempt`; the TUI renders it in the waiting footer and always clears it on
+`compaction_end` or an aborted turn. Skipped/failed outcomes show their precise
+reason, and automatic compactions print a bounded checkpoint excerpt — never
+model thinking or the full summary. The sidebar shows a context-health panel
+(constraint-ledger %, evidence %, session size, average growth per turn,
+consecutive failures, last tier) with warnings at 70% of each cap.
+
+## Invariants
+
+- **INV-P (Progress)** — a committed transformation reduces the measured request
+  size, or returns an explicit non-reduction reason.
+- **INV-S (Sendability)** — a request is sent with a dynamic `max_tokens` only
+  when the conservative estimate plus `min_output` fits; an unknown limit or an
+  indivisible payload yields an explicit `impossible`, never a false promise.
+- **INV-D (Durability)** — a failed transformation never changes history,
+  evidence or the snapshot; audit records are separate from the commit.
+- **INV-B (Boundedness)** — ledger, evidence, session file and checkpoints are
+  bounded; rotation never removes pinned data.
+- **INV-L (Liveness)** — the failure latch limits repeated paid attempts for the
+  same fingerprint but not the model-free rescue tiers; each rescue tier is
+  bounded per fingerprint.
+- **INV-A (Attribution)** — each attempt/reduction records `tier`, `reason`,
+  `tokensBefore`, `tokensAfter`, `availableTokens`, `elapsedMs`, estimate source
+  and an opaque payload fingerprint.
+- **INV-R (Recoverability)** — any projection-elided fragment keeps a durable,
+  resolvable `evidenceId`; active references never expire silently.
+
+These invariants are exercised by the scaled soak and fault-injection harness in
+`tests/test_compaction_soak.py` (`ONE_SOAK_FULL=1` for the full-size run) and the
+offline report runner `scripts/soak_compaction.py`.
+
 ## Baseline test map
 
 The six synthetic transcripts and independently frozen prompt/context goldens
