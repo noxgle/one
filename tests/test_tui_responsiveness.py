@@ -300,3 +300,20 @@ async def test_burst_tool_completions_share_the_30hz_stream_scheduler(tmp_path: 
 
     assert 1 <= len(paints) <= 3
     assert all(later - earlier >= _UI_FRAME_SECONDS * 0.75 for earlier, later in zip(paints, paints[1:]))
+
+
+def test_reflow_health_counters_are_metadata_only() -> None:
+    from one.diagnostics.tui_responsiveness import StreamingDiagnostics
+
+    diagnostics = StreamingDiagnostics()
+    diagnostics.note_reflow_failure(2)
+    diagnostics.note_stale_snapshot()
+    diagnostics.note_geometry_mismatch()
+
+    snapshot = diagnostics.snapshot()
+    assert snapshot["reflowFailures"] == 2
+    assert snapshot["staleLines"] == 1
+    assert snapshot["geometryMismatches"] == 1
+    # Repeated health warnings collapse to one entry per condition.
+    assert sum("transcript" in warning for warning in snapshot["warnings"]) == 3
+    assert "content" not in str(snapshot)

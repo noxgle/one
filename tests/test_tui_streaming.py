@@ -2690,3 +2690,56 @@ async def test_prepend_history_rows_preserves_live_state(tmp_path: Path) -> None
         assert app._active_tool_call_id == 7
         text = "\n".join(app._stream_lines)
         assert "existing-0" in text and "old-0-0" in text
+
+
+@pytest.mark.asyncio
+async def test_trim_truncation_keeps_parallel_values_aligned(tmp_path: Path) -> None:
+    """A per-line byte truncation must not desynchronise value/ID bookkeeping.
+
+    ``_trim_stream`` truncates oversized lines in place.  The old code left
+    ``_stream_line_values`` holding the untruncated text, so the next
+    ``_sync_stream_line_ids`` treated every truncated line as a replacement and
+    minted fresh IDs (breaking evidence links and view actions).
+    """
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app._write("short line", render=False)
+        # Append directly: ``_write`` already caps single lines at the source
+        # display budget, while the trim path has a width-dependent row cap.
+        app._stream_lines.append("x" * (MAX_RENDERED_BYTES + 50_000))
+        app._sync_stream_line_ids()
+        ids_before = list(app._stream_line_ids)
+
+        long_id = app._stream_line_ids[1]
+        app._trim_stream(render=False)
+        assert len(app._stream_lines) == 1
+        assert app._stream_lines[0].endswith(_DISPLAY_TRUNCATED_MARKER)
+        assert app._stream_line_values == app._stream_lines
+        assert app._stream_line_ids == [long_id]
+
+        # A pre-fix stale value list would mint a fresh ID here.
+        app._sync_stream_line_ids()
+        assert app._stream_line_ids == [long_id]
+
+
+@pytest.mark.asyncio
+async def test_trim_truncation_drops_stale_content_cache(tmp_path: Path) -> None:
+    """Truncated text must not keep rendering from a stale cached Content."""
+    from one.modes.tui_mode import _OneTextualApp
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test(size=(60, 20)) as pilot:
+        await pilot.pause()
+        app._write("y" * (MAX_SOURCE_DISPLAY_BYTES + 100), render=False)
+        app._render_stream()
+        await pilot.pause()
+        assert app._stream_content_cache
+        app._trim_stream(render=False)
+        app._render_stream()
+        await pilot.pause()
+        app._stream_front_trim_pending = 0
+        transcript_text = app.query_one("#stream").content.plain
+        assert _DISPLAY_TRUNCATED_MARKER in transcript_text

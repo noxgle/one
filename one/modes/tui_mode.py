@@ -3872,7 +3872,23 @@ if TEXTUAL_AVAILABLE:
                 self._stream_cache_width = width
                 self._stream_cache_theme = self._theme.name
                 stream_widget.invalidate_wrap()
+            # A reflow may also have failed from the widget's own on_resize
+            # path (which swallows nothing but cannot schedule app work).
+            self._note_transcript_reflow_outcome(stream_widget)
             self._sync_stream_line_ids()
+            # ``_sync_stream_line_ids`` guarantees aligned parallel lists, so a
+            # short snapshot is no longer expected here.  Still fail closed:
+            # rendering against a mismatched snapshot must be a polled,
+            # logged condition (and a skipped frame), never an exception from a
+            # Textual callback.
+            if not (
+                len(self._stream_lines) == len(self._stream_line_ids) == len(self._stream_line_values)
+            ):
+                try:
+                    self._diagnostics.note_stale_snapshot()
+                except Exception:
+                    pass
+                return
             # Sample this before replacing the content.  Updating a Static can
             # change its wrapped height (and therefore max_scroll_y), so the
             # post-update position alone cannot tell whether a reader had
@@ -3907,15 +3923,18 @@ if TEXTUAL_AVAILABLE:
             # Textual requests only visible physical rows from TranscriptWidget.
             # In particular, do not append 500 Content fragments or Static.update
             # an aggregate visual on every token/lifecycle event.
-            def content_for_line(line_index: int) -> Content:
-                line = self._stream_lines[line_index]
+            def content_for_line(line_index: int, line_id: int, line: str) -> Content:
+                # ``line_id``/``line`` come from the widget's own retained
+                # snapshot. Reading ``self._stream_lines[line_index]`` here used
+                # to raise IndexError when a scheduled render raced a front trim
+                # (long sessions with many compactions).
                 if line.startswith(_THINKING_MARK):
                     return Content.from_markup(line[len(_THINKING_MARK) :] + "\n")
                 if line.startswith(_THINKING_TEXT_MARK):
                     return Content(line[len(_THINKING_TEXT_MARK) :] + "\n").stylize(f"italic {self._theme.info}")
                 if line in {"Thinking:", "Thought:"}:
                     return Content.from_markup("[i]$line[/]\n", line=line)
-                return self._cached_stream_content_line(line_index, line, width)
+                return self._cached_stream_content_line(line_index, line_id, line, width)
 
             line_revisions = [
                 (
@@ -3948,6 +3967,20 @@ if TEXTUAL_AVAILABLE:
             )
             self._rendered_stream_lines = tuple(self._stream_lines)
             self._rendered_stream_revision = self._stream_render_revision
+            # Cheap consistency probe.  A mismatch means the widget's committed
+            # geometry no longer describes its retained rows; that state used to
+            # hide the newest transcript rows behind a stale ``max_scroll_y``.
+            try:
+                heights_total = sum(stream_widget._line_heights)
+                if (
+                    heights_total != stream_widget._offsets[-1]
+                    or heights_total != int(stream_widget.virtual_size.height)
+                    or heights_total != int(stream_widget._applied_height or 0)
+                ):
+                    self._diagnostics.note_geometry_mismatch()
+            except Exception:
+                pass
+            self._note_transcript_reflow_outcome(stream_widget)
             try:
                 self._queue_stream_viewport_reconcile(
                     stream_container,
@@ -3972,6 +4005,26 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
 
+        def _note_transcript_reflow_outcome(self, stream_widget: TranscriptWidget) -> None:
+            """Report a failed reflow as metadata; the widget keeps its geometry.
+
+            ``invalidate_wrap`` is fail-closed: it never raises and it retains
+            the last committed geometry, so this is observability only. The
+            structural fix (every line is wrapped from the widget's own
+            retained snapshot) removes the original IndexError cause.
+            """
+            try:
+                failures = int(stream_widget.reflow_failures)
+            except Exception:
+                return
+            if not failures:
+                return
+            stream_widget.reflow_failures = 0
+            try:
+                self._diagnostics.note_reflow_failure(failures)
+            except Exception:
+                pass
+
         def _check_resize(self) -> None:
             """Reflow after Textual has delivered its resize to the active screen."""
             super()._check_resize()
@@ -3979,10 +4032,19 @@ if TEXTUAL_AVAILABLE:
             # must not reinterpret them after a terminal resize.
             self._selection_copy_generation += 1
             if self._stream_lines:
+                # ``invalidate_wrap`` is fail-closed and never raises; do not
+                # swallow exceptions here.  A silently failed reflow used to
+                # leave a clipped, unscrollable tail that only a second resize
+                # repaired.
                 try:
-                    self.query_one("#stream", TranscriptWidget).invalidate_wrap()
+                    # Only the widget lookup is allowed to fail (pre-mount or a
+                    # screen swap); the reflow itself must not be swallowed.
+                    stream_widget = self.query_one("#stream", TranscriptWidget)
                 except Exception:
-                    pass
+                    stream_widget = None
+                if stream_widget is not None:
+                    stream_widget.invalidate_wrap()
+                    self._note_transcript_reflow_outcome(stream_widget)
                 self.call_after_refresh(self._render_stream)
 
         def _need_completed_virtual_row(self, ref: str, row: int) -> None:
@@ -4401,8 +4463,11 @@ if TEXTUAL_AVAILABLE:
                 key: content for key, content in self._stream_content_cache.items() if key[0] != line_id
             }
 
-        def _cached_stream_content_line(self, line_index: int, line: str, width: int) -> Content:
-            line_id = self._stream_line_ids[line_index]
+        def _cached_stream_content_line(self, line_index: int, line_id: int, line: str, width: int) -> Content:
+            # ``line_id`` is passed by TranscriptWidget: an in-flight render may
+            # refer to an ID that a later trim already dropped from the live
+            # parallel lists, and re-reading ``_stream_line_ids[line_index]``
+            # would then name the wrong (or no) line.
             tokens = self._agent_links_by_line.get(line_index, ())
             links = tuple((token, self._agent_link_labels[token]) for token in tokens if token in self._agent_link_labels)
             evidence_links = self._evidence_tokens_by_line_id.get(line_id, ())
@@ -4412,7 +4477,7 @@ if TEXTUAL_AVAILABLE:
                 self._stream_cache_hits += 1
                 return cached
             self._stream_cache_misses += 1
-            rendered = self._stream_content_line(line_index, line, links)
+            rendered = self._stream_content_line(line_index, line, links, line_id)
             self._stream_content_cache[key] = rendered
             return rendered
 
@@ -4669,7 +4734,11 @@ if TEXTUAL_AVAILABLE:
             text.append("\n")
 
         def _stream_content_line(
-            self, line_index: int, line: str, indexed_links: tuple[tuple[int, str], ...] | None = None
+            self,
+            line_index: int,
+            line: str,
+            indexed_links: tuple[tuple[int, str], ...] | None = None,
+            line_id: int | None = None,
         ) -> Content:
             """Return one literal line plus any trusted generated view actions."""
             links = list(indexed_links) if indexed_links is not None else [
@@ -4678,7 +4747,12 @@ if TEXTUAL_AVAILABLE:
                 if token in self._agent_link_labels
                 and self._agent_link_tokens.get(token, (None,))[0] == self._monitor_generation
             ]
-            line_id = self._stream_line_ids[line_index]
+            if line_id is None:
+                line_id = (
+                    self._stream_line_ids[line_index]
+                    if 0 <= line_index < len(self._stream_line_ids)
+                    else -1
+                )
             evidence_links = [
                 (token, "[view]")
                 for token, linked_line_id in self._evidence_link_line_ids.items()
@@ -5008,7 +5082,7 @@ if TEXTUAL_AVAILABLE:
                 return False
             started_segment = not self._thinking_label_shown
             if started_segment:
-                self._stream_lines.append("Thinking:")
+                self._append_stream_lines(["Thinking:"])
                 self._thinking_label_idx = len(self._stream_lines) - 1
                 self._thinking_label_shown = True
                 self._thinking_buffer = ""
@@ -5020,7 +5094,7 @@ if TEXTUAL_AVAILABLE:
                 and 0 <= self._thinking_line_idx < len(self._stream_lines)
                 and self._stream_lines[self._thinking_line_idx].startswith(_THINKING_TEXT_MARK)
             ):
-                self._stream_lines[self._thinking_line_idx] = line_text
+                self._set_stream_line(self._thinking_line_idx, line_text)
             else:
                 # Spinner insertion/removal can shift a live index without a
                 # 500-line trim. Recover the current segment's marked line
@@ -5029,16 +5103,14 @@ if TEXTUAL_AVAILABLE:
                     for index in range(len(self._stream_lines) - 1, -1, -1):
                         if self._stream_lines[index].startswith(_THINKING_TEXT_MARK):
                             self._thinking_line_idx = index
-                            self._stream_lines[index] = line_text
+                            self._set_stream_line(index, line_text)
                             break
                     else:
-                        self._stream_lines.append("")
-                        self._stream_lines.append(line_text)
+                        self._append_stream_lines(["", line_text])
                         self._thinking_line_idx = len(self._stream_lines) - 1
                         self._trim_stream(render=False)
                 else:
-                    self._stream_lines.append("")
-                    self._stream_lines.append(line_text)
+                    self._append_stream_lines(["", line_text])
                     self._thinking_line_idx = len(self._stream_lines) - 1
                     self._trim_stream(render=False)
             return True
@@ -5115,7 +5187,7 @@ if TEXTUAL_AVAILABLE:
                         None,
                     )
                 if label_idx is not None:
-                    self._stream_lines[label_idx] = "Thinking:"
+                    self._set_stream_line(label_idx, "Thinking:")
             self._thinking_label_shown = False
             self._thinking_buffer = ""
             self._thinking_line_idx = None
@@ -5167,7 +5239,7 @@ if TEXTUAL_AVAILABLE:
             # Store one logical display line per entry. In particular, a large
             # tool/error payload with embedded newlines must not bypass the
             # viewport cap merely because it arrived through _write.
-            self._stream_lines.extend(_truncate_display_bytes(text).splitlines() or [""])
+            self._append_stream_lines(_truncate_display_bytes(text).splitlines() or [""])
             self._trim_stream(render=render)
 
         def _write_evidence_link(self, evidence_id: str, *, unavailable: bool = False) -> None:
@@ -5334,9 +5406,25 @@ if TEXTUAL_AVAILABLE:
             # logical line: it uses terminal cell width, not newline count.
             width = max(10, self._main_width() - 2)
             per_line_limit = min(MAX_RENDERED_BYTES, width * MAX_RENDERED_ROWS)
+            changed_line_ids: set[int] = set()
             for index, line in enumerate(self._stream_lines):
                 if len(line.encode("utf-8")) > per_line_limit or cell_len(line) > width * MAX_RENDERED_ROWS:
-                    self._stream_lines[index] = _truncate_display_bytes(line, per_line_limit)
+                    truncated = _truncate_display_bytes(line, per_line_limit)
+                    if truncated != line:
+                        self._stream_lines[index] = truncated
+                        # Keep the parallel value list authoritative.  Leaving
+                        # it stale made the next ``_sync_stream_line_ids`` treat
+                        # a truncation as a full replacement and mint new IDs.
+                        if index < len(self._stream_line_values):
+                            self._stream_line_values[index] = truncated
+                        if index < len(self._stream_line_ids):
+                            changed_line_ids.add(self._stream_line_ids[index])
+            if changed_line_ids and self._stream_content_cache:
+                self._stream_content_cache = {
+                    key: content
+                    for key, content in self._stream_content_cache.items()
+                    if key[0] not in changed_line_ids
+                }
             used_bytes = used_rows = 0
             start = len(self._stream_lines)
             for index in range(len(self._stream_lines) - 1, -1, -1):
@@ -5510,8 +5598,7 @@ if TEXTUAL_AVAILABLE:
                 return
             self._remove_thinking_line()
             if not self._assistant_has_live_delta:
-                self._stream_lines.append("")
-                self._stream_lines.append("Assistant:")
+                self._append_stream_lines(["", "Assistant:"])
                 self._assistant_live_start_idx = len(self._stream_lines)
                 self._assistant_live_buffer = ""
                 self._assistant_live_line_count = 0  # will be set below
@@ -5618,23 +5705,21 @@ if TEXTUAL_AVAILABLE:
 
         def _write_chat_block(self, role: str, text: str) -> None:
             self._remove_thinking_line()
-            self._stream_lines.append("")
             labels = {"user": "You", "assistant": "Assistant", "custom": "Assistant"}
-            self._stream_lines.append(f"{labels.get(role, 'Assistant')}:")
             rendered_text = text
-            self._stream_lines.extend(self._format_chat_panel(role, rendered_text))
-            self._stream_lines.append("")
+            self._append_stream_lines(
+                ["", f"{labels.get(role, 'Assistant')}:", *self._format_chat_panel(role, rendered_text), ""]
+            )
             self._trim_stream()
 
         def _write_bounded_panel(self, heading: str, text: str) -> tuple[int, int]:
             self._remove_thinking_line()
-            self._stream_lines.append("")
-            self._stream_lines.append(heading)
+            self._append_stream_lines(["", heading])
             start = len(self._stream_lines)
             panel_lines = self._bounded_tool_panel(text, result=heading == "Result:")
-            self._stream_lines.extend(panel_lines)
+            self._append_stream_lines(panel_lines)
             end = len(self._stream_lines)
-            self._stream_lines.append("")
+            self._append_stream_lines([""])
             dropped = self._trim_stream()
             # Return post-trim indices so callers get positions that are
             # valid against the current (trimmed) _stream_lines list.
@@ -5652,11 +5737,11 @@ if TEXTUAL_AVAILABLE:
             if len(display_lines) > 40:
                 display_lines = ["Command display truncated", *display_lines[:40]]
             self._remove_thinking_line()
-            self._stream_lines.extend(("", "Command:"))
+            self._append_stream_lines(["", "Command:"])
             start = len(self._stream_lines)
-            self._stream_lines.extend(display_lines)
+            self._append_stream_lines(display_lines)
             end = len(self._stream_lines)
-            self._stream_lines.append("")
+            self._append_stream_lines([""])
             dropped = self._trim_stream()
             return start - dropped, end - dropped
 
@@ -5690,15 +5775,15 @@ if TEXTUAL_AVAILABLE:
         ) -> None:
             status = "cancelled" if cancelled else "timed out" if timed_out else f"exitCode={exit_code}"
             self._remove_thinking_line()
-            self._stream_lines.extend(("", "Result:"))
+            self._append_stream_lines(["", "Result:"])
             if output.rstrip():
-                self._stream_lines.extend(
+                self._append_stream_lines(
                     self._bounded_manual_panel(
                         output.rstrip(), stored=stored, truncated=truncated, full_output_path=full_output_path
                     )
                 )
-            self._stream_lines.extend(self._format_chat_panel("tool", f"[{status}]", pad_y=0))
-            self._stream_lines.append("")
+            self._append_stream_lines(self._format_chat_panel("tool", f"[{status}]", pad_y=0))
+            self._append_stream_lines([""])
             self._trim_stream()
 
         def _write_plan_block(self, text: str | None) -> None:
@@ -5707,7 +5792,7 @@ if TEXTUAL_AVAILABLE:
                 self._write_bounded_panel("Plan:", text)
                 return
             self._remove_thinking_line()
-            self._stream_lines.extend(("", "Plan: cleared", ""))
+            self._append_stream_lines(["", "Plan: cleared", ""])
             self._trim_stream()
 
         def _tool_result_preview_lines(self) -> int:
@@ -9460,7 +9545,7 @@ if TEXTUAL_AVAILABLE:
                                 self._schedule_stream_render()
                             else:
                                 end = self._assistant_live_start_idx + self._assistant_live_line_count
-                                self._stream_lines.insert(max(0, end), "")
+                                self._replace_stream_slice(max(0, end), max(0, end), [""])
                                 self._trim_stream()
                         else:
                             text = self._assistant_stream.strip()

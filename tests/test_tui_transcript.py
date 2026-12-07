@@ -25,7 +25,9 @@ async def test_transcript_prepares_unicode_rows_and_keeps_render_geometry_pure()
         stream = app.query_one("#stream", TranscriptWidget)
         values = ["表🙂e\u0301  ", "same", "same"]
         revisions = [(0,), (1,), (2,)]
-        stream.set_transcript([101, 102, 103], values, revisions, lambda index: Content(values[index]))
+        stream.set_transcript(
+            [101, 102, 103], values, revisions, lambda index, line_id, value: Content(value)
+        )
         height = stream.virtual_size.height
         rows = [stream.render_line(row).text for row in range(height)]
         assert stream.virtual_size.height == height
@@ -34,7 +36,9 @@ async def test_transcript_prepares_unicode_rows_and_keeps_render_geometry_pure()
 
         # Metadata-only replacement of one stable ID must invalidate its row,
         # while identical text under distinct IDs remains independent.
-        stream.set_transcript([101, 102, 103], values, [(0,), ("new-action",), (2,)], lambda index: Content(values[index]))
+        stream.set_transcript(
+            [101, 102, 103], values, [(0,), ("new-action",), (2,)], lambda index, line_id, value: Content(value)
+        )
         assert stream._line_revisions[1] == ("new-action",)
 
 
@@ -77,9 +81,83 @@ async def test_main_transcript_wraps_inside_padding_and_stable_scrollbar() -> No
                 # Also exercise the prewrapped completed-response paint path.
                 value = "界" * (stream._width // 2)
                 stream.set_transcript(
-                    [9999], [""], [0], lambda _: Content(""),
+                    [9999], [""], [0], lambda index, line_id, value: Content(""),
                     virtual_blocks={0: (1, {0: value}, lambda _: None)},
                 )
                 assert stream.render_line(0).text == value
                 assert stream.render_line(0).cell_length <= stream.content_size.width
             assert len(set(widths)) == 1
+
+
+@pytest.mark.asyncio
+async def test_transcript_reflow_uses_retained_snapshot_not_live_app_list() -> None:
+    """A reflow must never index the application's live (shorter) line list.
+
+    A scheduled render can be overtaken by a front trim, and a resize then
+    reflows the widget's retained snapshot.  The old callback read
+    ``app._stream_lines[index]`` and raised IndexError from a Textual resize
+    callback (a long compaction-heavy session crashed this way).
+    """
+    from textual.app import App, ComposeResult
+    from textual.content import Content
+
+    from one.modes.tui_transcript import TranscriptWidget
+
+    class TranscriptApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield TranscriptWidget(id="stream")
+
+    live = [f"line-{index}" for index in range(500)]
+    seen: list[tuple[int, int, str]] = []
+
+    def content(index: int, line_id: int, value: str) -> Content:
+        seen.append((index, line_id, value))
+        return Content(value)
+
+    app = TranscriptApp()
+    async with app.run_test(size=(40, 10)):
+        stream = app.query_one("#stream", TranscriptWidget)
+        stream.set_transcript(
+            list(range(1, 501)), list(live), [(index,) for index in range(500)], content
+        )
+        # Simulate the app having trimmed its live list between the scheduled
+        # render and this resize-driven reflow.
+        del live[:400]
+        stream.invalidate_wrap()
+
+        # Reflow completed against the retained 500-line snapshot.
+        assert stream.reflow_failures == 0
+        assert len(stream._line_heights) == 500
+        assert stream._offsets[-1] == sum(stream._line_heights)
+        assert stream.virtual_size.height == stream._offsets[-1]
+        # The callback only ever saw indexes/IDs/values from the snapshot.
+        assert all(0 <= index < 500 for index, _line_id, _value in seen)
+        assert all(value == f"line-{index}" for index, _line_id, value in seen)
+
+
+@pytest.mark.asyncio
+async def test_transcript_callback_failure_degrades_to_literal_text() -> None:
+    """A broken content callback must not abort a reflow or raise mid-paint."""
+    from textual.app import App, ComposeResult
+    from textual.content import Content
+
+    from one.modes.tui_transcript import TranscriptWidget
+
+    class TranscriptApp(App[None]):
+        def compose(self) -> ComposeResult:
+            yield TranscriptWidget(id="stream")
+
+    def boom(index: int, line_id: int, value: str) -> Content:
+        raise RuntimeError("bad renderer")
+
+    app = TranscriptApp()
+    async with app.run_test(size=(40, 10)):
+        stream = app.query_one("#stream", TranscriptWidget)
+        stream.set_transcript([7, 8], ["literal-a", "literal-b"], [0, 1], boom)
+        assert stream.content_failures == 2
+        assert stream.reflow_failures == 0
+        assert len(stream._line_heights) == 2
+        assert stream.render_line(0).text == "literal-a"
+        stream.invalidate_wrap()
+        assert len(stream._line_heights) == 2
+        assert stream.virtual_size.height == sum(stream._line_heights)
