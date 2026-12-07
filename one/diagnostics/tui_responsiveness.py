@@ -189,6 +189,12 @@ class StreamingDiagnostics:
         self.physical_rows = 0
         self.active_components = 0
         self.cache_size = 0
+        # Transcript reflow health.  These are counts only: a reflow failure
+        # resets widget geometry and heals on the next render, so the counters
+        # are the only observable signal that the self-heal path ran.
+        self.reflow_failures = 0
+        self.stale_lines = 0
+        self.geometry_mismatches = 0
         self.warnings: list[str] = []
 
     def _warn(self, message: str) -> None:
@@ -235,6 +241,18 @@ class StreamingDiagnostics:
         self.active_components = active_components
         self.cache_size = cache_size
 
+    def note_reflow_failure(self, count: int = 1) -> None:
+        self.reflow_failures += count
+        self._warn("transcript reflow self-healed; layout resynced on next frame")
+
+    def note_stale_snapshot(self) -> None:
+        self.stale_lines += 1
+        self._warn("transcript snapshot was shorter than the rendered line IDs")
+
+    def note_geometry_mismatch(self) -> None:
+        self.geometry_mismatches += 1
+        self._warn("transcript height/offset mismatch detected")
+
     def ttft_ms(self) -> float | None:
         if self.first_token_ns is None:
             return None
@@ -258,5 +276,8 @@ class StreamingDiagnostics:
             "physicalRows": self.physical_rows,
             "activeComponents": self.active_components,
             "cacheSize": self.cache_size,
+            "reflowFailures": self.reflow_failures,
+            "staleLines": self.stale_lines,
+            "geometryMismatches": self.geometry_mismatches,
             "warnings": list(self.warnings),
         }

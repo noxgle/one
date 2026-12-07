@@ -2364,3 +2364,53 @@ async def test_tui_compaction_progress_clears_on_end(tmp_path: Path):
                        "result": {"aborted": False, "skipped": True, "busy": True}})
         await pilot.pause()
         assert app._compaction_phase == ""
+
+
+@pytest.mark.asyncio
+async def test_tui_resize_during_pending_trim_reflows_without_index_error(tmp_path: Path):
+    """A resize/reflow between a scheduled render and a front trim must not crash.
+
+    Reproduction of the reported crash: a long compaction-heavy session trims
+    the live ``_stream_lines`` while a frame is still pending, then a layout
+    Resize asks the widget to reflow.  The widget's retained snapshot is longer
+    than the live list, so the app callback used to raise IndexError from a
+    Textual resize callback.
+    """
+    from textual.containers import VerticalScroll
+
+    from one.modes.tui_mode import _OneTextualApp
+    from one.modes.tui_transcript import TranscriptWidget
+
+    app = _OneTextualApp(_mk_app_session(tmp_path))
+    async with app.run_test(size=(60, 20)) as pilot:
+        await pilot.pause()
+        app._stream_lines.extend(f"row-{index}" for index in range(520))
+        app._render_stream()
+        await pilot.pause()
+        stream = app.query_one("#stream", TranscriptWidget)
+        before = int(stream.virtual_size.height)
+        assert before > 0
+
+        # Simulate a trim that lands after the widget snapshot but before the
+        # next frame (compaction/live-block churn).
+        del app._stream_lines[:440]
+        del app._stream_line_ids[:440]
+        del app._stream_line_values[:440]
+
+        # The resize path reflows immediately (as Textual does on layout).
+        stream.invalidate_wrap()
+        assert stream.reflow_failures == 0
+        assert stream._offsets[-1] == sum(stream._line_heights)
+        assert int(stream.virtual_size.height) == stream._offsets[-1]
+
+        # A following render heals the window and the newest row is reachable.
+        app._render_stream()
+        await pilot.pause()
+        container = app.query_one("#stream_container", VerticalScroll)
+        await pilot.pause()
+        container.scroll_end(animate=False, immediate=True)
+        await pilot.pause()
+        assert container.scroll_y == container.max_scroll_y
+        assert app._diagnostics.stale_lines == 0
+        assert app._diagnostics.geometry_mismatches == 0
+        assert "row-519" in "\n".join(app._stream_lines)

@@ -278,6 +278,25 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **TUI transcript crash and unreachable tail after trims** — a scheduled
+  transcript render could be overtaken by a front trim (compaction, live
+  block replacement, history windowing). A terminal/layout resize then asked the
+  widget to reflow its older, longer retained snapshot, but the content callback
+  indexed the application's newer, shorter line list and raised `IndexError`
+  from Textual's resize callback. The resize path swallowed that exception, which
+  left the widget with a stale wrapped height: the scrollbar sat at the bottom
+  while the newest rows were still unreachable, and only another resize
+  recovered the view. Transcript reflow now builds every line from the widget's
+  own validated snapshot (`index`, stable line ID, retained text) and degrades a
+  failing renderer to literal text, so a trim can no longer invalidate an
+  in-flight or resize-driven reflow. An incomplete reflow keeps the last
+  committed geometry rather than publishing a half-built layout, and remains
+  observable through `reflowFailures`/`staleLines`/`geometryMismatches`
+  diagnostics. In-place trim truncation now keeps the parallel value/ID
+  bookkeeping aligned (it used to mint fresh IDs and drop view links), and
+  `styles.height` is only reassigned when the wrapped total actually changes,
+  avoiding a redundant layout/Resize pass per frame.
+
 - **TUI keeps following new output during long runs** — the deferred tail-follow
   reconcile used a symmetric distance guard against the sampled scroll position.
   During a long agent run the viewport legitimately drifts downward (a previous

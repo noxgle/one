@@ -21,6 +21,12 @@ from textual.style import Style
 from textual.visual import Visual, visualize
 from textual.widgets import Static
 
+# A line callback receives the widget's own retained snapshot: the physical
+# index, the stable line ID, and the retained value.  It must never be handed
+# an index into the application's live list, because that list can be trimmed
+# between a scheduled render and a Textual resize/reflow.
+ContentForLine = Callable[[int, int, str], Content]
+
 
 class TranscriptWidget(Static):
     """A Static-compatible virtual transcript with the Textual line API.
@@ -34,11 +40,31 @@ class TranscriptWidget(Static):
         self._line_ids: list[int] = []
         self._line_values: list[str] = []
         self._line_revisions: list[object] = []
-        self._content_for_line: Callable[[int], Content] | None = None
+        self._content_for_line: ContentForLine | None = None
         self._line_rows: dict[int, list[Strip]] = {}
         self._line_heights: list[int] = []
         self._offsets: list[int] = [0]
         self._wrap_width = -1
+        # ``styles.height`` is only (re)assigned when the wrapped total actually
+        # changes.  Assigning it on every frame schedules another layout pass,
+        # and that self-induced Resize used to land inside a half-invalidated
+        # reflow.
+        self._applied_height: int | None = None
+        # Last committed geometry, kept so a failed reflow does not publish a
+        # zero height (which would itself trigger another Resize and spin the UI
+        # loop).  `needs_reflow` is what advertises the failure.
+        self._last_good_heights: list[int] = []
+        self._last_good_offsets: list[int] = [0]
+        # Width of the most recent wrap attempt (successful or not).  The app
+        # uses it to avoid re-entering an identical failed attempt from the
+        # layout callback that the failure itself schedules.
+        self.attempted_width: int | None = None
+        self.last_reflow_failed = False
+        # Presentation never raises out of a Textual callback.  Failures fall
+        # back to literal text and are counted for diagnostics instead.
+        self.content_failures = 0
+        self.reflow_failures = 0
+        self.last_failure = ""
         # Repeated tool preview rows occur under distinct retained IDs. Share
         # only fully styled/action-qualified strips, never an ID-only cache.
         self._shared_rows: OrderedDict[tuple[object, ...], tuple[list[Strip], int]] = OrderedDict()
@@ -61,7 +87,7 @@ class TranscriptWidget(Static):
         line_ids: Sequence[int],
         line_values: Sequence[str],
         line_revisions: Sequence[object],
-        content_for_line: Callable[[int], Content],
+        content_for_line: ContentForLine,
         *,
         virtual_blocks: dict[int, tuple[int, dict[int, str], Callable[[int], None]]] | None = None,
     ) -> None:
@@ -73,10 +99,12 @@ class TranscriptWidget(Static):
         }
         if len(ids) != len(values) or len(ids) != len(revisions) or len(set(ids)) != len(ids):
             raise ValueError("transcript IDs, values, and revisions must be aligned and unique")
-        old_by_id = {
-            line_id: (self._line_values[index], self._line_revisions[index], self._line_heights[index])
-            for index, line_id in enumerate(self._line_ids)
-        }
+        old_by_id: dict[int, tuple[str, object, int]] = {}
+        for index, line_id in enumerate(self._line_ids):
+            if index >= len(self._line_values) or index >= len(self._line_revisions):
+                continue
+            height = self._line_heights[index] if index < len(self._line_heights) else 0
+            old_by_id[line_id] = (self._line_values[index], self._line_revisions[index], height)
         self._line_ids, self._line_values, self._line_revisions = ids, values, revisions
         heights: list[int] = []
         width_changed = self._wrap_width != self._width
@@ -86,25 +114,38 @@ class TranscriptWidget(Static):
             # would paint old-width CJK/long rows over newly fetched rows.
             self._virtual_strips.clear()
             self._virtual_strip_bytes = 0
-        for index, (line_id, value, revision) in enumerate(zip(ids, values, revisions)):
-            previous = old_by_id.get(line_id)
-            changed = width_changed or previous is None or previous[:2] != (value, revision)
-            if changed:
-                self._line_rows.pop(line_id, None)
-                if index in virtual_blocks:
-                    # A completed block is one sparse logical source. Its rows
-                    # have no IDs/values/strips until a visible page arrives.
-                    rows = []
+        try:
+            for index, (line_id, value, revision) in enumerate(zip(ids, values, revisions)):
+                previous = old_by_id.get(line_id)
+                changed = width_changed or previous is None or previous[:2] != (value, revision)
+                if changed:
+                    self._line_rows.pop(line_id, None)
+                    if index in virtual_blocks:
+                        # A completed block is one sparse logical source. Its
+                        # rows have no IDs/values/strips until a page arrives.
+                        rows = []
+                    else:
+                        rows = self._wrap_line(index, content_for_line)
+                    heights.append(len(rows))
                 else:
-                    rows = self._wrap_line(index, content_for_line)
-                heights.append(len(rows))
-            else:
-                heights.append(previous[2])
-            if index in virtual_blocks:
-                heights[-1] = virtual_blocks[index][0]
+                    heights.append(previous[2])
+                if index in virtual_blocks:
+                    heights[-1] = virtual_blocks[index][0]
+        except Exception as exc:  # pragma: no cover - defensive presentation guard
+            # Do not publish a half-built geometry.  Snapshot inputs are already
+            # updated above, but the last good geometry and rows stay visible so
+            # the app can retry without a zero-height flap.
+            self._note_reflow_failure(exc)
+            self._restore_last_good_geometry()
+            self._wrap_width = -1
+            return
         retained = set(ids)
         self._line_rows = {line_id: rows for line_id, rows in self._line_rows.items() if line_id in retained}
         self._line_heights = heights
+        self._last_good_heights = list(heights)
+        self._last_good_offsets = list(self._offsets)
+        self.attempted_width = self._width
+        self.last_reflow_failed = False
         self._content_for_line = content_for_line
         self._wrap_width = self._width
         self._reindex()
@@ -126,24 +167,63 @@ class TranscriptWidget(Static):
             part = (
                 Content("")
                 if index in self._virtual_blocks
-                else self._content_for_line(index) if self._content_for_line else Content(self._line_values[index])
+                else self._content_at(index, self._content_for_line)
             )
             content = content.append(part)
         return content
 
     def invalidate_wrap(self) -> None:
-        """Invalidate rows after a width/theme change; reflow remains demand-led."""
+        """Invalidate rows after a width/theme change and reflow atomically.
+
+        The widget only ever wraps its own retained snapshot.  If a reflow
+        cannot complete, geometry is reset to the "needs resync" state instead
+        of leaving old offsets next to a freshly committed wrap width (which
+        used to hide the newest rows behind a stale ``max_scroll_y``).  This
+        method never raises: it is called from Textual resize/paint callbacks.
+        """
         self._line_rows.clear()
         self._virtual_strips.clear()
         self._virtual_strip_bytes = 0
+        # An explicit reflow is always attempted; the app's retry budget decides
+        # when a repeated attempt at a failed width is allowed.
         self._wrap_width = -1
         self._wrap_width = self._width
-        self._line_heights = [
-            self._line_heights[index] if index in self._virtual_blocks else len(self._wrap_line(index))
-            for index in range(len(self._line_ids))
-        ]
+        try:
+            heights = [
+                (
+                    self._line_heights[index]
+                    if index in self._virtual_blocks and index < len(self._line_heights)
+                    else len(self._wrap_line(index))
+                )
+                for index in range(len(self._line_ids))
+            ]
+        except Exception as exc:  # pragma: no cover - defensive presentation guard
+            self._note_reflow_failure(exc)
+            self._restore_last_good_geometry()
+            self._wrap_width = -1
+            return
+        self._line_heights = heights
+        self._last_good_heights = list(heights)
+        self._last_good_offsets = list(self._offsets)
+        self.attempted_width = self._width
+        self.last_reflow_failed = False
         self._reindex()
         self.refresh(layout=True)
+
+    def _restore_last_good_geometry(self) -> None:
+        """Keep the previously painted geometry after an incomplete reflow."""
+        if self._last_good_heights:
+            self._line_heights = list(self._last_good_heights)
+            self._offsets = list(self._last_good_offsets)
+            # Geometry is reused as-is: do not reassign height, so no new
+            # layout/Resize pass is scheduled from the failure path.
+            self.virtual_size = Size(self._width, self._offsets[-1])
+
+    def _note_reflow_failure(self, exc: BaseException) -> None:
+        self.reflow_failures += 1
+        self.last_reflow_failed = True
+        self.attempted_width = self._width
+        self.last_failure = f"reflow:{type(exc).__name__}"
 
     def on_resize(self, event: events.Resize) -> None:
         """Reflow after layout commits a new content width.
@@ -151,7 +231,12 @@ class TranscriptWidget(Static):
         The parent reserves a stable scrollbar gutter, so completed page heights
         cannot oscillate the available width as the scrollbar appears.
         """
-        if self._line_ids and self.content_size.width != self._wrap_width:
+        content_width = self.content_size.width
+        if self._line_ids and content_width > 0 and content_width != self._wrap_width:
+            if self.last_reflow_failed and content_width == self.attempted_width:
+                # Same width as the failed attempt: retry is driven by the app's
+                # bounded budget, not by a resize storm from the failure path.
+                return
             self.invalidate_wrap()
             self.call_after_refresh(lambda: self.app._render_stream())
 
@@ -161,17 +246,42 @@ class TranscriptWidget(Static):
         for height in self._line_heights:
             total += height
             self._offsets.append(total)
-        self.virtual_size = Size(self._width, total)
-        # A child of VerticalScroll needs a layout height as well as virtual_size.
-        self.styles.height = total
+        target = Size(self._width, total)
+        if self.virtual_size != target:
+            self.virtual_size = target
+        # A child of VerticalScroll needs a layout height as well as
+        # virtual_size, but re-assigning it each frame schedules a redundant
+        # layout (and Resize) pass.  Only commit real height changes.
+        if self._applied_height != total:
+            self._applied_height = total
+            self.styles.height = total
 
-    def _wrap_line(self, index: int, content_for_line: Callable[[int], Content] | None = None) -> list[Strip]:
+    def _content_at(self, index: int, content_for_line: ContentForLine | None) -> Content:
+        """Build one line from this widget's retained snapshot, never the app's list.
+
+        ``line_values``/``line_revisions`` are copied and validated inside
+        ``set_transcript``.  A callback failure degrades this line to literal
+        retained text; it must never break a reflow or a Textual callback.
+        """
+        value = self._line_values[index]
         line_id = self._line_ids[index]
+        if content_for_line is None:
+            return Content(value)
+        try:
+            return content_for_line(index, line_id, value)
+        except Exception as exc:  # pragma: no cover - defensive presentation guard
+            self.content_failures += 1
+            self.last_failure = f"content:{type(exc).__name__}"
+            return Content(value)
+
+    def _wrap_line(self, index: int, content_for_line: ContentForLine | None = None) -> list[Strip]:
         width = self._width
+        if not 0 <= index < len(self._line_ids):
+            return [Strip.blank(width, self.visual_style.rich_style)]
+        line_id = self._line_ids[index]
         rows = self._line_rows.get(line_id)
         if rows is None:
-            getter = content_for_line or self._content_for_line
-            content = getter(index) if getter else Content(self._line_values[index])
+            content = self._content_at(index, content_for_line or self._content_for_line)
             # Each logical entry owns its row boundary.  Retained Content was
             # historically assembled with a trailing newline for Static.
             if content.plain.endswith("\n"):
@@ -180,7 +290,7 @@ class TranscriptWidget(Static):
                 content.plain,
                 tuple((span.start, span.end, str(span.style)) for span in content._spans),
                 width,
-                self._line_revisions[index],
+                self._line_revisions[index] if index < len(self._line_revisions) else None,
             )
             shared = self._shared_rows.get(signature)
             if shared is not None:
