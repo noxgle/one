@@ -40,6 +40,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "constraints": {"enabled": True, "maxTokens": 2000, "overflowPolicy": "archive"},
         "failure": {"mode": "keep_history", "latchAfter": 2},
         "send": {"minOutputTokens": "auto"},
+        "fidelity": {"enabled": True, "maxMessages": 20, "maxTokens": 6000},
         "elideToolResults": True,
         "native": {"chatgpt": "auto", "anthropic": "off"},
         "rehydrate": {"enabled": False, "maxFiles": 5, "maxTokens": 12000},
@@ -440,7 +441,7 @@ class SettingsManager:
         boolean(settings, "cacheAware", True)
         boolean(settings, "elideToolResults", True)
         choice(settings, "strategy", "auto", ("auto", "local_cache_aware", "local_separate", "extractive", "native_openai"))
-        for key in ("buffer", "summary", "constraints", "failure", "send", "native", "rehydrate", "precompute"):
+        for key in ("buffer", "summary", "constraints", "failure", "send", "fidelity", "native", "rehydrate", "precompute"):
             if not isinstance(settings.get(key), dict):
                 settings[key] = deepcopy(defaults[key])
 
@@ -464,6 +465,10 @@ class SettingsManager:
         value = send.get("minOutputTokens")
         if value != "auto" and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
             send["minOutputTokens"] = "auto"
+        fidelity = settings["fidelity"]
+        boolean(fidelity, "enabled", True)
+        integer(fidelity, "maxMessages", 20, 0)
+        integer(fidelity, "maxTokens", 6000, 0)
         native = settings["native"]
         choice(native, "chatgpt", "auto", ("auto", "off"))
         choice(native, "anthropic", "off", ("auto", "off"))
@@ -511,6 +516,24 @@ class SettingsManager:
 
     def get_compaction_native(self) -> dict[str, Any]:
         return self.get_compaction_settings()["native"]
+
+    def get_compaction_fidelity(self) -> dict[str, Any]:
+        """Bounded restoration of recent elided tool output for summarization.
+
+        ``enabled: false`` or a zero limit restores nothing, which reproduces the
+        pre-fidelity behaviour exactly (the summary sees the elided projection).
+        """
+        settings = self.get_compaction_settings().get("fidelity", {})
+        if not isinstance(settings, dict):
+            settings = {}
+        enabled = settings.get("enabled", True) is not False
+
+        def bounded(key: str, default: int) -> int:
+            value = settings.get(key, default)
+            return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else default
+
+        return {"enabled": enabled, "maxMessages": bounded("maxMessages", 20),
+                "maxTokens": bounded("maxTokens", 6000)}
 
     def get_compaction_rehydrate(self) -> dict[str, Any]:
         return self.get_compaction_settings()["rehydrate"]

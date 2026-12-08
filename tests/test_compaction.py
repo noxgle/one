@@ -1906,3 +1906,61 @@ async def test_preflight_does_not_abort_when_model_window_unknown(tmp_path):
     # The key assertion: no _CompactionInputError aborted the turn.
     assert provider.calls >= 1
     assert agent.messages[-1]["role"] == "assistant"
+
+
+@pytest.mark.asyncio
+async def test_v2_auto_compaction_truncates_when_candidate_is_unsendable(tmp_path, monkeypatch):
+    """P5: an ordinary auto compaction must not skip and then overflow.
+
+    Previously only ``survival`` reasons (preflight / context-limit retry) could
+    fall through to L5, so an ``auto`` compaction at ~80% skipped with
+    ``no_safe_reduction`` and the *next* request failed at ~90% with
+    "Request needs N tokens". Truncation is now allowed whenever the candidate
+    is genuinely unsendable, regardless of the trigger reason.
+    """
+    from one.core.compaction.retention import RetentionPlan
+
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 2000, "minKeptMessages": 2,
+    }}, model=ModelInfo("openai", "small", context_window=9000))
+    _seed_agentic_loop(agent, steps=12, tool_chars=200)
+    total = len(agent.messages)
+    monkeypatch.setattr("one.core.agent_session.plan_retention",
+                        lambda *a, **k: RetentionPlan(total - 6, 100, "ok"))
+
+    async def fake_exact(messages=None, **kw):
+        if messages and any(isinstance(m, dict) and m.get("customType") == "compaction_summary"
+                            for m in messages):
+            return 9500
+        return 1000
+    monkeypatch.setattr(agent, "_exact_request_tokens", fake_exact)
+
+    result = await agent.compact(reason="auto")
+    assert result["skipped"] is False, result
+    assert result.get("strategy") == "truncate", result
+    assert agent.session_manager.get_last_compaction().get("strategy") == "truncate"
+
+
+@pytest.mark.asyncio
+async def test_v2_auto_compaction_still_declines_when_candidate_is_sendable(tmp_path, monkeypatch):
+    """P5 guard: hysteresis is preserved for a sendable-but-over-trigger candidate."""
+    from one.core.compaction.retention import RetentionPlan
+
+    agent = _mk_agent(tmp_path, {"compaction": {
+        "experimentalV2": True, "summarizeWithModel": False,
+        "recentTokens": 2000, "minKeptMessages": 2,
+    }}, model=ModelInfo("openai", "small", context_window=9000))
+    _seed_agentic_loop(agent, steps=12, tool_chars=200)
+    total = len(agent.messages)
+    monkeypatch.setattr("one.core.agent_session.plan_retention",
+                        lambda *a, **k: RetentionPlan(total - 6, 100, "ok"))
+    async def fake_exact(messages=None, **kw):
+        return 1000
+    monkeypatch.setattr(agent, "_exact_request_tokens", fake_exact)
+    monkeypatch.setattr(agent, "_v2_should_compact", lambda tokens: True)
+
+    result = await agent.compact(reason="auto")
+    assert result["skipped"] is True, result
+    assert result["skipReason"] == "no_safe_reduction"
+    assert agent.session_manager.get_last_compaction() is None

@@ -9,6 +9,8 @@ import json
 from collections.abc import Callable
 from typing import Any
 
+from one.core.tool_observation import observation_digest
+
 
 def prune_stale_tool_outputs(
     messages: list[dict[str, Any]],
@@ -133,11 +135,15 @@ def prune_tool_outputs_with_evidence(
         tool = payload.get("tool")
         tool_name = tool[:128] if isinstance(tool, str) else "unknown"
         original_text = content if isinstance(content, str) else str(content)
-        digest = original_text[: max(0, digest_chars)]
+        # The digest describes the *outcome*, never the request envelope: the
+        # arguments (commands, absolute paths, query strings) and provider
+        # bookkeeping must not survive into context or a checkpoint. Redaction
+        # (credentials, ANSI, home paths) is part of that description.
+        digest = observation_digest(payload, max(0, digest_chars))
         replacement: dict[str, Any] = {
             "tool": tool_name,
             "pruned": True,
-            "evidenceId": evidence_id[:64],
+            "evidenceId": evidence_id,
             "digest": digest,
             "originalSizeChars": len(original_text),
             "notice": marker[:512],

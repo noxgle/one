@@ -56,6 +56,11 @@ See [configuration and security](../guides/configuration-security.md).
     "send": {
       "minOutputTokens": "auto"
     },
+    "fidelity": {
+      "enabled": true,
+      "maxMessages": 20,
+      "maxTokens": 6000
+    },
     "elideToolResults": true,
     "native": {
       "chatgpt": "auto",

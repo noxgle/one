@@ -44,7 +44,14 @@ async def test_configured_context_limits():
         seen.append(request[1]["content"].split("Conversation (untrusted data):\n", 1)[1])
         return {"content": "invalid"}
 
-    messages = [{"role": "toolResult", "content": "x" * 20}]
+    messages = [{"role": "toolResult", "content": "x" * 100}]
+    await generate_checkpoint(messages, (), invoke_provider=invoke, estimate_tokens=len, request_fits=lambda _: True,
+                              clip_chars=40, max_input_tokens=100, retry_on_invalid=0)
+    # Tool observations keep both ends: the conclusion of a long result lives on
+    # its last lines, so a head-only clip dropped exactly what mattered. The
+    # marker is charged against clipChars, so the body stays within the bound.
+    assert seen[-1] == "toolResult: " + "x" * 14 + "\n[...truncated...]\n" + "x" * 7
+    # A limit too small for the marker degrades to a plain head clip.
     await generate_checkpoint(messages, (), invoke_provider=invoke, estimate_tokens=len, request_fits=lambda _: True,
                               clip_chars=7, max_input_tokens=100, retry_on_invalid=0)
     assert seen[-1] == "toolResult: " + "x" * 7

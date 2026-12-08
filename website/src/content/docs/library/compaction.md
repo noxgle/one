@@ -333,6 +333,54 @@ verbatim retention separately on 14 directive patterns and 24 concrete
 English/Polish directives, including exact provenance assertions. These are
 finite probes, not a guarantee for arbitrary natural language or model output.
 
+### What a checkpoint may quote
+
+A checkpoint is durable and self-contained: after every evidence segment has
+expired it must still describe what happened. It therefore carries one short,
+sanitised **outcome** line per tool observation rather than a slice of the
+provider payload. Concretely:
+
+- `# Important Context` holds at most three items, each at most 240 characters,
+  with the whole section bounded to 1200 characters. Repeated observations are
+  deduplicated.
+- Successes and failures are separated. A failed observation belongs in
+  `## Blocked`, a successful one in `# Important Context`, so three recent
+  successes can never hide a failure.
+- A line names the tool and its outcome — `bash: error — ModuleNotFoundError …
+  ev:<full evidenceId>`. The `evidenceId` is copied **verbatim**: it is an
+  additional route to the full record, not the context itself, and session
+  storage matches ids exactly (no prefixes are resolved).
+- Request arguments (`args`, `command`, `patchText`), provider bookkeeping
+  (`pruned`, `notice`, `evidenceInstruction`) and serialized JSON envelopes are
+  never reproduced. Credentials, ANSI escapes and home paths are redacted.
+- The extractive fallback must pass the same strict residue guard as a model
+  candidate. If the result cannot fit it degrades deterministically —
+  important context first, then the file list, then a minimal shape that keeps
+  the objective and ledger — instead of failing as `invalid_fallback`.
+- An empty constraint ledger renders as the literal `None`, so the model is not
+  invited to describe the absence of constraints.
+
+L1 pruning markers use the same digest helper (`one/core/tool_observation.py`),
+so the text a marker exposes and the text a checkpoint quotes cannot drift.
+
+### Two views of the same history
+
+Elision exists to shrink the *request*, but it must not decide what the
+summarizer is allowed to *know*. Compaction therefore keeps two views:
+
+- the **planning view** (elided) sets the retention boundary, the truncation
+  plan and the committed tail — that is what actually has to fit;
+- the **summary view** is what the checkpoint prompt reads. Its most recent
+  elided results are restored from the pre-elision history under a hard budget
+  (`compaction.fidelity`: at most 20 messages and 6000 tokens by default).
+  Older results stay markers, so the summary request remains bounded.
+
+`fidelity.enabled: false` (or a zero limit) restores nothing and reproduces the
+previous behaviour exactly. Per-message clipping in the summary prompt keeps both
+ends of a long tool result (70% head, 30% tail, with an explicit
+`[...truncated...]` marker): a tool's conclusion is usually its last lines, so a
+head-only clip dropped exactly the part the checkpoint needed.
+
 ## Deterministic ladder, L5 truncation and `impossible`
 
 The V2 reduction ladder is ordered and each tier is a real, measurable
@@ -347,10 +395,18 @@ compaction is committed):
 - **L5 truncation** (`force_truncate`) — a deterministic, projection-only last
   resort. It keeps the summary and required constraint/plan/derivative blocks
   pinned, then keeps the newest replay-safe suffix of the retained tail. It
-  runs only for a survival compaction (`auto_preflight` / `context_limit_retry`)
-  whose candidate is genuinely unsendable, and commits with `strategy:
-  "truncate"`. It never cuts an atomic message/tool pair or a provider payload
+  runs whenever the compacted candidate is genuinely **unsendable** — either a
+  survival compaction (`auto_preflight` / `context_limit_retry`) or an ordinary
+  `auto` compaction whose summary plus tail leaves no room for the minimum
+  output — and commits with `strategy: "truncate"`. A candidate that is merely
+  above the soft trigger but still sendable keeps the hysteresis and is
+  declined. It never cuts an atomic message/tool pair or a provider payload
   larger than the window.
+
+  This closes the “skip at 80%, abort at 90%” loop: an `auto` compaction that
+  could already see the candidate would not fit used to skip with
+  `no_safe_reduction` and leave the next request to overflow. Truncating there
+  is the only outcome that keeps the turn alive.
 
 When even the pinned summary/derivatives or the newest atomic message cannot
 fit, the planner returns an explicit `impossible` outcome rather than truncating

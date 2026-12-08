@@ -218,3 +218,92 @@ def test_evidence_gated_pruning_only_elides_backed_outputs() -> None:
     assert "BACKED-SECRET" not in json.dumps({k: v for k, v in marker.items() if k != "digest"})
     # Original message unchanged.
     assert "BACKED-SECRET" in backed["content"]
+
+
+def test_evidence_pruning_digest_describes_outcome_not_request() -> None:
+    """The digest is what a checkpoint copies; it must not carry the envelope."""
+    from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
+
+    content = json.dumps({
+        "ok": True, "tool": "bash",
+        "args": {"command": "cd /home/picon/workspace/quantiva && python3 -c 'import flask_admin'"},
+        "result": "Module loaded, 42 routes\n" + "route detail line\n" * 200,
+        "evidenceId": "ev-123",
+    })
+    messages = [{"role": "user", "content": "go"}, {"role": "toolResult", "content": content}]
+
+    view, stats = prune_tool_outputs_with_evidence(
+        messages, recent_tokens=0, min_result_tokens=1, marker="stale",
+        estimate_tokens=_tokens, evidence_exists=lambda eid: True,
+    )
+    assert stats["count"] == 1
+    marker = json.loads(view[1]["content"])
+    assert marker["digest"] == "Module loaded, 42 routes"
+    assert "args" not in marker["digest"] and "command" not in marker["digest"]
+    assert "quantiva" not in marker["digest"] and "/home/picon" not in marker["digest"]
+    # The full id is preserved: SessionManager matches ids exactly, no prefixes.
+    assert marker["evidenceId"] == "ev-123"
+
+
+def test_evidence_pruning_digest_redacts_credentials_and_url_queries() -> None:
+    from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
+
+    content = json.dumps({
+        "ok": False, "tool": "web_connect",
+        "args": {"url": "https://api.example.com/v1/prices?api_key=SUPERSECRET&symbol=BTC"},
+        "error": "HTTP 401 for key=SUPERSECRET using Bearer TOPSECRETTOKEN " + "x" * 800,
+        "evidenceId": "ev-9",
+    })
+    messages = [{"role": "user", "content": "go"}, {"role": "toolResult", "content": content}]
+
+    view, _ = prune_tool_outputs_with_evidence(
+        messages, recent_tokens=0, min_result_tokens=1, marker="stale",
+        estimate_tokens=_tokens, evidence_exists=lambda eid: True,
+    )
+    digest = json.loads(view[1]["content"])["digest"]
+    assert "SUPERSECRET" not in digest and "TOPSECRETTOKEN" not in digest
+    assert "HTTP 401" in digest
+
+
+def test_evidence_pruning_digest_shortens_home_paths_and_strips_ansi() -> None:
+    """The home directory is derived from the host, never hard-coded.
+
+    A literal ``/home/picon`` made this test pass locally and fail on CI, where
+    the runner's home is ``/home/runner``.
+    """
+    import os
+
+    from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
+
+    home = os.path.expanduser("~")
+    content = json.dumps({
+        "ok": True, "tool": "bash",
+        "result": f"\x1b[31m{home}/workspace/one built\x1b[0m\n" + "noise\n" * 300,
+        "evidenceId": "ev-7",
+    })
+    messages = [{"role": "user", "content": "go"}, {"role": "toolResult", "content": content}]
+
+    view, _ = prune_tool_outputs_with_evidence(
+        messages, recent_tokens=0, min_result_tokens=1, marker="stale",
+        estimate_tokens=_tokens, evidence_exists=lambda eid: True,
+    )
+    digest = json.loads(view[1]["content"])["digest"]
+    assert "\x1b" not in digest
+    assert home not in digest
+    assert digest == "~/workspace/one built"
+
+
+def test_evidence_pruning_keeps_legacy_markers_parseable() -> None:
+    """Re-pruning an already pruned message stays a no-op (idempotency)."""
+    from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
+
+    content = json.dumps({
+        "tool": "bash", "pruned": True, "evidenceId": "ev-1", "digest": "old",
+        "originalSizeChars": 100, "notice": "n", "evidenceInstruction": "i",
+    })
+    messages = [{"role": "user", "content": "go"}, {"role": "toolResult", "content": content}]
+    view, stats = prune_tool_outputs_with_evidence(
+        messages, recent_tokens=0, min_result_tokens=1, marker="stale",
+        estimate_tokens=_tokens, evidence_exists=lambda eid: True,
+    )
+    assert stats["count"] == 0 and view == messages
