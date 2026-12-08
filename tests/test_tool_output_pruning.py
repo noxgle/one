@@ -266,11 +266,19 @@ def test_evidence_pruning_digest_redacts_credentials_and_url_queries() -> None:
 
 
 def test_evidence_pruning_digest_shortens_home_paths_and_strips_ansi() -> None:
+    """The home directory is derived from the host, never hard-coded.
+
+    A literal ``/home/picon`` made this test pass locally and fail on CI, where
+    the runner's home is ``/home/runner``.
+    """
+    import os
+
     from one.core.tool_output_pruning import prune_tool_outputs_with_evidence
 
+    home = os.path.expanduser("~")
     content = json.dumps({
         "ok": True, "tool": "bash",
-        "result": "\x1b[31m/home/picon/workspace/one built\x1b[0m\n" + "noise\n" * 300,
+        "result": f"\x1b[31m{home}/workspace/one built\x1b[0m\n" + "noise\n" * 300,
         "evidenceId": "ev-7",
     })
     messages = [{"role": "user", "content": "go"}, {"role": "toolResult", "content": content}]
@@ -281,7 +289,7 @@ def test_evidence_pruning_digest_shortens_home_paths_and_strips_ansi() -> None:
     )
     digest = json.loads(view[1]["content"])["digest"]
     assert "\x1b" not in digest
-    assert "/home/picon" not in digest
+    assert home not in digest
     assert digest == "~/workspace/one built"
 
 
