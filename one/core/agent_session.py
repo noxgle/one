@@ -29,6 +29,7 @@ from urllib.parse import urlsplit, urlunsplit
 from one.core.activity_watchdog import ActivityWatchdog
 from one.core.compaction.checkpoint import CheckpointFailure, generate_checkpoint
 from one.core.compaction.constraints import extract_constraints_with_archive, render_ledger
+from one.core.compaction.fidelity import restore_recent_elisions
 from one.core.compaction.native import NativeCompactionView, native_eligible, native_retryable
 from one.core.compaction.policy import should_compact, trigger_threshold
 from one.core.compaction.projection import project_compaction_summary
@@ -6135,6 +6136,11 @@ class AgentSession:
             source_messages = ([m for m in self.messages if m.get("customType") not in COMPACTION_DERIVATIVE_TYPES]
                                if v2 else self.messages)
             total = len(source_messages)
+            # P2: elision is a *planning* device. The summarizer must still read
+            # what actually happened, so the pre-elision history is kept here and
+            # only its most recent results are restored into the summary view
+            # (see ``summary_history`` below).
+            original_source = list(source_messages) if v2 else None
             manual = reason == "manual"
             elision_stats: dict[str, int] | None = None
             if v2:
@@ -6291,6 +6297,19 @@ class AgentSession:
             # existing synthetic summary so repeated manual compactions do not
             # accumulate summaries that cannot be reconstructed from persistence.
             dropped = source_messages if keep_start == 0 else source_messages[:keep_start]
+            summary_history = dropped
+            if v2 and original_source is not None:
+                # Same indices: pruning replaces entries in place without
+                # changing the list length, so this is an aligned overlay.
+                dropped_original = (original_source if keep_start == 0
+                                    else original_source[:keep_start])
+                fidelity = self.settings_manager.get_compaction_fidelity()
+                if fidelity["enabled"]:
+                    summary_history = restore_recent_elisions(
+                        dropped_original, dropped,
+                        estimate_tokens=self._approx_message_tokens,
+                        max_messages=fidelity["maxMessages"], max_tokens=fidelity["maxTokens"],
+                    )
             tokens_before = sum(self._approx_message_tokens(m) for m in dropped)
 
             # Extension hooks: experimental.session.compacting (opencode contract).
@@ -6393,7 +6412,7 @@ class AgentSession:
                     previous = str(previous_entry.get("summary") or "")
                     objective_match = re.search(r"(?ms)^# Objective\s*\n(.*?)(?=^# |\Z)", previous)
                     previous_objective = objective_match.group(1).strip() if objective_match else ""
-                    history = [m for m in dropped if m.get("customType") != "compaction_summary"]
+                    history = [m for m in summary_history if m.get("customType") != "compaction_summary"]
                     history += [{"role": "extension_context", "content": c.get("content", "")} for c in context_items]
                     config = self.settings_manager.get_compaction_summary()
                     provider = self.providers.get(self.model.provider) if self.model else None
