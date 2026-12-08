@@ -250,7 +250,8 @@ def register(ctx):
     agent = _mk_agent(
         tmp_path,
         extensions=[ext],
-        settings_override={"compaction": {"recentTokens": 100, "minKeptMessages": 2, "summarizeWithModel": False}},
+        settings_override={"compaction": {"experimentalV2": False, "recentTokens": 100,
+                                          "minKeptMessages": 2, "summarizeWithModel": False}},
     )
     # Enough messages so compaction drops something.
     for i in range(40):

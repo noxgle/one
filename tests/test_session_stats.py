@@ -121,7 +121,7 @@ async def test_compaction_time_persists_and_old_entries_are_ignored(tmp_path: Pa
     session_dir = tmp_path / "sessions"
     manager = SessionManager.create(str(tmp_path), str(session_dir))
     agent = AgentSession(
-        manager, SettingsManager.in_memory({"compaction": {"summarizeWithModel": False}}),
+        manager, SettingsManager.in_memory({"compaction": {"experimentalV2": False, "summarizeWithModel": False}}),
         ModelRegistry.create(AuthStorage.in_memory()), _Loader(), None, "medium",
     )
     for i in range(2):

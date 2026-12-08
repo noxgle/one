@@ -4848,8 +4848,11 @@ class AgentSession:
     def _native_tool_definitions(self) -> list[dict[str, Any]]:
         visible_tools = self._model_visible_tools()
         definitions = native_tool_definitions(visible_tools)
-        if self._mcp_manager is not None:
-            for tool in self._mcp_manager.tools():
+        # A manager may expose only ``server_status`` (lightweight test doubles,
+        # read-only diagnostics). Tool discovery is optional, not assumed.
+        discover = getattr(self._mcp_manager, "tools", None) if self._mcp_manager is not None else None
+        if callable(discover):
+            for tool in discover():
                 if tool.name not in visible_tools or tool.name in all_tools:
                     continue
                 schema = getattr(tool, "input_schema", None)

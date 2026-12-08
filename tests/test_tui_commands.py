@@ -602,7 +602,7 @@ async def test_tui_manual_compact_short_history_with_custom_instructions(tmp_pat
 
     session = _mk_app_session(
         tmp_path,
-        settings_override={"compaction": {"summarizeWithModel": False}},
+        settings_override={"compaction": {"experimentalV2": False, "summarizeWithModel": False}},
     )
     for role, content in [("user", "Please inspect the parser."), ("assistant", "I will inspect it.")]:
         session.session_manager.append_message({"role": role, "content": content})

@@ -160,7 +160,7 @@ async def test_synthetic_legacy_summary_contract(tmp_path, fixture):
         ]
     provider = _Provider(["SYNTHETIC SUMMARY"])
     agent = _mk_agent(tmp_path, {"compaction": {
-        "summarizeWithModel": True, "recentTokens": 4, "minKeptMessages": 2,
+        "experimentalV2": False, "summarizeWithModel": True, "recentTokens": 4, "minKeptMessages": 2,
     }}, provider=provider)
     for message in messages:
         if message.get("customType") == "plan":
@@ -194,7 +194,7 @@ async def test_synthetic_legacy_summary_contract(tmp_path, fixture):
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("provider", "failure"), [(_FailProvider(), "error"), (_Provider([""]), "empty")])
 async def test_summary_failure_is_recorded_without_diagnostics(tmp_path, provider, failure):
-    agent = _mk_agent(tmp_path, {"compaction": {"summarizeWithModel": True}}, provider=provider)
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False, "summarizeWithModel": True}}, provider=provider)
     _seed(agent, 2)
     events = []
     agent.subscribe(events.append)
@@ -223,7 +223,7 @@ async def test_compaction_usage_and_retained_tokens(tmp_path, reported):
                 "prompt_tokens_details": {"cached_tokens": 40},
             } if reported else {}, stop_reason="stop")
 
-    agent = _mk_agent(tmp_path, {"compaction": {"summarizeWithModel": True}}, provider=UsageProvider([]))
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False, "summarizeWithModel": True}}, provider=UsageProvider([]))
     _seed(agent, 2)
     await agent.compact()
     entry = agent.session_manager.get_last_compaction()
@@ -342,7 +342,7 @@ def test_context_overflow_recognition_parses_llama_cpp_sizes_and_code_fallback_i
 async def test_compact_keeps_recent_window_and_summary_message(tmp_path):
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": False, "recentTokens": 40, "minKeptMessages": 2}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": False, "recentTokens": 40, "minKeptMessages": 2}},
     )
     _seed(agent)
     total = len(agent.messages)
@@ -392,7 +392,7 @@ async def test_manual_compact_empty_history_still_skips(tmp_path):
 
 @pytest.mark.asyncio
 async def test_manual_compact_summarizes_short_history_and_persists(tmp_path):
-    agent = _mk_agent(tmp_path, {"compaction": {"summarizeWithModel": False}})
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False, "summarizeWithModel": False}})
     _seed(agent, count=2)
     original = list(agent.messages)
     events: list[dict[str, Any]] = []
@@ -417,7 +417,7 @@ async def test_manual_compact_summarizes_short_history_and_persists(tmp_path):
 
 @pytest.mark.asyncio
 async def test_repeated_manual_compact_short_history_replaces_summary_and_reconstructs(tmp_path):
-    agent = _mk_agent(tmp_path, {"compaction": {"summarizeWithModel": False}})
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False, "summarizeWithModel": False}})
     _seed(agent, count=2)
     original = list(agent.messages)
 
@@ -459,7 +459,7 @@ async def test_compact_custom_instructions_skips_model(tmp_path):
     provider = _Provider(["MODEL SUMMARY"])
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True, "recentTokens": 30, "minKeptMessages": 2}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True, "recentTokens": 30, "minKeptMessages": 2}},
         provider=provider,
     )
     _seed(agent, count=15)
@@ -474,7 +474,7 @@ async def test_manual_compact_custom_instructions_summarizes_short_history(tmp_p
     provider = _Provider(["MODEL SUMMARY"])
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True}},
         provider=provider,
     )
     _seed(agent, count=2)
@@ -492,7 +492,7 @@ async def test_manual_compact_short_history_uses_model_summary(tmp_path):
     provider = _Provider(["MODEL SUMMARY"])
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True}},
         provider=provider,
     )
     _seed(agent, count=2)
@@ -509,7 +509,7 @@ async def test_compaction_does_not_supply_live_callbacks_or_emit_live_events(tmp
     provider = _CallbackProvider()
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True}},
         provider=provider,
     )
     _seed(agent, count=2)
@@ -531,7 +531,7 @@ async def test_compact_summarize_rolling_with_previous_summary(tmp_path):
     provider = _Provider(["FIRST SUMMARY", "SECOND SUMMARY"])
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True, "recentTokens": 40, "minKeptMessages": 2}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True, "recentTokens": 40, "minKeptMessages": 2}},
         provider=provider,
     )
     _seed(agent)
@@ -561,7 +561,7 @@ async def test_compact_summarize_rolling_with_previous_summary(tmp_path):
 async def test_compact_summarize_fallback_literal_on_error(tmp_path):
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"summarizeWithModel": True, "recentTokens": 40, "minKeptMessages": 2}},
+        {"compaction": {"experimentalV2": False, "summarizeWithModel": True, "recentTokens": 40, "minKeptMessages": 2}},
         provider=_FailProvider(),
     )
     _seed(agent)
@@ -576,7 +576,7 @@ async def test_auto_compaction_triggers_above_threshold(tmp_path):
     provider = _Provider(["DONE"])
     agent = _mk_agent(
         tmp_path,
-        {"compaction": {"enabled": True, "thresholdPercent": 0.0, "recentTokens": 4, "minKeptMessages": 1, "summarizeWithModel": False}},
+        {"compaction": {"experimentalV2": False, "enabled": True, "thresholdPercent": 0.0, "recentTokens": 4, "minKeptMessages": 1, "summarizeWithModel": False}},
         provider=provider,
     )
     events: list[dict[str, Any]] = []
@@ -1129,7 +1129,7 @@ async def test_wait_for_idle_waits_for_compaction(tmp_path):
 
 @pytest.mark.asyncio
 async def test_disabled_v2_knobs_do_not_change_legacy_compaction(tmp_path):
-    base = {"summarizeWithModel": True, "recentTokens": 50, "minKeptMessages": 2}
+    base = {"experimentalV2": False, "summarizeWithModel": True, "recentTokens": 50, "minKeptMessages": 2}
     variants = [base, {**base, "experimentalV2": False, "strategy": "extractive", "cacheAware": False,
                        "buffer": {"percent": 99, "minTokens": 1},
                        "summary": {"maxOutputTokens": 1}, "constraints": {"enabled": False},
@@ -1655,7 +1655,7 @@ async def test_summarizer_request_is_charged_its_own_size_not_full_history(tmp_p
 
 def test_current_request_tokens_honors_the_passed_request(tmp_path):
     """A small auxiliary request must be estimated as itself, not as the history."""
-    agent = _mk_agent(tmp_path, {"compaction": {"summarizeWithModel": False}})
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False, "summarizeWithModel": False}})
     _seed_tool_heavy(agent, 8, 20_000)
     small = [{"role": "system", "content": "summarize"},
              {"role": "user", "content": "short prompt"}]
@@ -1964,3 +1964,23 @@ async def test_v2_auto_compaction_still_declines_when_candidate_is_sendable(tmp_
     assert result["skipped"] is True, result
     assert result["skipReason"] == "no_safe_reduction"
     assert agent.session_manager.get_last_compaction() is None
+
+
+def test_native_tool_definitions_tolerate_a_manager_without_tools(tmp_path):
+    """A manager exposing only server_status must not break token estimation.
+
+    Regression: enabling V2 by default made ``_estimate_wire_request_tokens``
+    call ``_native_tool_definitions`` on every request, which assumed
+    ``_mcp_manager.tools()`` exists. Lightweight managers (diagnostics, test
+    doubles) only implement ``server_status``.
+    """
+    agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}})
+
+    class _StatusOnly:
+        def server_status(self):
+            return [{"name": "demo", "enabled": True, "running": True, "tools": ["a"]}]
+
+    agent._mcp_manager = _StatusOnly()
+    definitions = agent._native_tool_definitions()
+    assert isinstance(definitions, list)
+    assert agent._estimate_request_tokens() > 0

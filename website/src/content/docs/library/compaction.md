@@ -81,11 +81,13 @@ Offline coverage: `tests/test_handoff.py`, the handoff cases in
 
 ## P0 settings and telemetry
 
-The normalized `compaction` settings expose `experimentalV2` (default false),
+The normalized `compaction` settings expose `experimentalV2` (default true),
 `strategy`, `cacheAware`, and the `buffer`, `summary`, `constraints`, `failure`,
 `native`, `rehydrate`, and `precompute` sections through explicit getters.
-With `experimentalV2` false, legacy behavior remains in force. With it true,
-the retention, structured checkpoint and failure policy below is active.
+With `experimentalV2` true (the default), the retention, structured checkpoint
+and failure policy below is active. Setting it to false restores the legacy
+behavior; existing installations that never wrote the key now get V2, so an
+explicit `"experimentalV2": false` is the opt-out.
 Cache-aware local summary, bounded rehydration and an offline native implementation
 are present; precompute remains future work. Production native
 capability remains disabled because the ChatGPT backend contract is unverified.

@@ -60,6 +60,21 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Changed
 
+- **Compaction V2 is now the default** — `compaction.experimentalV2` defaults to
+  `true`, so a fresh install gets the structured checkpoint, the constraint
+  ledger, the L1/L5 reduction ladder, bounded file rehydration and the
+  failure-safe transactional commit instead of the legacy raw-window summary.
+  Existing installations that never wrote the key also switch, because the
+  default is applied when the key is absent; set `"experimentalV2": false`
+  explicitly to keep the legacy behaviour. The V2 retention defaults
+  (`recentTokens` 15000, `minKeptMessages` 8) now apply unless overridden.
+
+  Enabling V2 by default exposed one latent bug: `_native_tool_definitions()`
+  assumed every MCP manager implements `tools()`, but lightweight managers
+  (diagnostics, read-only status views) only implement `server_status()`. Token
+  estimation runs on every request under V2, so this raised `AttributeError`
+  and broke the TUI sidebar. Tool discovery is now optional.
+
 - **Compaction reads the real history when it summarizes** — elision used to
   feed both the planning view *and* the checkpoint prompt, so a model-written
   summary saw `output elided` exactly where the freshest outcome was. Compaction

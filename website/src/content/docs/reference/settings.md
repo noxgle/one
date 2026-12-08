@@ -30,7 +30,7 @@ See [configuration and security](../guides/configuration-security.md).
     "minKeptMessages": 20,
     "summarizeWithModel": true,
     "maxSummaryInputTokens": 20000,
-    "experimentalV2": false,
+    "experimentalV2": true,
     "strategy": "auto",
     "cacheAware": true,
     "buffer": {

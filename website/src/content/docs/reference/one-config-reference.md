@@ -64,7 +64,7 @@ accept additional keys beyond this inventory.
     "minKeptMessages": 20,
     "summarizeWithModel": true,
     "maxSummaryInputTokens": 20000,
-    "experimentalV2": false,
+    "experimentalV2": true,
     "strategy": "auto",
     "cacheAware": true,
     "buffer": { "percent": 15, "minTokens": 16000 },
@@ -154,7 +154,8 @@ accept additional keys beyond this inventory.
   (see the compaction library page for the ladder, `impossible` outcomes and
   evidence pinning),
   `rehydrate.{enabled,maxFiles,maxTokens}` (file reread, opt-in),
-  `precompute.enabled`, `failure.{mode,latchAfter}`, `experimentalV2` (opt-in).
+  `precompute.enabled`, `failure.{mode,latchAfter}`, `experimentalV2` (default true;
+  set false to opt out).
 
 **Tool output pruning** — `toolOutputPruning.{enabled,recentTokens,minResultTokens,marker}`.
 

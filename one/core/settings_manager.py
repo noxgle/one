@@ -32,7 +32,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "minKeptMessages": 20,
         "summarizeWithModel": True,
         "maxSummaryInputTokens": 20000,
-        "experimentalV2": False,
+        "experimentalV2": True,
         "strategy": "auto",
         "cacheAware": True,
         "buffer": {"percent": 15, "minTokens": 16000},
@@ -437,7 +437,7 @@ class SettingsManager:
             if not isinstance(values.get(key), str) or values[key] not in choices:
                 values[key] = default
 
-        boolean(settings, "experimentalV2", False)
+        boolean(settings, "experimentalV2", True)
         boolean(settings, "cacheAware", True)
         boolean(settings, "elideToolResults", True)
         choice(settings, "strategy", "auto", ("auto", "local_cache_aware", "local_separate", "extractive", "native_openai"))
