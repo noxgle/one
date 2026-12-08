@@ -30,6 +30,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **macOS CI: the one unguarded checkpoint test now skips** — every checkpoint
+  test that records a file is guarded on `os.listxattr`, because standard macOS
+  Python does not expose it and the engine correctly fails closed there.
+  `test_eviction_removes_oldest_completed_and_counts` was the single test missing
+  that guard, so the macOS job failed on it while the rest of the module skipped
+  cleanly. The guard is added, and a meta-test now fails if a future test that
+  calls `capture_preimage` forgets it.
+
 - **Compaction checkpoints no longer quote the tool envelope** — the deterministic
   extractive fallback copied the first 500 characters of each `toolResult`, so a
   pruned result contributed `{"pruned":true,…,"evidenceInstruction":…}` to
