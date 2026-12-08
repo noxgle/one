@@ -72,15 +72,190 @@ def test_heading_terse_and_ledger_exemption():
                                    max_output_tokens=10000, ledger=ledger)
 
 
-def test_extractive_fallback_accepts_quoted_tool_json():
-    """Observed tool payloads are data, not model-generated tool-call syntax."""
+def test_extractive_fallback_summarises_quoted_tool_json_without_replaying_it():
+    """Observed tool payloads are data: the outcome survives, the envelope does not.
+
+    This used to assert that the raw payload (``"tool": "bash"``) was copied into
+    the checkpoint, which forced ``check_residue=False`` and let provider
+    bookkeeping and request arguments leak into durable context.
+    """
     messages = [
         {"role": "user", "content": "Fix the build"},
         {"role": "toolResult", "content": '{"tool": "bash", "ok": true, "output": "ok"}'},
     ]
     output = extractive_checkpoint(messages, (), estimate_tokens=len)
-    assert '"tool": "bash"' in output
-    # The strict validator still rejects the same text as a model candidate.
-    assert not validate_checkpoint(output, estimate_tokens=len)
-    # The fallback path explicitly opts out of the residue check.
-    assert validate_checkpoint(output, estimate_tokens=len, check_residue=False)
+    assert "bash: ok" in output
+    assert '"tool"' not in output and '"output"' not in output
+    # The checkpoint is now a clean model candidate too: no residue opt-out.
+    assert validate_checkpoint(output, estimate_tokens=len)
+
+
+FULL_EVIDENCE_ID = "33fe910f55f94449861c528f550ee6dd"
+
+
+def _pruned_marker(**overrides):
+    import json
+    marker = {
+        "tool": "bash",
+        "pruned": True,
+        "evidenceId": FULL_EVIDENCE_ID,
+        "digest": '{"ok": true, "tool": "bash", "args": {"command": "cd /home/picon/workspace/quantiva && python3 -',
+        "originalSizeChars": 1934,
+        "notice": "Elided from the provider view to fit the budget. Full output remains in session evidence; re-read it with evidence_read.",
+        "evidenceInstruction": "Use evidence_read with this evidenceId to retrieve the complete output.",
+    }
+    marker.update(overrides)
+    return json.dumps(marker, separators=(",", ":"))
+
+
+def _context_section(text):
+    return text.split("# Important Context\n", 1)[1]
+
+
+def test_pruned_marker_never_leaks_provider_metadata_into_checkpoint():
+    """Regression: a pruned toolResult is the *first* result the fallback sees."""
+    messages = [{"role": "user", "content": "Fix the build"}, {"role": "toolResult", "content": _pruned_marker()}]
+    output = extractive_checkpoint(messages, (), estimate_tokens=len)
+    section = _context_section(output)
+    for forbidden in ('"pruned"', "evidenceInstruction", "notice", '"toolCallId"', "originalSizeChars\":"):
+        assert forbidden not in section
+    # No raw envelope, commands, or absolute paths.
+    assert '"args"' not in section and "cd /home/picon" not in section
+    assert FULL_EVIDENCE_ID in section
+    assert "bash" in section
+
+
+def test_structured_gist_describes_outcome_not_json_envelope():
+    import json
+    ok = json.dumps({"ok": True, "tool": "bash", "args": {"command": "grep -n listing app/panel.py"},
+                     "result": "12: listing\n18: listing", "evidenceId": "a" * 32})
+    failed = json.dumps({"ok": False, "tool": "bash", "args": {"command": "python -m build"},
+                         "error": "ModuleNotFoundError: No module named 'rich'", "evidenceId": "b" * 32})
+    output = extractive_checkpoint([{"role": "user", "content": "Check"}, {"role": "toolResult", "content": ok},
+                                    {"role": "toolResult", "content": failed}], (), estimate_tokens=len)
+    section = _context_section(output)
+    assert "ModuleNotFoundError" in section
+    # The success is described by its outcome, not by the word "ok".
+    assert "bash: 12: listing" in section
+    # Envelope bookkeeping must not survive as JSON.
+    assert '"args"' not in section and '"command"' not in section
+
+
+def test_fallback_output_is_rejected_by_strict_residue_guard_only_when_it_leaks_tool_syntax():
+    """The extractive fallback must not need the ``check_residue=False`` opt-out."""
+    messages = [{"role": "user", "content": "Fix the build"}, {"role": "toolResult", "content": _pruned_marker()}]
+    output = extractive_checkpoint(messages, (), estimate_tokens=len)
+    assert validate_checkpoint(output, estimate_tokens=len)
+
+
+def test_important_context_is_bounded_and_deduped():
+    import json
+    duplicate = json.dumps({"ok": True, "tool": "bash", "result": "same output", "evidenceId": "c" * 32})
+    messages = [{"role": "user", "content": "Run"}]
+    messages += [{"role": "toolResult", "content": duplicate} for _ in range(10)]
+    output = extractive_checkpoint(messages, (), estimate_tokens=len)
+    section = _context_section(output)
+    assert len(section) <= 1200
+    assert section.count("same output") <= 1
+    assert all(len(line) <= 240 for line in section.splitlines())
+
+
+def test_checkpoint_survives_evidence_expiry_because_gist_is_self_contained():
+    """The checkpoint must stay useful even if every evidenceId became unreadable."""
+    import json
+    messages = [{"role": "user", "content": "Deploy"},
+                {"role": "toolResult", "content": json.dumps({"ok": False, "tool": "bash",
+                                                              "error": "permission denied on /srv/app"})}]
+    output = extractive_checkpoint(messages, (), estimate_tokens=len)
+    assert "permission denied on /srv/app" in output
+
+
+def test_prompt_empty_ledger_is_literal_none_and_forbids_envelope_metadata():
+    """P6: an empty ledger must not invite the model to describe the absence."""
+    prompt = checkpoint_prompt((), "focus on the failure")
+    assert "None" in prompt
+    assert "evidenceInstruction" in prompt  # named only as something to *avoid*
+    assert "ev:<full evidenceId>" in prompt
+    # The hint is labelled as an addition, never as the checkpoint itself.
+    assert "not the checkpoint" in prompt
+
+
+def test_checkpoint_never_reproduces_evidence_instruction_text():
+    marker = _pruned_marker()
+    output = extractive_checkpoint([{"role": "user", "content": "x"}, {"role": "toolResult", "content": marker}],
+                                   (), estimate_tokens=len)
+    assert "Use evidence_read" not in output
+    assert "Elided from the provider view" not in output
+    assert "re-read it with evidence_read" not in output
+
+
+def test_degraded_fallback_stays_a_valid_checkpoint_when_budget_is_tight():
+    """Deterministic degradation: important context is dropped before shape."""
+    ledger = (Constraint("Never push.", 0, "u1"),)
+    messages = [{"role": "user", "content": "Build it"}]
+    messages += [{"role": "toolResult", "content": '{"ok": true, "tool": "bash", "result": "%s"}' % ("x" * 300)}
+                 for _ in range(5)]
+    minimum = extractive_checkpoint([], ledger, estimate_tokens=len)
+    budget = len(minimum) + 120
+    output = extractive_checkpoint(messages, ledger, estimate_tokens=len, max_output_tokens=budget)
+    assert len(output) <= budget
+    assert validate_checkpoint(output, estimate_tokens=len, max_output_tokens=budget, ledger=ledger)
+    assert "Never push." in output and "Build it" in output
+
+
+def test_fallback_never_raises_for_bounded_input():
+    import json
+    for count in range(0, 24, 7):
+        messages = [{"role": "user", "content": "goal"}]
+        for index in range(count):
+            if index % 3 == 0:
+                content = "{not json at all"
+            elif index % 3 == 1:
+                content = json.dumps({"ok": True, "tool": "bash", "result": "y" * 5000})
+            else:
+                content = json.dumps({"ok": False, "tool": "bash", "error": "boom " * 100})
+            messages.append({"role": "toolResult", "content": content})
+        output = extractive_checkpoint(messages, (), estimate_tokens=len)
+        assert validate_checkpoint(output, estimate_tokens=len)
+
+
+def test_home_shortening_respects_path_component_boundary():
+    """A sibling directory such as /home/picon2 must not become ~2."""
+    import os
+
+    from one.core.tool_observation import redacted_text
+
+    home = os.path.expanduser("~")
+    assert redacted_text(home + "/workspace/x") == "~/workspace/x"
+    assert redacted_text(home + "2/workspace/x") == home + "2/workspace/x"
+
+
+def test_gist_never_truncates_the_evidence_id():
+    """The id is the only route back to the record; the body shrinks instead."""
+    import json
+
+    from one.core.tool_observation import observation_gist
+
+    evidence_id = "e" * 32
+    gist = observation_gist(json.dumps({"ok": True, "tool": "bash", "result": "y" * 500,
+                                        "evidenceId": evidence_id}), limit=60)
+    assert evidence_id in gist
+    assert len(gist) <= 60
+
+
+def test_digest_limit_zero_stays_bounded():
+    from one.core.tool_observation import MAX_DIGEST_CHARS, observation_digest
+
+    assert len(observation_digest({"ok": True, "result": "z" * 500}, 0)) == MAX_DIGEST_CHARS
+
+
+def test_important_context_cap_is_shared_between_errors_and_successes():
+    import json
+
+    messages = [{"role": "user", "content": "go"}]
+    messages += [{"role": "toolResult", "content": json.dumps({"ok": False, "tool": "bash", "error": f"err{i}"})}
+                 for i in range(3)]
+    messages += [{"role": "toolResult", "content": json.dumps({"ok": True, "tool": "bash", "result": f"ok{i}"})}
+                 for i in range(3)]
+    section = _context_section(extractive_checkpoint(messages, (), estimate_tokens=len))
+    assert len([line for line in section.splitlines() if line.strip()]) == 3

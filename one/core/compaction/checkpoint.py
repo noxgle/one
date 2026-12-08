@@ -79,7 +79,22 @@ def _context(messages: Sequence[Mapping[str, Any]], max_input_tokens: int, clip_
         if not isinstance(content, str):
             content = json.dumps(content, ensure_ascii=False, default=str)
         limit = clip_chars if role == "toolResult" else 8000
-        lines.append(f"{role}: {content[:limit]}")
+        if len(content) > limit:
+            marker = "\n[...truncated...]\n"
+            if role == "toolResult" and limit > len(marker) + 2:
+                # A tool's conclusion usually lives on its last lines (exit
+                # status, the failing assertion, the final count). Keeping only
+                # the head dropped exactly the part the summary needs.
+                # The marker is charged against the same limit, so a tiny
+                # ``clipChars`` still yields a hard bound instead of a marker
+                # that is several times larger than the budget.
+                budget = limit - len(marker)
+                head = int(budget * 0.7)
+                tail = max(0, budget - head)
+                content = content[:head] + marker + (content[-tail:] if tail else "")
+            else:
+                content = content[:limit]
+        lines.append(f"{role}: {content}")
     text = "\n".join(lines)
     max_chars = max(0, max_input_tokens * 4)
     if len(text) <= max_chars:

@@ -263,6 +263,13 @@ RULES: tuple[Rule, ...] = (
         ("tests/test_compaction*.py",),
     ),
     Rule(
+        # Tool observations feed both compaction checkpoints and provider
+        # pruning markers; the same tests must cover either entry point.
+        "tool-observations",
+        ("one/core/tool_observation.py", "one/core/tool_output_pruning.py"),
+        ("tests/test_compaction*.py", "tests/test_tool_output_pruning.py"),
+    ),
+    Rule(
         "runs",
         ("one/core/run_*.py",),
         (
