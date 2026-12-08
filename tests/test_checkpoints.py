@@ -721,6 +721,7 @@ def test_missing_xattr_enumeration_fails_closed(setup, monkeypatch):
     assert manager.records[-1]['paths'] == {}
 
 
+@pytest.mark.skipif(not hasattr(os, "listxattr"), reason="checkpoint transactions require descriptor xattr enumeration")
 def test_eviction_removes_oldest_completed_and_counts(tmp_path):
     """T034: overflow FIFO-evicts completed checkpoints and records a counter."""
     from one.core.checkpoints import CheckpointManager
@@ -751,3 +752,32 @@ def test_eviction_removes_oldest_completed_and_counts(tmp_path):
     assert "task-0" not in ids
     assert "task-2" in ids
     assert manager.evicted >= 1
+
+
+def test_every_checkpoint_test_guards_the_xattr_capability():
+    """A checkpoint test without the guard fails on macOS instead of skipping.
+
+    Regression: ``test_eviction_removes_oldest_completed_and_counts`` was the one
+    test in this module without the guard, so the macOS CI job failed on it while
+    every other checkpoint test skipped cleanly. Keep the guard coverage complete
+    rather than relying on review to notice a missing decorator.
+    """
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse(Path(__file__).read_text(encoding="utf-8"))
+    unguarded = []
+    for node in tree.body:
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        if not node.name.startswith("test_"):
+            continue
+        body = ast.unparse(node)
+        # Only tests that actually record a file need the capability. Tests that
+        # exercise the failure path (they remove listxattr themselves) must run.
+        if "capture_preimage" not in body or "listxattr" in body:
+            continue
+        decorators = [ast.unparse(d) for d in node.decorator_list]
+        if not any("skipif" in d and "listxattr" in d for d in decorators):
+            unguarded.append(node.name)
+    assert unguarded == [], f"checkpoint tests missing the xattr guard: {unguarded}"
