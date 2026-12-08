@@ -58,7 +58,8 @@ class ScriptedProvider:
 
 
 def agent_with_script(tmp_path: Path, responses: list[str | Exception], **settings: Any):
-    config = {"compaction": {"enabled": False}, "retry": {"enabled": False},
+    # These tests assert the legacy (V1) summary contract, so V1 is explicit.
+    config = {"compaction": {"experimentalV2": False, "enabled": False}, "retry": {"enabled": False},
               "tools": {"maxSteps": 8, "timeoutSec": 5}, "generation": {"maxOutputTokens": 16}}
     config.update(settings)
     agent, _ = make_agent(tmp_path, SettingsManager.in_memory(config))

@@ -445,8 +445,9 @@ Migration tightens permissions but never fails the startup if it encounters erro
 Settings are stored in `settings.json` and include:
 - `tools.timeoutSec` (default: 30) — per-tool timeout.
 - `compaction.thresholdPercent` — legacy automatic compaction threshold.
-- `compaction.experimentalV2` — opt-in budget-aware checkpoints, retention,
-  constraint ledger and failure-safe commit; defaults to false. Optional bounded
+- `compaction.experimentalV2` — budget-aware checkpoints, retention,
+  constraint ledger and failure-safe commit; defaults to true (set it to false
+  to opt out). Optional bounded
   file rehydration defaults off. Native production capability is disabled. See
   [compaction](compaction.md) for compatibility and recovery.
 - `cooperation` — enable/disable approval gates.

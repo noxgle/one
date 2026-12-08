@@ -139,8 +139,9 @@ extraction preserves tables, links and fenced code; it never executes JavaScript
 or fetches embedded resources. Relative links use the final URL. No search,
 custom headers, authentication or non-GET methods are provided.
 
-Experimental compaction V2 is opt-in; file reread is separately opt-in and
-native production capability remains disabled. For example, in `settings.json`:
+Compaction V2 is the default; file reread is separately opt-in and native
+production capability remains disabled. To opt out of V2, set
+`"experimentalV2": false`. For example, in `settings.json`:
 
 ```json
 {

@@ -542,7 +542,7 @@ def test_compaction_v2_defaults_and_detached_values() -> None:
         "experimentalV2", "strategy", "cacheAware", "elideToolResults", "buffer", "summary", "constraints",
         "failure", "native", "rehydrate", "precompute",
     )} == {
-        "experimentalV2": False, "strategy": "auto", "cacheAware": True, "elideToolResults": True,
+        "experimentalV2": True, "strategy": "auto", "cacheAware": True, "elideToolResults": True,
         "buffer": {"percent": 15, "minTokens": 16000},
         "summary": {"schema": "v2", "maxOutputTokens": 4000, "toolOutputs": "clipped", "clipChars": 2000, "retryOnInvalid": 1},
         "constraints": {"enabled": True, "maxTokens": 2000, "overflowPolicy": "archive"},
@@ -765,3 +765,23 @@ def test_compaction_elide_tool_results_setting() -> None:
     # A non-boolean value falls back to the safe default instead of truthiness.
     invalid = SettingsManager.in_memory({"compaction": {"elideToolResults": "no"}})
     assert invalid.get_compaction_elide_tool_results() is True
+
+
+def test_compaction_v2_is_the_default_and_can_be_opted_out() -> None:
+    """A fresh install uses V2; legacy stays reachable by explicit opt-out."""
+    fresh = SettingsManager.in_memory()
+    assert fresh.get_compaction_experimental_v2() is True
+    # V2 defaults imply the V2 retention budget, not the legacy one.
+    assert fresh.get_effective_compaction_recent_tokens() == 15000
+    assert fresh.get_effective_compaction_min_kept_messages() == 8
+
+    legacy = SettingsManager.in_memory({"compaction": {"experimentalV2": False}})
+    assert legacy.get_compaction_experimental_v2() is False
+    assert legacy.get_effective_compaction_recent_tokens() == 8192
+    assert legacy.get_effective_compaction_min_kept_messages() == 20
+
+
+def test_compaction_v2_default_survives_a_malformed_value() -> None:
+    """A non-boolean value must fall back to the default, not to legacy."""
+    settings = SettingsManager.in_memory({"compaction": {"experimentalV2": "yes"}})
+    assert settings.get_compaction_experimental_v2() is True
