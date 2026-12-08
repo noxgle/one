@@ -28,7 +28,54 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `models.json`. API keys are stored per provider in `auth.json`, never in
   `models.json` or the UI, and cannot be read back after saving.
 
+### Fixed
+
+- **Compaction checkpoints no longer quote the tool envelope** — the deterministic
+  extractive fallback copied the first 500 characters of each `toolResult`, so a
+  pruned result contributed `{"pruned":true,…,"evidenceInstruction":…}` to
+  `# Important Context`: a 500-char cut could end *inside* the boilerplate, while
+  the only useful part (the digest) never fit. Because L1 pruning protects the
+  same ~15k token window that retention targets, the three markers it saw were
+  exactly the first freshly elided results, so the artefact was systematic rather
+  than occasional. The fallback now emits one sanitised, bounded outcome line per
+  observation (`bash: error — ModuleNotFoundError … ev:<id>`), keeps successes and
+  failures apart (a failure can no longer be hidden by three later successes),
+  deduplicates, and caps the section at 3 items / 1200 characters. The fallback
+  also passes the strict residue guard again — the `check_residue=False` opt-out
+  existed only to let the raw `"tool":` key through — and degrades deterministically
+  (context → file list → minimal checkpoint) instead of failing as
+  `invalid_fallback`. Checkpoints stay self-contained when evidence segments
+  expire; the full id is preserved because `SessionManager` matches ids exactly,
+  so no prefix is read back. Empty constraint ledgers now render as `None`, and
+  the prompt explicitly forbids copying `pruned`, `notice`, `evidenceInstruction`
+  or `args` into a section.
+
+- **Pruning digests describe the outcome, not the request** — the evidence-backed
+  L1 marker built `digest` from the serialised payload, so it leaked `args`
+  (shell commands, absolute paths) and the start of `patchText` source into the
+  provider view and any checkpoint that quoted it. The digest is now taken from
+  outcome fields (`result`, `output`, `error`), with credentials, ANSI escapes
+  and home paths redacted, and is bounded to 160 characters. Markers written by
+  older versions stay readable and re-pruning them remains a no-op.
+
 ### Changed
+
+- **Compaction reads the real history when it summarizes** — elision used to
+  feed both the planning view *and* the checkpoint prompt, so a model-written
+  summary saw `output elided` exactly where the freshest outcome was. Compaction
+  now keeps two views: the elided planning view (retention boundary, truncation
+  plan, committed tail) and a summary view whose newest elided results are
+  restored under a hard budget (`compaction.fidelity`: 20 messages / 6000 tokens
+  by default, `enabled: false` or a zero limit reproduces the old behaviour).
+  Summary-prompt clipping also keeps both ends of a long tool result
+  (70% head / 30% tail), because a tool's conclusion lives on its last lines.
+
+- **An unsendable auto compaction truncates instead of skipping** — L5 was gated
+  on `survival`, so an ordinary `auto` compaction at ~80% skipped with
+  `no_safe_reduction` and the *next* request failed at ~90% with “Request needs N
+  tokens”. L5 now also runs for `auto` when the summary-plus-tail candidate is
+  genuinely unsendable; a candidate that is merely above the soft trigger but
+  still sendable is still declined, so the hysteresis is unchanged.
 
 - **Compaction review fixes** — `evidence.maxSegments`/`retentionDays` are now
   actually applied (the session manager had no settings handle, so the limits

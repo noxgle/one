@@ -92,6 +92,7 @@ AVAILABLE = {
     "tests/test_model_catalog.py",
     "tests/test_pricing_registry.py",
     "tests/test_compaction.py",
+    "tests/test_compaction_fidelity.py",
     "tests/test_compaction_v2.py",
     "tests/test_compaction_native_provider.py",
     "tests/test_compaction_native_session.py",

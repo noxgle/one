@@ -6628,15 +6628,17 @@ class AgentSession:
                                         or budget.input_budget),
                         min_output=send_min,
                     )
-                    # T021: L5 is a *survival* last resort only.  A manual
-                    # compaction or an auto compaction above the soft trigger is
-                    # deliberately declined when it cannot beat the trigger;
-                    # truncating there would silently over-reduce and defeat the
-                    # hysteresis.  Against an abort (preflight / context-limit
-                    # recovery that is genuinely unsendable), truncation runs.
+                    # L5 is a *survival* last resort for the hysteresis, not only
+                    # for reasons already marked as survival.  An ordinary auto
+                    # compaction whose candidate is unsendable used to skip (and
+                    # the next request then overflowed: skip at 80%, abort at
+                    # 90%); truncation is the correct answer there because the
+                    # alternative is a guaranteed failure.  A candidate that is
+                    # merely above the soft trigger but still sendable keeps the
+                    # old behaviour: decline rather than silently over-reduce.
                     l5 = (self._plan_projection_truncation(
                         summary_message, derivatives, tail, budget=budget,
-                    ) if survival and not candidate_sendable else {"reason": "impossible",
+                    ) if (survival or not candidate_sendable) else {"reason": "impossible",
                                                                     "blocked_reason": "no_safe_reduction"})
                     if l5["reason"] == "ok":
                         _progress("truncating", tier="L5")
