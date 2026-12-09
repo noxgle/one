@@ -184,14 +184,31 @@ def test_barrier_timeout_marks_timeout_and_releases_worker(tmp_path: Path) -> No
 
 def test_wallclock_timeout_sends_abort_and_releases_worker(tmp_path: Path) -> None:
     """Twardy wallclock wygrywa z długą barierą → abort i wolny worker."""
+    hang_flag = tmp_path / "release-hang"
+    hang_flag.write_text("release", encoding="utf-8")
     registry, manager = _make_manager(
-        tmp_path, "--hang", command_timeout=5.0, job_wallclock_max=0.2
+        tmp_path,
+        "--hang",
+        "--hang-until",
+        str(hang_flag),
+        command_timeout=5.0,
+        job_wallclock_max=0.2,
     )
 
     async def scenario() -> None:
         manager.start()
         try:
             sid = registry.create().session_id
+
+            # Rozgrzej workera, żeby wallclock mierzył zawieszoną turę, a nie
+            # czas spawnu procesu `one` (w Dockerze bywa dłuższy niż 0.2 s).
+            manager.job_wallclock_max = 10.0
+            warmup = manager.submit(sid, "warmup")
+            warm = await _wait_terminal(manager, warmup.job_id)
+            assert warm.status == JobStatus.SUCCEEDED, warm.error_message
+            manager.job_wallclock_max = 0.2
+            hang_flag.unlink()
+
             started = time.monotonic()
             job1 = manager.submit(sid, "hang")
             result1 = await _wait_terminal(manager, job1.job_id)

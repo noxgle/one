@@ -16,6 +16,7 @@ import pytest
 from fone.models import RpcCommand
 from fone.worker import SessionWorker, WorkerState
 from tests.integration_support import (
+    PROMPT_TIMEOUT,
     REAL_ONE,
     message_dump,
     prepare_home,
@@ -36,7 +37,7 @@ def test_evict_resume_continues_history_with_real_one(tmp_path: Path) -> None:
         cwd=tmp_path / "ws",
         one_home_dir=home,
         rpc_command=[REAL_ONE, "--mode", "rpc"],
-        command_timeout=180.0,
+        command_timeout=PROMPT_TIMEOUT,
         accept_timeout=30.0,
         text_fetch_timeout=30.0,
         max_restarts=1,

@@ -14,7 +14,7 @@ Najważniejsze możliwości:
 - sterowanie turą: `steer`, `follow-up`, `abort`, pytania agenta,
 - `/health` (liveness), `/ready` (readiness), `/metrics` (Prometheus),
 - auth Bearer, rate limit, CORS, trusted hosts, limit body i redakcja sekretów w logach,
-- obraz Docker non-root z przypiętym `one-agent==0.1.106`.
+- obraz Docker non-root z przypiętym `one-agent==0.1.162`.
 
 ## Jak to działa
 
@@ -45,7 +45,7 @@ klient HTTP ──Bearer──▶ fone (FastAPI)
 ### Wariant lokalny (development)
 
 - Python 3.12+,
-- `one-agent==0.1.106` zainstalowany w venv (albo zgodna wersja `one` w `PATH`),
+- `one-agent==0.1.162` zainstalowany w venv (albo zgodna wersja `one` w `PATH`),
 - provider modelu: klucz API chmury albo lokalny serwer OpenAI-compatible,
 - Linux/macOS; na Windowsie użyj WSL2 lub Dockera.
 
@@ -99,7 +99,7 @@ Sprawdź wersję agenta w obrazie:
 
 ```bash
 docker run --rm --entrypoint one fone:local --version
-# 0.1.106
+# 0.1.162
 ```
 
 Jeśli w `.env` ustawisz `FONE_IMAGE_TAG`, użyj tagu `fone:<FONE_IMAGE_TAG>`
@@ -140,7 +140,7 @@ Oczekiwany status: `Up ... (healthy)`. Healthcheck startuje po ok. 10 s.
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-# {"status":"ok","version":"1.0.1"}
+# {"status":"ok","version":"1.0.2"}
 ```
 
 `/ready` wymaga Bearer, gdy ustawiono `FONE_API_KEYS`:
@@ -154,7 +154,7 @@ curl -s -H "Authorization: Bearer $FONE_API_KEY" \
 Oczekiwane:
 
 ```json
-{"ready":true,"checks":{"db":true,"process_pool":true},"reasons":[],"version":"1.0.1"}
+{"ready":true,"checks":{"db":true,"process_pool":true},"reasons":[],"version":"1.0.2"}
 ```
 
 `checks.model_reachable` pojawia się dopiero, gdy fone ma dowód sukcesu lub
@@ -230,14 +230,14 @@ Wersje są zgodne z pinami z `Dockerfile`:
   'uvicorn==0.54.0' \
   'pydantic==2.13.5' \
   'python-multipart==0.0.32' \
-  'one-agent==0.1.106'
+  'one-agent==0.1.162'
 ```
 
 Sprawdź:
 
 ```bash
 ./venv/bin/one --version
-# 0.1.106
+# 0.1.162
 ```
 
 ### 3. Skonfiguruj `one-home`
@@ -329,7 +329,7 @@ Pełne opisy znajdują się w docstringu `fone/config.py`. Poniżej najważniejs
 | `FONE_CONTAINER_NAME` | `fone` | Nazwa kontenera |
 | `FONE_IMAGE_TAG` | `local` | Tag obrazu (`fone:<tag>`) |
 | `FONE_VOLUME_NAME` | `fone-data` | Nazwa wolumenu danych |
-| `ONE_AGENT_VERSION` | `0.1.106` | Build arg: wersja `one-agent` z PyPI |
+| `ONE_AGENT_VERSION` | `0.1.162` | Build arg: wersja `one-agent` z PyPI |
 
 #### Aplikacja
 
@@ -663,15 +663,34 @@ Skrypt:
 4. uruchamia `pytest -m integration` z własnym `HOME` i `/tmp`,
 5. usuwa konfigurację po zakończeniu — adres backendu nie trafia do repo.
 
-Wymagana jest tylko `FONE_TEST_LLAMA_URL`. Opcjonalnie:
+Wymagany jest tylko `FONE_TEST_LLAMA_URL`; provider wybiera
+`FONE_TEST_PROVIDER` (domyślnie `llama.cpp`, dla serwera Strata ustaw
+`strata`). Opcjonalnie:
 
 | Zmienna | Domyślnie | Znaczenie |
 |---|---|---|
+| `FONE_TEST_PROVIDER` | `llama.cpp` | Provider w `one-home`: `llama.cpp` lub `strata` |
 | `FONE_TEST_LLAMA_MODEL` | `local` | `id` modelu w `one-home` |
 | `FONE_TEST_LLAMA_CONTEXT` | `8192` | `contextWindow` modelu |
 | `FONE_TEST_LLAMA_REASONING` | `true` | Czy model wspiera reasoning |
+| `LLAMA_CPP_API_KEY` | puste | Klucz backendu llama.cpp (przekazywany jako env) |
+| `STRATA_API_KEY` | puste | Klucz backendu Strata (Bearer; przekazywany jako env) |
+| `FONE_TEST_PROMPT_TIMEOUT` | `180` | Timeout jednej tury modelu w sekundach |
 | `FONE_TEST_DOCKER_ARGS` | puste | Dodatkowe argumenty `docker run` (np. `--network host`) |
 | `FONE_TEST_ALLOW_SKIPS` | `0` | `1` = nie traktuj pominiętych testów jako błędu |
+
+Przykład dla Strata (wolny model lokalny):
+
+```bash
+FONE_TEST_PROVIDER=strata \
+FONE_TEST_LLAMA_URL=http://adres-backendu:8080 \
+FONE_TEST_LLAMA_MODEL=twoj-model \
+FONE_TEST_PROMPT_TIMEOUT=600 \
+STRATA_API_KEY=... bash scripts/docker_integration.sh
+```
+
+Klucze są przekazywane do kontenera jako env i nie trafiają do `one-home`
+ani do repozytorium.
 
 Pełny suite jednostkowy w tym samym obrazie:
 
@@ -688,7 +707,7 @@ pomijana, gdy go brak), a `tests/test_integration_local_provider.py` używa
 lokalnego backendu OpenAI-compatible i nie wymaga zewnętrznego modelu:
 
 ```bash
-PATH=/opt/one-0.1.106/bin:$PATH \
+PATH=/opt/one-0.1.162/bin:$PATH \
   ./venv/bin/python -m pytest -m integration tests/ -q
 ```
 

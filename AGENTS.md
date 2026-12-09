@@ -78,7 +78,7 @@ data/
 ## Requirements
 
 - Python 3.12+
-- `one` CLI na `$PATH` (`which one`); obraz Docker pinuje `one-agent==0.1.106`
+- `one` CLI na `$PATH` (`which one`); obraz Docker pinuje `one-agent==0.1.162`
 - Lokalne venv: `./venv/bin/python`
 - Docker + Compose v2+ (opcjonalnie, do wdrożenia kontenerowego)
 
@@ -95,7 +95,7 @@ Domyślnie: `127.0.0.1:8080`, dane w `./data`, logi JSON na stdout.
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-# {"status":"ok","version":"1.0.1"}
+# {"status":"ok","version":"1.0.2"}
 
 curl -s http://127.0.0.1:8080/ready
 # {"ready":true,"checks":{"db":true,"process_pool":true},...}
@@ -235,7 +235,7 @@ curl -sf http://127.0.0.1:8080/health
 docker compose logs -f fone
 ```
 
-- Obraz: `python:3.12-slim`, non-root `appuser` (UID/GID 10001), `one-agent==0.1.106`.
+- Obraz: `python:3.12-slim`, non-root `appuser` (UID/GID 10001), `one-agent==0.1.162`.
 - Wolumen: `fone-data:/data`; publikacja portu domyślnie tylko na `127.0.0.1`.
 - Healthcheck co 15 s; limity `cpus: 1.0`, `memory: 1g`.
 - Szczegóły wdrożenia, TLS, backup i upgrade: `docs/DEPLOY.md`.
@@ -261,7 +261,7 @@ docker run --rm -e HOME=/home/appuser fone:integration-test \
 bash scripts/docker_smoke.sh
 ```
 
-`pytest.ini` domyślnie deselectuje marker `integration`. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
+`pytest.ini` domyślnie deselectuje marker `integration`. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Provider wybiera `FONE_TEST_PROVIDER` (`llama.cpp`/`strata`); klucze przekazuj przez `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`, a timeout wolnego modelu przez `FONE_TEST_PROMPT_TIMEOUT`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
 
 ---
 

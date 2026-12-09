@@ -29,7 +29,12 @@ from fone.jobs import JobManager
 from fone.sessions import SessionRegistry
 from fone.store import SQLiteJobStore, SQLiteStore
 from fone.worker import SessionWorker, WorkerState
-from tests.integration_support import REAL_ONE, prepare_home, skip_unless_available
+from tests.integration_support import (
+    PROMPT_TIMEOUT,
+    REAL_ONE,
+    prepare_home,
+    skip_unless_available,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -71,7 +76,7 @@ def _client(
             home,
             resume_session_path=info.session_path,
             rpc_command=[REAL_ONE, "--mode", "rpc"],
-            command_timeout=180.0,
+            command_timeout=PROMPT_TIMEOUT,
             accept_timeout=30.0,
             text_fetch_timeout=30.0,
             max_restarts=1,
@@ -84,10 +89,10 @@ def _client(
         job_store,
         one_home_dir=home,
         worker_factory=factory,
-        command_timeout=180.0,
+        command_timeout=PROMPT_TIMEOUT,
         accept_timeout=30.0,
         text_fetch_timeout=30.0,
-        job_wallclock_max=300.0,
+        job_wallclock_max=PROMPT_TIMEOUT + 120.0,
         idle_timeout=idle_timeout,
         evictor_interval=evictor_interval,
         event_flush_interval=0.01,
@@ -149,7 +154,7 @@ def _wait_terminal(
     client: TestClient,
     job_id: str,
     *,
-    timeout: float = 180.0,
+    timeout: float = PROMPT_TIMEOUT + 60.0,
 ) -> dict:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:

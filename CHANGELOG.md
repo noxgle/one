@@ -4,7 +4,23 @@ Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
 [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
 zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
-## [Unreleased]
+## [1.0.2] — 2026-12-09
+
+Aktualizacja agenta: `one-agent` 0.1.106 → 0.1.162 (PyPI, 2026-12-05).
+
+### Changed
+
+- Pin `one-agent` w `Dockerfile`, `compose.yml` i `.env.example` podniesiony
+  do **0.1.162**; wersja fone podniesiona do **1.0.2**.
+- Protokół RPC fone pozostaje kompatybilny: kontrakt live przechodzi na
+  0.1.162, a nowe elementy (`topP`/`topK` w `get_state`, `set_sampling`,
+  `sampling_change`, kompakcja V2) są addytywne i niewymagane przez fone.
+- `scripts/docker_integration.sh` obsługuje provider `strata`
+  (`FONE_TEST_PROVIDER`), klucze `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`
+  przekazywane jako env oraz `FONE_TEST_PROMPT_TIMEOUT` dla wolnych modeli.
+- `tests/integration_support.py` wykrywa backendy wszystkich providerów
+  z `models.json` (wcześniej tylko `llama.cpp`), dzięki czemu Strata nie jest
+  pomijana.
 
 ### Added
 
@@ -20,12 +36,23 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 - Startupowy ping workera używa `accept_timeout` (zamiast `command_timeout`).
   `send_command` przyjmuje opcjonalny `timeout`; dotyczy to `_spawn_and_ping`
   i weryfikacji liveness w `ensure_ready`.
+- Anulowanie `SessionWorker.start()` w trakcie spawnu (np. przez
+  `job_wallclock_max`) nie zostawia żywego procesu w stanie `STOPPED`;
+  worker przechodzi w `READY`, więc kolejny job nie tworzy duplikatu procesu.
+- Test wallclocka rozgrzewa workera, aby mierzyć zawieszoną turę, a nie czas
+  startu procesu w Dockerze.
 
 ### Verified
 
-- Docker: pełny suite jednostkowy **378 passed** w `fone:integration-test`.
-- Docker + realny `one` 0.1.106 + llama.cpp: **8 passed** testów integracyjnych
-  (`scripts/docker_integration.sh`).
+- `pytest tests/test_rpc_contract.py -q` z `one` 0.1.162 w `PATH`:
+  **14 passed** (live replay komend RPC).
+- Host: **377 passed, 2 skipped, 7 deselected**.
+- Docker (`fone:integration-test`): **378 passed, 8 deselected**.
+- Docker + realny `one` 0.1.162 + Strata: **8 passed** testów integracyjnych
+  (`scripts/docker_integration.sh`, `FONE_TEST_PROMPT_TIMEOUT=600`), w tym
+  local-provider E2E, abort, steer, załączniki i eviction→resume.
+- Docker smoke (fake `one`): **SMOKE OK**; `/ready` 200, 20/20 jobów
+  `succeeded`, brak wzrostu liczby procesów.
 
 ## [1.0.1] — 2026-10-31
 

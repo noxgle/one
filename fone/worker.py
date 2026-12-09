@@ -252,6 +252,10 @@ class SessionWorker:
 
         Przy porażce pingu: stan CRASHED, nadzorca podejmie próby restartu.
         Metoda NIE rzuca wyjątku przy nieudanej pierwszej próbie.
+
+        Anulowanie w trakcie startu (np. przez ``job_wallclock_max``) nie
+        zostawia żywego procesu w stanie STOPPED — inaczej kolejny job
+        spawnowałby drugi proces, a stary pozostałby osierocony.
         """
         # Resetuj _stopping — pozwala nadzorcy restartować po stop()+start()
         self._stopping = False
@@ -265,6 +269,14 @@ class SessionWorker:
             self._state = WorkerState.READY
             self._start_event.set()
             self._touch()
+        except asyncio.CancelledError:
+            # Proces zdążył wystartować — bridge jest żywy i przyjmie
+            # kolejny ping. Oznacz READY, żeby nie spawnować duplikatu.
+            if self._bridge is not None and self._bridge._running:
+                self._state = WorkerState.READY
+                self._start_event.set()
+                self._touch()
+            raise
         except Exception:
             # Cleanup częściowo wystartowanego bridge'a (best-effort)
             # — NIE usuwaj referencji: nadzorca potrzebuje exit_event

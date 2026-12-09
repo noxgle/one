@@ -23,7 +23,7 @@ Prawdy protokołu (źródło: `https://github.com/noxgle/one`, plik `one/modes/r
 - `prompt` w trakcie streamingu wymaga `streamingBehavior`; błąd asynchroniczny → `{type: prompt_error, requestId, error}`.
 - Sesje `one` trwają w `~/.config/one` (lub `ONE_CODING_AGENT_DIR`); flagi CLI: `--session`, `--resume`, `--continue`, `--fork`, `--session-dir`, `--no-session`; katalog roboczy procesu wyznacza projekt.
 - Załączniki: ścieżki **po stronie serwera**, max 4 obrazki, limity `one` (10 MB źródło / 5 MiB base64); transient (nie zapisywane w JSONL sesji).
-- `one` to alpha 0.1.x — protokół może się zmieniać w wydaniach 0.1. (spec spisany z 0.1.85; aktualny pin obrazu: **0.1.106**, aktualizacja 2026-10-31 — używane ramki RPC bez zmian, addytywne pole `get_state.preset` i komendy `list_presets`/`set_preset`)
+- `one` to alpha 0.1.x — protokół może się zmieniać w wydaniach 0.1. (spec spisany z 0.1.85; aktualny pin obrazu: **0.1.162**, aktualizacja 2026-12-09 — używane ramki RPC bez zmian, addytywne `topP`/`topK` w `get_state`, `set_sampling`, `sampling_change` i kompakcja V2)
 
 ## Scope
 

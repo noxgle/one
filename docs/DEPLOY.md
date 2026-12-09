@@ -10,7 +10,7 @@ Procedury awaryjne znajdują się w [`RUNBOOK.md`](RUNBOOK.md).
 
 - Docker Engine 24+ oraz Docker Compose v2+ (`docker compose version`).
 - Min. 2 GB RAM i 2 GB wolnego miejsca na dysku (obraz ~178 MB + dane + backup).
-- `one-agent` w wersji przypiętej w `Dockerfile` (`ONE_AGENT_VERSION`, domyślnie `0.1.106`) —
+- `one-agent` w wersji przypiętej w `Dockerfile` (`ONE_AGENT_VERSION`, domyślnie `0.1.162`) —
   obraz pobiera go z PyPI w czasie builda.
 - Poświadczenia providera modelu dla `one` (np. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
   przekazywane jako env lub zapisane w `/data/one-home`. Obraz **nie zawiera** sekretów.
@@ -37,7 +37,7 @@ curl -sf -H "Authorization: Bearer $FONE_API_KEY" http://127.0.0.1:8080/ready
 Oczekiwane:
 
 - `docker compose ps` → `STATUS: Up ... (healthy)`,
-- `/health` → `{"status":"ok","version":"1.0.1"}`,
+- `/health` → `{"status":"ok","version":"1.0.2"}`,
 - `/ready` → `{"ready":true,"checks":{"db":true,"process_pool":true},...}`.
 
 Pierwszy prompt:
@@ -347,22 +347,22 @@ Oczekiwane `ok`. Jeśli nie — backup jest uszkodzony; sięgnij po starszy.
 ## 8. Upgrade `one-agent`
 
 Wersja `one-agent` jest pinowana w `Dockerfile` przez `ARG ONE_AGENT_VERSION`
-(domyślnie `0.1.106`). Podniesienie pinu to zmiana protokołu RPC — wymaga testów.
+(domyślnie `0.1.162`). Podniesienie pinu to zmiana protokołu RPC — wymaga testów.
 
 Procedura:
 
 ```bash
 # 1) Backup danych (sekcja 6).
 # 2) Zbuduj nowy obraz z nowym pinem i osobnym tagiem.
-ONE_AGENT_VERSION=0.1.106 \
-FONE_IMAGE_TAG=20261030 \
+ONE_AGENT_VERSION=0.1.162 \
+FONE_IMAGE_TAG=20261209 \
 docker compose build --pull
 
 # 3) Sprawdź wersję w obrazie.
-docker run --rm --entrypoint one fone:20261030 --version
+docker run --rm --entrypoint one fone:20261209 --version
 
 # 4) Smoke: health/ready i krótki prompt (na nowym obrazie).
-FONE_IMAGE_TAG=20261030 docker compose up -d
+FONE_IMAGE_TAG=20261209 docker compose up -d
 docker compose ps
 curl -sf http://127.0.0.1:8080/health
 curl -sf -H "Authorization: Bearer $FONE_API_KEY" http://127.0.0.1:8080/ready
@@ -374,8 +374,8 @@ Jeśli testy protokołu/E2E przechodzą:
 
 ```bash
 # W .env ustaw nowe wartości (edytuj istniejące linie, nie duplikuj kluczy):
-#   FONE_IMAGE_TAG=20261030
-#   ONE_AGENT_VERSION=0.1.106
+#   FONE_IMAGE_TAG=20261209
+#   ONE_AGENT_VERSION=0.1.162
 docker compose up -d
 ```
 
@@ -402,10 +402,10 @@ Uwagi:
 ```bash
 # 1) Backup (sekcja 6).
 # 2) Zbuduj nowy tag.
-FONE_IMAGE_TAG=20261030 docker compose build --pull
+FONE_IMAGE_TAG=20261209 docker compose build --pull
 
 # 3) Uruchom nowy tag.
-FONE_IMAGE_TAG=20261030 docker compose up -d
+FONE_IMAGE_TAG=20261209 docker compose up -d
 
 # 4) Weryfikacja.
 docker compose ps

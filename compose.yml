@@ -5,7 +5,7 @@ services:
     build:
       context: .
       args:
-        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.106}
+        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.162}
     image: fone:${FONE_IMAGE_TAG:-local}
     container_name: ${FONE_CONTAINER_NAME:-fone}
     # .env jest opcjonalny: bez niego działają defaults z config.json i obrazu.

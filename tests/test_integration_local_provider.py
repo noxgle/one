@@ -5,9 +5,9 @@ tylko wtedy, gdy w ``PATH`` jest `one` w wersji równej pinowi z ``Dockerfile``.
 Nie wymaga zewnętrznego modelu ani poświadczeń: serwer HTTP udaje minimalny
 backend llama.cpp/OpenAI i zwraca deterministyczne ``ok``.
 
-Uruchomienie (przykład z lokalnym `one` 0.1.106):
+Uruchomienie (przykład z lokalnym `one` 0.1.162):
 
-    PATH=/path/to/one-0.1.106/bin:$PATH \\
+    PATH=/path/to/one-0.1.162/bin:$PATH \\
       ./venv/bin/python -m pytest tests/test_integration_local_provider.py -q -m integration
 """
 from __future__ import annotations

@@ -9,22 +9,31 @@
 #   FONE_TEST_LLAMA_URL       URL backendu OpenAI-compatible, np. http://host:8089
 #
 # Opcjonalne:
+#   FONE_TEST_PROVIDER        provider w one-home: llama.cpp|strata (default: llama.cpp)
 #   FONE_TEST_LLAMA_MODEL     id modelu w one-home (default: local)
 #   FONE_TEST_LLAMA_CONTEXT   contextWindow (default: 8192)
 #   FONE_TEST_LLAMA_REASONING true/false (default: true)
+#   LLAMA_CPP_API_KEY         klucz backendu llama.cpp (opcjonalny)
+#   STRATA_API_KEY            klucz backendu Strata (opcjonalny; wysyłany jako Bearer)
+#   FONE_TEST_PROMPT_TIMEOUT  timeout tury modelu w sekundach (default: 180)
 #   FONE_TEST_BASE_IMAGE      obraz bazowy (default: fone:integration-base)
 #   FONE_TEST_IMAGE           obraz testowy (default: fone:integration-test)
 #   FONE_TEST_DOCKER_ARGS     dodatkowe argumenty `docker run` (np. --network host)
 #   FONE_TEST_ALLOW_SKIPS     1 = nie traktuj pominiętych testów jako błędu
 #
-# Przykład:
-#   FONE_TEST_LLAMA_URL=http://192.0.2.10:8089 \
-#     bash scripts/docker_integration.sh
+# Klucze są przekazywane jako env do kontenera i nie trafiają do one-home.
+#
+# Przykład (Strata):
+#   FONE_TEST_PROVIDER=strata \
+#   FONE_TEST_LLAMA_URL=http://192.0.2.10:8080 \
+#   FONE_TEST_LLAMA_MODEL=twoj-model \
+#   STRATA_API_KEY=... bash scripts/docker_integration.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE_IMAGE="${FONE_TEST_BASE_IMAGE:-fone:integration-base}"
 TEST_IMAGE="${FONE_TEST_IMAGE:-fone:integration-test}"
+PROVIDER="${FONE_TEST_PROVIDER:-llama.cpp}"
 URL="${FONE_TEST_LLAMA_URL:-}"
 MODEL="${FONE_TEST_LLAMA_MODEL:-local}"
 CONTEXT="${FONE_TEST_LLAMA_CONTEXT:-8192}"
@@ -34,6 +43,14 @@ if [[ -z "$URL" ]]; then
   echo "Błąd: ustaw FONE_TEST_LLAMA_URL (URL backendu OpenAI-compatible)." >&2
   exit 2
 fi
+
+case "$PROVIDER" in
+  llama.cpp|strata) ;;
+  *)
+    echo "Błąd: FONE_TEST_PROVIDER musi być llama.cpp albo strata." >&2
+    exit 2
+    ;;
+esac
 
 case "$REASONING" in
   true|false) ;;
@@ -52,6 +69,7 @@ cleanup() {
 }
 trap cleanup EXIT
 
+FONE_TEST_PROVIDER="$PROVIDER" \
 FONE_TEST_LLAMA_URL="$URL" \
 FONE_TEST_LLAMA_MODEL="$MODEL" \
 FONE_TEST_LLAMA_CONTEXT="$CONTEXT" \
@@ -63,6 +81,7 @@ import sys
 from pathlib import Path
 
 config_dir = Path(sys.argv[1])
+provider = os.environ["FONE_TEST_PROVIDER"]
 url = os.environ["FONE_TEST_LLAMA_URL"]
 model = os.environ["FONE_TEST_LLAMA_MODEL"]
 context = int(os.environ["FONE_TEST_LLAMA_CONTEXT"])
@@ -72,7 +91,7 @@ reasoning = os.environ["FONE_TEST_LLAMA_REASONING"] == "true"
     json.dumps(
         {
             "providers": {
-                "llama.cpp": [
+                provider: [
                     {
                         "id": model,
                         "reasoning": reasoning,
@@ -94,11 +113,11 @@ reasoning = os.environ["FONE_TEST_LLAMA_REASONING"] == "true"
 (config_dir / "settings.json").write_text(
     json.dumps(
         {
-            "defaultProvider": "llama.cpp",
+            "defaultProvider": provider,
             "defaultModel": model,
             "defaultThinkingLevel": "off",
             "defaultTemperature": 0.2,
-            "enabledModels": [f"llama.cpp/{model}"],
+            "enabledModels": [f"{provider}/{model}"],
             "subagents": {"enabled": False},
             "mcpServers": {},
             "tools": {"maxSteps": 10, "approval": False},
@@ -125,11 +144,21 @@ docker build \
 
 read -r -a EXTRA_ARGS <<< "${FONE_TEST_DOCKER_ARGS:-}"
 
+# Zmienne przekazujemy jako `-e NAZWA` (bez wartości w argv); docker run
+# pobiera wartość z env procesu uruchamiającego skrypt.
+ENV_ARGS=()
+for env_var in LLAMA_CPP_API_KEY STRATA_API_KEY FONE_TEST_PROMPT_TIMEOUT; do
+  if [[ -n "${!env_var:-}" ]]; then
+    ENV_ARGS+=(-e "$env_var")
+  fi
+done
+
 echo "==> Uruchamiam testy integracyjne w kontenerze"
 set +e
 docker run --rm \
   -e HOME=/home/appuser \
   -v "$CONFIG_DIR:/home/appuser/.config/one:ro" \
+  "${ENV_ARGS[@]}" \
   "${EXTRA_ARGS[@]}" \
   "$TEST_IMAGE" -m integration tests/ -q -p no:cacheprovider "$@" \
   2>&1 | tee "$LOG_FILE"
