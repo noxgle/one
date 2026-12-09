@@ -220,6 +220,12 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                             "thinkingLevel": session.thinking_level,
                             "temperature": session.temperature,
                             "temperatureMode": session.temperature_mode,
+                            "temperatureEffective": getattr(session, "effective_temperature", None),
+                            "temperatureSource": getattr(session, "temperature_source", "explicit"),
+                            "topP": session.effective_top_p,
+                            "topK": session.effective_top_k,
+                            "topPExplicit": session.top_p is not None,
+                            "topKExplicit": session.top_k is not None,
                             "isStreaming": session.is_streaming,
                             "isCompacting": session.is_compacting,
                             "steeringMode": session.steering_mode,
@@ -286,6 +292,36 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 else:
                     raise ValueError("temperature or mode is required")
                 output(success(cid, ctype, {"temperature": value, "temperatureMode": session.temperature_mode}))
+            elif ctype == "set_sampling":
+                clear = cmd.get("clear") or []
+                if not isinstance(clear, list):
+                    raise ValueError("clear must be a list of top_p and/or top_k")
+                # Accept both wire spellings (``topP``/``top_p``) and normalize.
+                normalized: list[str] = []
+                for item in clear:
+                    if item in {"top_p", "topP"}:
+                        normalized.append("top_p")
+                    elif item in {"top_k", "topK"}:
+                        normalized.append("top_k")
+                    else:
+                        raise ValueError("clear must list top_p and/or top_k")
+                clear = normalized
+                if cmd.get("topP") is None and cmd.get("topK") is None and not clear:
+                    raise ValueError("topP, topK, or clear is required")
+                # JSON callers commonly send numbers as strings; coerce here so
+                # the core validator can stay strict about types.
+                top_p = cmd.get("topP")
+                if isinstance(top_p, str):
+                    top_p = float(top_p)
+                top_k = cmd.get("topK")
+                if isinstance(top_k, str):
+                    top_k = int(top_k)
+                result = session.set_sampling(top_p=top_p, top_k=top_k, clear=tuple(clear))
+                output(success(cid, ctype, {
+                    "topP": result["topP"], "topK": result["topK"],
+                    "topPExplicit": session.top_p is not None,
+                    "topKExplicit": session.top_k is not None,
+                }))
             elif ctype == "set_steering_mode":
                 session.set_steering_mode(cmd.get("mode", "interrupt"))
                 output(success(cid, ctype))

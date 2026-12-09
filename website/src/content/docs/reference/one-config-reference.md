@@ -134,8 +134,11 @@ accept additional keys beyond this inventory.
   `mistral`, `groq`, `ollama-cloud`).
 * `defaultModel` (string|null) — default model.
 * `defaultThinkingLevel` — `off|on|minimal|low|medium|high|xhigh` (default `medium`).
-* `defaultTemperature` — float, range `0.0..1.2`, rounded to tenths.
-  Presets: `coder` 0.2, `balanced` 0.5, `creative` 0.8, `experimental` 1.2.
+* `defaultTemperature` — float, range `0.0..1.2`, rounded to tenths (absent =
+  `0.5`). Presets: `coder` 0.2, `balanced` 0.5, `creative` 0.8, `experimental`
+  1.2. It is the **last** temperature layer, below an explicit value, a preset,
+  and the model's `defaultTemperature` in `models.json`. An explicit `null`
+  opts out: no layer forces a value and the provider default applies.
 
 **Context and generation**
 * `context.policy` — `endpoint-max` (default, uses endpoint capacity) or
@@ -143,6 +146,11 @@ accept additional keys beyond this inventory.
   budget).
 * `generation.maxOutputTokens` — positive integer; **fallback only** for models
   without a known limit. Default **16384**. It is not the context-window size
+* `generation.defaultTopP` — optional float `0.0..1.0` (not rounded). Used only
+  when neither the session nor the model declares a `top_p` default.
+* `generation.defaultTopK` — optional non-negative integer (`0` means no
+  filter). Used only when neither the session nor the model declares a `top_k`
+  default.
   nor a guarantee of backend capacity.
 
 **Compaction**
@@ -236,6 +244,10 @@ State file: `~/.config/one/models.json` (private file `0600`). Structure:
         "serverContextWindow": null,
         "defaultContextWindow": null,
         "defaultInputBudget": null,
+        "defaultTemperature": null,
+        "defaultTopP": null,
+        "defaultTopK": null,
+        "supportedParameters": ["temperature", "top_p", "top_k"],
         "pricing": {
           "provider": "<provider>",
           "model": "<model-id>",
@@ -267,6 +279,10 @@ State file: `~/.config/one/models.json` (private file `0600`). Structure:
 | `serverContextWindow` | `server_context_window` | int > 0. |
 | `defaultContextWindow` | `default_context_window` | int > 0. Part of `manual_fields`. |
 | `defaultInputBudget` | `default_input_budget` | int > 0. Part of `manual_fields`. |
+| `defaultTemperature` | `default_temperature` | float `0.0..1.2`, rounded to tenths. Applied to new sessions after an explicit value and an active preset, before `settings.json` `defaultTemperature`; a resumed session keeps its persisted temperature. |
+| `defaultTopP` | `default_top_p` | float `0.0..1.0`, **not** rounded. `null`/absent means no forced value. |
+| `defaultTopK` | `default_top_k` | int `>= 0`; `0` means "no filter". `null`/absent means no forced value. |
+| `supportedParameters` | `supported_parameters` | list of `temperature`, `top_p`, `top_k`. Unknown names are ignored. An empty/absent list means "not declared", so the adapter signature decides. |
 | `pricing` | `pricing` | `PriceSnapshot` object (see below). |
 
 ### `manual_fields` (provenance)
@@ -297,6 +313,13 @@ Invalid `pricing` → a registry error (`Invalid pricing for ...`).
   `{"id": "gpt-4o", "disabled": true}`) hides that model from every registry
   consumer, including a builtin. The Models screen (Ctrl+P → Models) writes these
   when a builtin is deleted, and saving the ID again clears the tombstone.
+* **Generation defaults from the Models screen:** the add/edit form writes
+  `defaultTemperature`, `defaultTopP`, `defaultTopK`, and `supportedParameters`
+  directly. A blank default removes the key (no forced value) rather than
+  writing `null`, and an empty capability selection removes
+  `supportedParameters` instead of storing `[]`. Saving keeps any declared
+  parameter the form does not expose, so editing a model cannot silently narrow
+  its capability.
 * **Built-in models** (`BUILTIN_MODELS`) are always available unless hidden by a
   tombstone: openai (gpt-4.1,
   gpt-4o), anthropic (claude-3-7/3-5-haiku), gemini (2.5-pro/flash), openrouter,

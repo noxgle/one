@@ -2,14 +2,42 @@
 title: "Architecture of `one`"
 ---
 
-## Temperature state
+## Temperature and sampling state
 
-`one.core.temperature` defines the named presets and 0.0–1.2 normalization.
-`AgentSession` owns and persists effective numeric temperature. Supported
+`one.core.temperature` defines the named presets, 0.0–1.2 normalization, and
+`resolve_temperature()` (the shared precedence helper). `AgentSession` owns and
+persists the effective numeric temperature plus its provenance
+(`temperature_source`: `explicit`/`preset`/`model`/`settings`/`none`). Supported
 adapters receive it as OpenAI `temperature`, Gemini `generationConfig.temperature`,
 or Ollama `options.temperature`; Anthropic and Codex omit it and emit an
-additive warning. Child sessions resolve numeric override, named override, then
-parent inheritance into isolated state.
+additive warning. A new session resolves explicit override → preset →
+`ModelInfo.default_temperature` (`models.json` `defaultTemperature`) →
+`settings.defaultTemperature` → provider default; `none` means nothing forced
+a value, so the kwarg is omitted entirely. A model switch re-resolves an
+inherited value, while a resumed/forked session keeps its persisted value.
+Child sessions resolve numeric override, named override, then parent inheritance
+into isolated state.
+
+`top_p` and `top_k` are separate generation parameters with their own three
+layers:
+
+1. **Model defaults and capability** — `ModelInfo.default_top_p`,
+   `default_top_k`, and `supported_parameters`, loaded from `models.json`
+   (`defaultTopP`, `defaultTopK`, `supportedParameters`). The models.dev
+   catalogue does not supply these facts.
+2. **Session state** — `AgentSession.top_p` / `top_k` hold the effective
+   values; `None` means "not set here" (fall back to the model default), while
+   `top_k = 0` means "no filter". Changes are persisted as an additive
+   `sampling_change` JSONL entry and restored on resume/fork.
+3. **Adapter mapping** — OpenAI-compatible sends `top_p` (and `top_k` only for
+   endpoints that opt in), Gemini uses `generationConfig.topP/topK`, and the
+   native Ollama adapter uses `options.top_p/top_k`. Anthropic and Codex omit
+   both and emit `sampling_unsupported`; the GPT-6.2 family omits
+   `temperature`/`top_p`/`top_k` entirely.
+
+`one.core.sampling` validates `top_p` in `0.0..1.0` without rounding and
+`top_k` as a non-negative integer. Compaction summaries never inherit sampling
+values, so they stay deterministic.
 
 ```
  ██████╗ ███╗   ██╗███████╗

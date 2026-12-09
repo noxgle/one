@@ -650,6 +650,12 @@ class TuiRuntimeHost:
             "model": f"{model.provider}/{model.id}" if model else "none",
             "thinking": str(session.thinking_level),
             "temperature": float(session.temperature),
+            # ``none`` means no layer forced a temperature: nothing is sent to
+            # the provider, so the UI must not claim a value is in force.
+            "temperatureEffective": getattr(session, "effective_temperature", None),
+            "temperatureSource": getattr(session, "temperature_source", "explicit"),
+            "topP": getattr(session, "effective_top_p", None),
+            "topK": getattr(session, "effective_top_k", None),
             "preset": str(getattr(session, "preset_id", "default")),
             "presetName": str(getattr(session, "preset_name", "Default")),
             "presetModified": bool(getattr(session, "preset_modified", False)),
@@ -1454,6 +1460,7 @@ class TuiRuntimeHost:
             "models_save": {
                 "provider", "model", "url", "contextWindow", "reasoning",
                 "inputImage", "apiKey", "clearKey", "makeDefault", "epoch",
+                "defaultTemperature", "defaultTopP", "defaultTopK", "supportedParameters",
             },
             "models_delete": {"provider", "model", "epoch"},
             "models_default": {"provider", "model", "epoch"},
@@ -1471,6 +1478,20 @@ class TuiRuntimeHost:
                 raise ValueError(f"invalid TUI operation payload: {operation}")
         context_window = payload.get("contextWindow")
         if context_window is not None and (isinstance(context_window, bool) or not isinstance(context_window, int)):
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        top_p = payload.get("defaultTopP")
+        if top_p is not None and (isinstance(top_p, bool) or not isinstance(top_p, (int, float))):
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        temperature = payload.get("defaultTemperature")
+        if temperature is not None and (isinstance(temperature, bool) or not isinstance(temperature, (int, float))):
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        top_k = payload.get("defaultTopK")
+        if top_k is not None and (isinstance(top_k, bool) or not isinstance(top_k, int)):
+            raise ValueError(f"invalid TUI operation payload: {operation}")
+        supported = payload.get("supportedParameters")
+        if supported is not None and (
+            not isinstance(supported, list) or any(not isinstance(name, str) for name in supported)
+        ):
             raise ValueError(f"invalid TUI operation payload: {operation}")
         session = self._session()
         if session.is_streaming or getattr(session, "_is_compacting", False):
@@ -1498,6 +1519,7 @@ class TuiRuntimeHost:
             "cycle_thinking": set(),
             "set_temperature": {"value"},
             "adjust_temperature": {"delta"},
+            "set_sampling": {"topP", "topK", "clear"},
             "set_retry": {"mode"},
             "set_subagents": {"enabled"},
             "set_bash_output": {"enabled"},
@@ -1749,6 +1771,26 @@ class TuiRuntimeHost:
             session.set_temperature(float(payload["value"]))
         elif operation == "adjust_temperature":
             session.adjust_temperature(float(payload["delta"]))
+        elif operation == "set_sampling":
+            clear = payload.get("clear") or ()
+            if not isinstance(clear, (list, tuple)):
+                raise ValueError("clear must list top_p and/or top_k")
+            normalized: list[str] = []
+            for item in clear:
+                if item in {"top_p", "topP"}:
+                    normalized.append("top_p")
+                elif item in {"top_k", "topK"}:
+                    normalized.append("top_k")
+                else:
+                    raise ValueError("clear must list top_p and/or top_k")
+            clear = normalized
+            top_p = payload.get("topP")
+            if isinstance(top_p, str):
+                top_p = float(top_p)
+            top_k = payload.get("topK")
+            if isinstance(top_k, str):
+                top_k = int(top_k)
+            session.set_sampling(top_p=top_p, top_k=top_k, clear=tuple(clear))
         elif operation == "set_retry":
             mode = str(payload["mode"])
             session.settings_manager.set_retry_mode(mode)

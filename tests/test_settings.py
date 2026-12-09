@@ -785,3 +785,19 @@ def test_compaction_v2_default_survives_a_malformed_value() -> None:
     """A non-boolean value must fall back to the default, not to legacy."""
     settings = SettingsManager.in_memory({"compaction": {"experimentalV2": "yes"}})
     assert settings.get_compaction_experimental_v2() is True
+
+
+def test_temperature_default_layer_semantics() -> None:
+    from one.core.settings_manager import SettingsManager
+
+    # Absent key: historical balanced default is the settings layer.
+    assert SettingsManager.in_memory().get_temperature_default() == 0.5
+    assert SettingsManager.in_memory().get_default_temperature() == 0.5
+    # Explicit null opts out of forcing a value; the legacy getter is unchanged.
+    opted_out = SettingsManager.in_memory({"defaultTemperature": None})
+    assert opted_out.get_temperature_default() is None
+    assert opted_out.get_default_temperature() == 0.5
+    # A value is normalized to tenths.
+    assert SettingsManager.in_memory({"defaultTemperature": 0.74}).get_temperature_default() == 0.7
+    # Invalid values keep the historical fallback rather than crashing.
+    assert SettingsManager.in_memory({"defaultTemperature": 9}).get_temperature_default() == 0.5

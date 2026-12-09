@@ -15,6 +15,7 @@ import yaml
 from yaml.tokens import AliasToken, AnchorToken
 
 from one.config import get_agent_dir
+from one.core.sampling import normalize_top_k, normalize_top_p
 from one.core.temperature import normalize_temperature
 
 if TYPE_CHECKING:
@@ -23,7 +24,7 @@ if TYPE_CHECKING:
 _ID = re.compile(r"^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$")
 _MAX_FILE = 256 * 1024
 _MAX_HEADER = 32 * 1024
-_KEYS = {"version", "id", "name", "model", "temperature", "thinking", "description", "tools", "sandboxes", "mcp_servers"}
+_KEYS = {"version", "id", "name", "model", "temperature", "top_p", "top_k", "thinking", "description", "tools", "sandboxes", "mcp_servers"}
 _THINKING = {"off", "on", "minimal", "low", "medium", "high", "xhigh"}
 
 
@@ -72,6 +73,10 @@ class PresetDefinition:
     # ``builtin`` for packaged presets, ``user`` for files under the configured
     # agent directory.  This is provenance only; it never grants authority.
     origin: str = "user"
+    # Optional generation sampling.  ``None`` means "leave the model/session
+    # value alone"; these are requests, not authority.
+    top_p: float | None = None
+    top_k: int | None = None
 
     @property
     def is_builtin(self) -> bool:
@@ -163,6 +168,18 @@ def parse_preset(content: str, source: str = "<preset>") -> PresetDefinition:
             temperature = normalize_temperature(temperature)
         except ValueError as exc:
             raise PresetError(str(exc)) from exc
+    top_p = data.get("top_p")
+    if top_p is not None:
+        try:
+            top_p = normalize_top_p(top_p)
+        except ValueError as exc:
+            raise PresetError(f"preset top_p: {exc}") from exc
+    top_k = data.get("top_k")
+    if top_k is not None:
+        try:
+            top_k = normalize_top_k(top_k)
+        except ValueError as exc:
+            raise PresetError(f"preset top_k: {exc}") from exc
     thinking = data.get("thinking")
     if thinking is not None and (not isinstance(thinking, str) or thinking not in _THINKING):
         raise PresetError("preset thinking must be one of: " + ", ".join(sorted(_THINKING)))
@@ -189,7 +206,8 @@ def parse_preset(content: str, source: str = "<preset>") -> PresetDefinition:
     return PresetDefinition(ident, name.strip(), body, source, model, float(temperature) if temperature is not None else None,
                             thinking, description, tuple(tools) if tools is not None else None, tuple(sandboxes),
                             hashlib.sha256(content.encode()).hexdigest(),
-                            tuple(mcp_servers) if mcp_servers is not None else None)
+                            tuple(mcp_servers) if mcp_servers is not None else None,
+                            top_p=top_p, top_k=top_k)
 
 
 def _files(root: Path) -> list[Path]:

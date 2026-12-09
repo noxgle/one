@@ -19,7 +19,9 @@ See [configuration and security](../guides/configuration-security.md).
     "policy": "endpoint-max"
   },
   "generation": {
-    "maxOutputTokens": 16384
+    "maxOutputTokens": 16384,
+    "defaultTopP": null,
+    "defaultTopK": null
   },
   "defaultTemperature": 0.5,
   "enabledModels": [],

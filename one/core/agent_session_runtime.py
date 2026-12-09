@@ -15,6 +15,7 @@ from one.core.agent_session import AgentSession
 from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
 from one.core.presets import PresetError, apply_preset_overrides, discover_presets
+from one.core.sampling import optional_top_k, optional_top_p
 from one.core.session_manager import SessionManager, get_default_session_dir
 from one.core.settings_manager import SettingsManager
 from one.core.temperature import normalize_temperature
@@ -146,14 +147,35 @@ async def create_agent_session_runtime(bootstrap: dict[str, Any], options: dict[
     if model and not model.reasoning:
         thinking_level = "off"
 
-    temperature = bootstrap.get("temperature")
-    if temperature is None:
-        temperature = settings_manager.get_default_temperature()
+    # Temperature layers are collected here and resolved after the model/preset
+    # selection below, because the model default depends on the final model.
+    # A resumed session keeps its persisted value, so a changed model default
+    # cannot rewrite historical behaviour.
+    explicit_temperature = bootstrap.get("temperature")
+    if explicit_temperature is not None:
+        try:
+            explicit_temperature = normalize_temperature(explicit_temperature)
+        except ValueError:
+            explicit_temperature = None
+    restored_temperature = None
     if not options.get("freshSession") and restored.get("temperature") is not None:
         try:
-            temperature = normalize_temperature(restored["temperature"])
+            restored_temperature = normalize_temperature(restored["temperature"])
         except ValueError:
-            temperature = settings_manager.get_default_temperature()
+            restored_temperature = None
+    preset_temperature = None
+
+    # Sampling parameters resolve in this order for a new session:
+    #   explicit bootstrap -> preset -> model default -> settings fallback -> None
+    # A resumed/forked session keeps its persisted values instead, so a changed
+    # model default cannot silently rewrite historical behaviour.
+    top_p = optional_top_p(bootstrap.get("topP"))
+    top_k = optional_top_k(bootstrap.get("topK"))
+    if not options.get("freshSession"):
+        if restored.get("topP") is not None:
+            top_p = optional_top_p(restored["topP"])
+        if restored.get("topK") is not None:
+            top_k = optional_top_k(restored["topK"])
 
     tools = bootstrap.get("tools")
     # An explicit empty list deliberately selects no tools. Do not turn it back
@@ -187,11 +209,33 @@ async def create_agent_session_runtime(bootstrap: dict[str, Any], options: dict[
 
             if model.provider not in build_provider_registry():
                 raise ValueError(f"Preset model provider is unavailable: {model.provider}")
-        if not bootstrap.get("explicitTemperature", bootstrap.get("temperature") is not None) and preset.temperature is not None:
-            temperature = preset.temperature
+        if preset.temperature is not None:
+            preset_temperature = preset.temperature
         if not bootstrap.get("explicitThinking", bootstrap.get("thinkingLevel") is not None) and preset.thinking:
             thinking_level = preset.thinking
+        # Preset sampling applies only when nothing explicit or persisted won.
+        if top_p is None and getattr(preset, "top_p", None) is not None:
+            top_p = optional_top_p(preset.top_p)
+        if top_k is None and getattr(preset, "top_k", None) is not None:
+            top_k = optional_top_k(preset.top_k)
 
+    # Temperature precedence: persisted session value -> explicit bootstrap ->
+    # preset -> model default -> settings default -> provider/None.
+    # A resumed session's value is its historical state, so it wins even over a
+    # newly supplied explicit option.
+    if restored_temperature is not None:
+        temperature, temperature_source = restored_temperature, "explicit"
+    elif explicit_temperature is not None:
+        temperature, temperature_source = explicit_temperature, "explicit"
+    elif preset_temperature is not None:
+        temperature, temperature_source = preset_temperature, "preset"
+    else:
+        temperature, temperature_source = None, None
+
+    # Model defaults and the settings fallback for top_p/top_k are resolved by
+    # ``AgentSession.effective_top_p``/``effective_top_k``, not here: passing
+    # them as session state would make a model default look like an explicit
+    # user override (and would freeze it across a model switch).
     session = AgentSession(
         session_manager=session_manager,
         settings_manager=settings_manager,
@@ -200,6 +244,9 @@ async def create_agent_session_runtime(bootstrap: dict[str, Any], options: dict[
         model=model,
         thinking_level=thinking_level,
         temperature=temperature,
+        temperature_source=temperature_source,
+        top_p=top_p,
+        top_k=top_k,
         scoped_models=bootstrap.get("scopedModels") or [],
         tools=tool_names,
         mcp_manager=bootstrap.get("mcpManager"),

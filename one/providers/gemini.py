@@ -141,6 +141,8 @@ class GeminiAdapter(ProviderAdapter):
         temperature: float | None = None,
         stream_transport_timeout: float | None = None,
         tools: list[dict[str, Any]] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
         *,
         disable_tool_calls: bool = False,
     ) -> ChatResult:
@@ -200,6 +202,10 @@ class GeminiAdapter(ProviderAdapter):
         generation_config: dict[str, Any] = {}
         if temperature is not None:
             generation_config["temperature"] = temperature
+        if top_p is not None:
+            generation_config["topP"] = top_p
+        if top_k is not None:
+            generation_config["topK"] = top_k
         # Gemini 2.5 Pro rejects a zero thinking budget, so omit the field to
         # disable thinking; recognized non-off levels use deterministic budgets.
         budget = _THINKING_BUDGET_BY_LEVEL.get(thinking_level)

@@ -18,9 +18,22 @@ from textual.widgets import Button, Checkbox, Input, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
 from one.core.models_manager import models_registry_operation
+from one.core.sampling import normalize_top_k, normalize_top_p
+from one.core.temperature import normalize_temperature
 from one.providers.registry import supported_provider_names
 
 _LOCAL_PROVIDERS = frozenset({"ollama", "llama.cpp", "strata"})
+
+# Declared sampling capability.  A single Select keeps the states unambiguous:
+# the runtime treats a non-empty declaration as authoritative, so two
+# independent checkboxes could silently disable a parameter the adapter
+# supports.  ``none`` means "no declaration" and is stored as key absence.
+_CAPABILITY_OPTIONS = [
+    ("Provider decides (no declaration)", "none"),
+    ("top_p only", "top_p"),
+    ("top_k only", "top_k"),
+    ("top_p + top_k", "top_p,top_k"),
+]
 
 
 def _value(item: Any, name: str, default: Any = None) -> Any:
@@ -29,6 +42,51 @@ def _value(item: Any, name: str, default: Any = None) -> Any:
 
 def _is_detached(session: Any) -> bool:
     return callable(getattr(session, "model_entries", None))
+
+
+def _text(value: Any) -> str:
+    return "" if value is None else str(value)
+
+
+def _capability_value(entry: Any) -> str:
+    declared = {str(name) for name in (_value(entry, "supportedParameters", ()) or ())}
+    found = [name for name in ("top_p", "top_k") if name in declared]
+    return ",".join(found) or "none"
+
+
+def _parse_top_p(text: str) -> float | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    try:
+        return normalize_top_p(float(raw))
+    except ValueError as exc:
+        raise ValueError(f"top_p: {exc}") from exc
+
+
+def _parse_temperature(text: str) -> float | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    try:
+        return normalize_temperature(float(raw))
+    except ValueError as exc:
+        raise ValueError(f"temperature: {exc}") from exc
+
+
+def _parse_top_k(text: str) -> int | None:
+    raw = text.strip()
+    if not raw:
+        return None
+    if not raw.isdigit():
+        raise ValueError("top_k must be a whole number from 0 to 1000000.")
+    return normalize_top_k(int(raw))
+
+
+def _parse_capability(value: Any) -> list[str] | None:
+    if not isinstance(value, str) or not value or value == "none":
+        return None
+    return [name for name in value.split(",") if name]
 
 
 async def _entries(session: Any) -> list[dict[str, Any]]:
@@ -136,6 +194,14 @@ class ModelEditor(ModalScreen[bool]):
                 yield Select([], prompt="Fetched models (optional)", id="model-discovered", allow_blank=True)
                 yield Static("Context window (optional; tokens; blank uses the catalog/provider value)")
                 yield Input(value=str(_value(self._entry, "storedContextWindow", "") or ""), placeholder="e.g. 32768", id="model-context")
+                yield Static("Temperature default (optional; 0.0–1.2, rounded to tenths; blank = no forced value)")
+                yield Input(value=_text(_value(self._entry, "defaultTemperature")), placeholder="e.g. 0.5", id="model-temperature")
+                yield Static("top_p default (optional; 0.0–1.0, not rounded; blank = no forced value)")
+                yield Input(value=_text(_value(self._entry, "defaultTopP")), placeholder="e.g. 0.95", id="model-top-p")
+                yield Static("top_k default (optional; whole number ≥ 0; blank = no forced value)")
+                yield Input(value=_text(_value(self._entry, "defaultTopK")), placeholder="e.g. 20", id="model-top-k")
+                yield Static("Sampling support declared for this model (runtime gating; separate from the defaults above)")
+                yield Select(_CAPABILITY_OPTIONS, value=_capability_value(self._entry), allow_blank=False, id="model-capability")
                 yield Static("API key (optional; stored per provider in auth.json and never shown again)")
                 yield Input(password=True, placeholder="Leave blank to keep the current key" if self.editing else "Paste the provider API key", id="model-api-key")
                 yield Static("A key applies to every model of this provider, not just this entry.")
@@ -166,6 +232,10 @@ class ModelEditor(ModalScreen[bool]):
             "model": self.query_one("#model-id", Input).value.strip(),
             "url": self.query_one("#model-url", Input).value.strip(),
             "contextWindow": context_window,
+            "defaultTemperature": _parse_temperature(self.query_one("#model-temperature", Input).value),
+            "defaultTopP": _parse_top_p(self.query_one("#model-top-p", Input).value),
+            "defaultTopK": _parse_top_k(self.query_one("#model-top-k", Input).value),
+            "supportedParameters": _parse_capability(self.query_one("#model-capability", Select).value),
             "reasoning": bool(self.query_one("#model-reasoning", Checkbox).value),
             "inputImage": bool(self.query_one("#model-image", Checkbox).value),
             "apiKey": self.query_one("#model-api-key", Input).value,
@@ -273,7 +343,9 @@ class ModelEditor(ModalScreen[bool]):
 
     def on_input_submitted(self, event: Input.Submitted) -> None:
         event.stop()
-        if event.input.id in {"model-id", "model-context", "model-api-key"}:
+        if event.input.id in {
+            "model-id", "model-context", "model-temperature", "model-top-p", "model-top-k", "model-api-key",
+        }:
             self.run_worker(self._submit(), exclusive=False)
 
     def action_cancel(self) -> None:
@@ -428,12 +500,20 @@ class ModelsManager(ModalScreen[bool]):
         auth = "configured" if _value(entry, "authConfigured") else (
             "required" if _value(entry, "requiresApiKey") else "not required"
         )
+        top_p = _value(entry, "defaultTopP")
+        top_k = _value(entry, "defaultTopK")
+        temperature = _value(entry, "defaultTemperature")
+        declared = _value(entry, "supportedParameters") or []
         self.query_one("#models-details", Static).update(
             f"{_value(entry, 'provider')}/{_value(entry, 'id')}\n"
             f"URL: {_value(entry, 'url') or 'provider default'} · "
             f"Context: {context if isinstance(context, int) else 'unknown'} · "
             f"Reasoning: {'yes' if _value(entry, 'reasoning') else 'no'} · "
-            f"Vision: {'yes' if _value(entry, 'inputImage') else 'no'} · Auth: {auth}"
+            f"Vision: {'yes' if _value(entry, 'inputImage') else 'no'} · Auth: {auth}\n"
+            f"Sampling: temperature={temperature if temperature is not None else '—'} · "
+            f"top_p={top_p if top_p is not None else '—'} · "
+            f"top_k={top_k if top_k is not None else '—'} · "
+            f"declared: {','.join(str(name) for name in declared) or 'provider'}"
         )
 
     def on_input_changed(self, event: Input.Changed) -> None:

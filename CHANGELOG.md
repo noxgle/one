@@ -10,6 +10,22 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Generation sampling: `top_p` and `top_k`** — model defaults and capability
+  are declared per model in `models.json` (`defaultTopP`, `defaultTopK`,
+  `supportedParameters`); the effective values live on the session and are
+  persisted as an additive `sampling_change` JSONL entry, so resume/fork keeps
+  them even when a model default changes. `generation.defaultTopP` /
+  `defaultTopK` in `settings.json` are an optional fallback. OpenAI-compatible
+  endpoints receive `top_p` (and `top_k` only where the adapter opts in:
+  llama.cpp, local Ollama, Strata, OpenRouter), Gemini uses
+  `generationConfig.topP/topK`, and the native Ollama adapter uses
+  `options.top_p/top_k`. Anthropic and Codex omit both with a
+  `sampling_unsupported` warning; the GPT-6.2 family omits
+  `temperature`/`top_p`/`top_k`. Presets accept `top_p`/`top_k`, RPC exposes
+  `topP`/`topK` in `get_state` and accepts `set_sampling`, and the TUI Info
+  panel shows the effective values. Compaction summaries never inherit
+  sampling values.
+
 - **Compaction soak + fault-injection harness** — `tests/test_compaction_soak.py`
   drives scaled synthetic history (30% tool results) through the compaction
   ladder and asserts INV-P/S/D/B/L/A/R after each turn, with fault injection for
@@ -22,11 +38,17 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 - **Models manager (Ctrl+P → Models)** — a dedicated TUI screen to add, edit,
   delete, and set a default model across builtin and `models.json` entries. The
   add/edit form accepts provider, model ID, optional base URL, context window,
+  `temperature`/`top_p`/`top_k` defaults, the declared sampling capability,
   reasoning/image flags, and an **API key**; local Ollama / llama.cpp / Strata
-  setup (including *Fetch models*) moved here from the Ctrl+K picker. Builtin
-  models can be deleted permanently through a `"disabled": true` tombstone in
-  `models.json`. API keys are stored per provider in `auth.json`, never in
-  `models.json` or the UI, and cannot be read back after saving.
+  setup (including *Fetch models*) moved here from the Ctrl+K picker. Saving the
+  form writes `defaultTemperature`/`defaultTopP`/`defaultTopK`/
+  `supportedParameters` into `models.json` and refreshes the live model, so an
+  edit of the model in use applies immediately; a blank field removes the key
+  instead of forcing a value, and a declaration of another parameter is
+  preserved. Builtin models can be deleted permanently through a
+  `"disabled": true` tombstone in `models.json`. API keys are stored per
+  provider in `auth.json`, never in `models.json` or the UI, and cannot be read
+  back after saving.
 
 ### Fixed
 
@@ -67,6 +89,17 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   older versions stay readable and re-pruning them remains a no-op.
 
 ### Changed
+
+- **`defaultTemperature` from `models.json` now applies to new sessions** —
+  temperature resolves with the same layered shape as `top_p`/`top_k`: explicit
+  override → preset → model `defaultTemperature` → `settings.json`
+  `defaultTemperature` → provider default. An absent settings key keeps the
+  historical balanced 0.5; an explicit `"defaultTemperature": null` opts out so
+  no `temperature` is sent and the provider default applies. A resumed or
+  forked session keeps its persisted temperature, and `AgentSession` records
+  the provenance (`temperature_source`) so a model switch re-resolves only an
+  inherited value and never an explicit or preset one. The Models screen
+  already writes `defaultTemperature`; existing configurations are unaffected.
 
 - **Compaction V2 is now the default** — `compaction.experimentalV2` defaults to
   `true`, so a fresh install gets the structured checkpoint, the constraint

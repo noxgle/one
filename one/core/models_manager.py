@@ -48,6 +48,46 @@ def _validate_context_window(value: Any) -> int | None:
     return value
 
 
+def _validate_generation_defaults(payload: dict[str, Any]) -> dict[str, Any]:
+    """Validate only the generation-default keys the caller actually sent.
+
+    An absent key is left untouched so older callers cannot erase a stored
+    model default; an explicit ``None``/blank clears it, which ``upsert_model``
+    turns into key removal ("no forced value").
+    """
+    from one.core.sampling import normalize_supported_parameters, optional_top_k, optional_top_p
+    from one.core.temperature import normalize_temperature
+
+    out: dict[str, Any] = {}
+    if "defaultTemperature" in payload:
+        value = payload["defaultTemperature"]
+        try:
+            out["defaultTemperature"] = None if value in (None, "") else normalize_temperature(value)
+        except ValueError as exc:
+            raise ValueError(f"temperature default: {exc}") from exc
+    if "defaultTopP" in payload:
+        value = payload["defaultTopP"]
+        try:
+            out["defaultTopP"] = None if value in (None, "") else optional_top_p(value)
+        except ValueError as exc:
+            raise ValueError(f"top_p default: {exc}") from exc
+    if "defaultTopK" in payload:
+        value = payload["defaultTopK"]
+        try:
+            out["defaultTopK"] = None if value in (None, "") else optional_top_k(value)
+        except ValueError as exc:
+            raise ValueError(f"top_k default: {exc}") from exc
+    if "supportedParameters" in payload:
+        try:
+            names = normalize_supported_parameters(payload["supportedParameters"])
+        except ValueError as exc:
+            raise ValueError(f"supported parameters: {exc}") from exc
+        # An empty declaration would read as a restriction; the runtime treats
+        # an empty set as "not declared", so store absence instead.
+        out["supportedParameters"] = sorted(names) or None
+    return out
+
+
 def _read_models_document(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {}
@@ -107,6 +147,12 @@ def _entry_dto(
         "storedContextWindow": raw.get("contextWindow") if isinstance(raw.get("contextWindow"), int) else None,
         "reasoning": model.reasoning,
         "inputImage": model.input_image,
+        # Sampling defaults are model-local config, never catalog-derived, so
+        # the validated ModelInfo value is also the stored value.
+        "defaultTemperature": model.default_temperature,
+        "defaultTopP": model.default_top_p,
+        "defaultTopK": model.default_top_k,
+        "supportedParameters": sorted(model.supported_parameters),
         "persisted": persisted,
         "builtin": builtin,
         "suppressed": suppressed,
@@ -225,10 +271,22 @@ async def _save(session: Any, payload: dict[str, Any], *, is_current: Callable[[
         raise ValueError("Choose either a new API key or remove the stored key, not both.")
     if make_default:
         _project_conflict(session, provider, model_id)
+    sampling = _validate_generation_defaults(payload)
+    if "supportedParameters" in sampling:
+        # The editor only exposes top_p/top_k.  Keep a declaration of any other
+        # parameter (today: ``temperature``) that the entry already carried so
+        # saving the form cannot silently narrow the model's capability.
+        existing = _stored_entries(session.model_registry._models_path).get((provider, model_id), {})
+        previous = existing.get("supportedParameters")
+        if isinstance(previous, list):
+            kept = {name for name in previous if isinstance(name, str) and name not in {"top_p", "top_k"}}
+            merged = sorted(kept | set(sampling["supportedParameters"] or ()))
+            sampling["supportedParameters"] = merged or None
     entry: dict[str, Any] = {
         "id": model_id,
         "reasoning": reasoning,
         "inputImage": input_image,
+        **sampling,
     }
     if url:
         entry["url"] = url
@@ -238,6 +296,21 @@ async def _save(session: Any, payload: dict[str, Any], *, is_current: Callable[[
     if not is_current():
         raise ValueError("Session changed; reopen Models. Nothing was saved.")
     registry.upsert_model(provider, entry)
+    current = getattr(session, "model", None)
+    if current is not None and (current.provider, current.id) == (provider, model_id):
+        # ``upsert_model`` reloads the registry into new objects; the live
+        # session keeps the old ModelInfo.  Refresh the sampling fields so an
+        # edit of the model in use applies immediately instead of at the next
+        # switch.
+        refreshed = registry.find(provider, model_id)
+        if refreshed is not None:
+            current.default_temperature = refreshed.default_temperature
+            current.default_top_p = refreshed.default_top_p
+            current.default_top_k = refreshed.default_top_k
+            current.supported_parameters = refreshed.supported_parameters
+            notify = getattr(session, "notify_sampling_defaults_changed", None)
+            if callable(notify):
+                notify()
     if api_key:
         registry.set_stored_api_key(provider, api_key)
     elif clear_key:

@@ -63,6 +63,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         default_temperature: float | None = 0.1,
         reasoning_mode: str = "openai",
         supports_native_tools: bool = False,
+        supports_top_k: bool = False,
     ) -> None:
         self.name = name
         self.base_url = base_url.rstrip("/")
@@ -76,6 +77,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         # OpenAI-compatible does not imply tool-compatible.  Local/custom
         # endpoints retain JSON-in-text unless explicitly opted in.
         self.supports_native_tools = supports_native_tools
+        # ``top_k`` is not part of the OpenAI Chat Completions contract.  Only
+        # endpoints that document it (llama.cpp, Ollama, Strata, OpenRouter
+        # upstreams) opt in; everything else must not receive the field.
+        self.supports_top_k = supports_top_k
         endpoint_url = urlsplit(self.base_url)
         self.supports_cache_aware_compaction = supports_native_tools and endpoint_url.scheme == "https" and (
             (name == "openai" and endpoint_url.netloc == "api.openai.com" and endpoint_url.path in ("", "/v1"))
@@ -144,7 +149,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         return content
 
     def _build_payload(self, model: str, messages: list[dict[str, Any]], thinking_level: str,
-                       images: list[dict[str, Any]] | None = None, storage_dir: str = "", temperature: float | None = None, tools: list[dict[str, Any]] | None = None, *, disable_tool_calls: bool = False) -> dict[str, Any]:
+                       images: list[dict[str, Any]] | None = None, storage_dir: str = "", temperature: float | None = None, tools: list[dict[str, Any]] | None = None, *, disable_tool_calls: bool = False,
+                       top_p: float | None = None, top_k: int | None = None) -> dict[str, Any]:
         # Validate all image blobs are present BEFORE building payload / making HTTP.
         if images:
             for img in images:
@@ -186,6 +192,10 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 payload["temperature"] = temperature
             elif self.default_temperature is not None:
                 payload["temperature"] = self.default_temperature
+            if top_p is not None:
+                payload["top_p"] = top_p
+            if top_k is not None and self.supports_top_k:
+                payload["top_k"] = top_k
         if self.reasoning_mode == "openrouter":
             effort = _REASONING_EFFORT_BY_LEVEL.get(thinking_level)
             if effort:
@@ -254,6 +264,7 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             default_temperature=self.default_temperature,
             reasoning_mode=self.reasoning_mode,
             supports_native_tools=self.supports_native_tools,
+            supports_top_k=self.supports_top_k,
         )
 
     def _build_headers(self, api_key: str, headers: dict[str, str] | None = None) -> dict[str, str]:
@@ -360,10 +371,12 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         temperature: float | None = None,
         stream_transport_timeout: float | None = None,
         tools: list[dict[str, Any]] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
         *,
         disable_tool_calls: bool = False,
     ) -> ChatResult:
-        payload = self._build_payload(model, messages, thinking_level, images=images, storage_dir=storage_dir, temperature=temperature, tools=tools, disable_tool_calls=disable_tool_calls)
+        payload = self._build_payload(model, messages, thinking_level, images=images, storage_dir=storage_dir, temperature=temperature, tools=tools, disable_tool_calls=disable_tool_calls, top_p=top_p, top_k=top_k)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         use_stream = callable(on_delta)

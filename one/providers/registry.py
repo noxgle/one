@@ -48,6 +48,9 @@ def build_provider_registry() -> dict[str, ProviderAdapter]:
             openrouter_base,
             reasoning_mode="openrouter",
             supports_native_tools=True,
+            # OpenRouter forwards ``top_k`` to upstreams that accept it and
+            # ignores it otherwise; per-model capability still gates it.
+            supports_top_k=True,
         ),
         "ollama-cloud": OllamaCloudAdapter(ollama_cloud_base),
         # llama.cpp server mode (OpenAI-compatible endpoint, typically local).
@@ -59,6 +62,7 @@ def build_provider_registry() -> dict[str, ProviderAdapter]:
             endpoint="/chat/completions",
             supports_reasoning_effort=False,
             default_temperature=None,
+            supports_top_k=True,
         ),
         "xai": OpenAICompatibleAdapter("xai", xai_base, endpoint="/chat/completions"),
         "deepseek": OpenAICompatibleAdapter("deepseek", deepseek_base, supports_native_tools=True),

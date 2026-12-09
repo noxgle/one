@@ -35,6 +35,49 @@ def _strict_bool(value: Any) -> bool:
 def _positive_limit(value: Any) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) and 0 < value <= 10_000_000 else None
 
+
+def _sampling_defaults(
+    provider: str, model_id: str, entry: dict[str, Any], errors: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Parse optional sampling defaults/capability from a models.json entry.
+
+    A malformed value is reported and dropped instead of failing the whole
+    registry: one bad model entry must not make every other model unusable.
+    """
+    from one.core.sampling import normalize_supported_parameters, optional_top_k, optional_top_p
+    from one.core.temperature import normalize_temperature
+
+    out: dict[str, Any] = {}
+    if "defaultTemperature" in entry:
+        try:
+            out["default_temperature"] = normalize_temperature(entry["defaultTemperature"])
+        except ValueError as error:
+            errors.append({"scope": "models", "error": ValueError(
+                f"Invalid defaultTemperature for {provider}/{model_id}: {error}"
+            )})
+    if "defaultTopP" in entry:
+        try:
+            out["default_top_p"] = optional_top_p(entry["defaultTopP"])
+        except ValueError as error:
+            errors.append({"scope": "models", "error": ValueError(
+                f"Invalid defaultTopP for {provider}/{model_id}: {error}"
+            )})
+    if "defaultTopK" in entry:
+        try:
+            out["default_top_k"] = optional_top_k(entry["defaultTopK"])
+        except ValueError as error:
+            errors.append({"scope": "models", "error": ValueError(
+                f"Invalid defaultTopK for {provider}/{model_id}: {error}"
+            )})
+    if "supportedParameters" in entry:
+        try:
+            out["supported_parameters"] = normalize_supported_parameters(entry["supportedParameters"])
+        except ValueError as error:
+            errors.append({"scope": "models", "error": ValueError(
+                f"Invalid supportedParameters for {provider}/{model_id}: {error}"
+            )})
+    return out
+
 BUILTIN_MODELS: list[ModelInfo] = [
     ModelInfo("openai", "gpt-4.1", reasoning=True, context_window=1_000_000, input_image=True),
     ModelInfo("openai", "gpt-4o", reasoning=True, context_window=128_000, input_image=True),
@@ -207,6 +250,7 @@ class ModelRegistry:
                                     ),
                                     default_context_window=_positive_limit(model.get("defaultContextWindow")),
                                     default_input_budget=_positive_limit(model.get("defaultInputBudget")),
+                                    **_sampling_defaults(provider, str(model["id"]), model, self._errors),
                                 )
                                 )
             else:
@@ -302,6 +346,10 @@ class ModelRegistry:
                         endpoint_fields=m.endpoint_fields,
                         server_output_limit=m.server_output_limit,
                         pricing=m.pricing,
+                        default_temperature=m.default_temperature,
+                        default_top_p=m.default_top_p,
+                        default_top_k=m.default_top_k,
+                        supported_parameters=m.supported_parameters,
                     )
                 else:
                     out[idx] = m
@@ -655,6 +703,34 @@ class ModelRegistry:
             target["reasoning"] = bool(entry["reasoning"])
         if "inputImage" in entry:
             target["inputImage"] = bool(entry["inputImage"])
+        # Sampling defaults/capability: absent key keeps the stored value, an
+        # explicit null clears it.  Validate before writing so a bad value can
+        # never reach models.json.
+        from one.core.sampling import normalize_supported_parameters, optional_top_k, optional_top_p
+        from one.core.temperature import normalize_temperature
+
+        if "defaultTemperature" in entry:
+            if entry["defaultTemperature"] is None:
+                target.pop("defaultTemperature", None)
+            else:
+                target["defaultTemperature"] = normalize_temperature(entry["defaultTemperature"])
+        if "defaultTopP" in entry:
+            if entry["defaultTopP"] is None:
+                target.pop("defaultTopP", None)
+            else:
+                target["defaultTopP"] = optional_top_p(entry["defaultTopP"])
+        if "defaultTopK" in entry:
+            if entry["defaultTopK"] is None:
+                target.pop("defaultTopK", None)
+            else:
+                target["defaultTopK"] = optional_top_k(entry["defaultTopK"])
+        if "supportedParameters" in entry:
+            if entry["supportedParameters"] is None:
+                target.pop("supportedParameters", None)
+            else:
+                target["supportedParameters"] = sorted(
+                    normalize_supported_parameters(entry["supportedParameters"])
+                )
         if not matches:
             entries.append(target)
         atomic_write_text(self._models_path, json.dumps(data, indent=2) + "\n")

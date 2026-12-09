@@ -202,6 +202,7 @@ async def test_detached_models_entries_and_save(tmp_path: Path):
         result = await view.ui(
             "models_save", provider="openai", model="gpt-4.1", url="", contextWindow=None,
             reasoning=True, inputImage=False, apiKey="", clearKey=False, makeDefault=False,
+            defaultTemperature=None, defaultTopP=None, defaultTopK=None, supportedParameters=None,
             epoch=view.epoch,
         )
         assert result["ok"]
@@ -242,3 +243,138 @@ async def test_editing_disabled_entry_reenables_it(tmp_path: Path):
         assert isinstance(app.screen, ModelsManager)
         assert session.model_registry.find("openai", "gpt-4o") is not None
         assert not any(entry["id"] == "gpt-4o" for entry in app.screen._filtered if entry["suppressed"])
+
+
+@pytest.mark.asyncio
+async def test_editor_saves_sampling_defaults_and_capability(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open(app, pilot)
+        app.screen._open_editor(None, provider="openai")
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        _fill(editor, model="gpt-4.1-mini")
+        editor.query_one("#model-top-p", Input).value = "0.95"
+        editor.query_one("#model-top-k", Input).value = "20"
+        editor.query_one("#model-capability").value = "top_p,top_k"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsManager)
+        models = json.loads(session.model_registry._models_path.read_text())
+        entry = next(item for item in models["providers"]["openai"] if item["id"] == "gpt-4.1-mini")
+        assert entry["defaultTopP"] == 0.95
+        assert entry["defaultTopK"] == 20
+        assert entry["supportedParameters"] == ["top_k", "top_p"]
+
+
+@pytest.mark.asyncio
+async def test_editor_rejects_invalid_top_p_and_stays_open(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open(app, pilot)
+        app.screen._open_editor(None, provider="openai")
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        _fill(editor, model="gpt-4.1-mini")
+        editor.query_one("#model-top-p", Input).value = "2"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelEditor)
+        assert "top_p" in str(app.screen.query_one("#model-editor-message").render())
+        assert not session.model_registry._models_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_editor_prefills_and_clears_sampling_defaults(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    session.model_registry.upsert_model("openai", {
+        "id": "gpt-4.1", "defaultTopP": 0.8, "defaultTopK": 12,
+        "supportedParameters": ["top_p"],
+    })
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _open(app, pilot)
+        entry = next(item for item in screen._entries if item["id"] == "gpt-4.1")
+        screen._open_editor(entry)
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        assert editor.query_one("#model-top-p", Input).value == "0.8"
+        assert editor.query_one("#model-top-k", Input).value == "12"
+        assert editor.query_one("#model-capability").value == "top_p"
+        editor.query_one("#model-top-p", Input).value = ""
+        editor.query_one("#model-top-k", Input).value = ""
+        editor.query_one("#model-capability").value = "none"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsManager)
+        models = json.loads(session.model_registry._models_path.read_text())
+        entry = next(item for item in models["providers"]["openai"] if item["id"] == "gpt-4.1")
+        assert "defaultTopP" not in entry
+        assert "defaultTopK" not in entry
+        assert "supportedParameters" not in entry
+
+
+@pytest.mark.asyncio
+async def test_editor_saves_temperature_default(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open(app, pilot)
+        app.screen._open_editor(None, provider="openai")
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        _fill(editor, model="gpt-4.1-mini")
+        editor.query_one("#model-temperature", Input).value = "0.8"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsManager)
+        models = json.loads(session.model_registry._models_path.read_text())
+        entry = next(item for item in models["providers"]["openai"] if item["id"] == "gpt-4.1-mini")
+        assert entry["defaultTemperature"] == 0.8
+
+
+@pytest.mark.asyncio
+async def test_editor_rejects_invalid_temperature_and_stays_open(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        await _open(app, pilot)
+        app.screen._open_editor(None, provider="openai")
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        _fill(editor, model="gpt-4.1-mini")
+        editor.query_one("#model-temperature", Input).value = "1.5"
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelEditor)
+        assert "temperature" in str(app.screen.query_one("#model-editor-message").render()).lower()
+        assert not session.model_registry._models_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_editor_prefills_temperature_default(tmp_path: Path):
+    session = _mk_app_session(tmp_path)
+    session.model_registry.upsert_model("openai", {"id": "gpt-4.1", "defaultTemperature": 0.2})
+    app = _OneTextualApp(session)
+    async with app.run_test(size=(120, 40)) as pilot:
+        screen = await _open(app, pilot)
+        entry = next(item for item in screen._entries if item["id"] == "gpt-4.1")
+        screen._open_editor(entry)
+        await pilot.pause()
+        editor = app.screen
+        assert isinstance(editor, ModelEditor)
+        assert editor.query_one("#model-temperature", Input).value == "0.2"
+        editor.query_one("#model-temperature", Input).value = ""
+        await pilot.click("#model-save")
+        await pilot.pause()
+        assert isinstance(app.screen, ModelsManager)
+        models = json.loads(session.model_registry._models_path.read_text())
+        entry = next(item for item in models["providers"]["openai"] if item["id"] == "gpt-4.1")
+        assert "defaultTemperature" not in entry

@@ -207,9 +207,19 @@ vision support, and auth status. Builtin entries are marked `builtin`, persisted
 ones `models.json`, and the current/default model `●`/`D`.
 
 - **Add model** opens a form with provider, model ID, optional base URL, context
-  window, reasoning/image checkboxes, and an optional **API key**. For Ollama,
-  llama.cpp, and Strata, **Fetch models** lists models already served at that URL
-  (it never downloads models) so you can pick an ID.
+  window, optional `temperature`/`top_p`/`top_k` defaults, the declared sampling
+  capability, reasoning/image checkboxes, and an optional **API key**. For
+  Ollama, llama.cpp, and Strata, **Fetch models** lists models already served at
+  that URL (it never downloads models) so you can pick an ID.
+- **Generation-default fields** write `defaultTemperature`, `defaultTopP`,
+  `defaultTopK`, and `supportedParameters` into `models.json`. Temperature is
+  rounded to tenths (`0.0`–`1.2`); `top_p` is not rounded (`0.0`–`1.0`); `top_k`
+  is a whole number (`0` means no filter). A blank default means "no forced
+  value" and removes the key; the capability selector is separate from the
+  defaults and only gates what the runtime may send (see
+  [Providers and authentication](providers-and-authentication.md)).
+  Saving refreshes the model in use, so a new default applies immediately
+  without switching models.
 - **Edit** writes an override into `models.json`, so even a builtin model can be
   given a custom URL, context window, or capabilities.
 - **Delete** removes a `models.json` entry, or hides a builtin model permanently

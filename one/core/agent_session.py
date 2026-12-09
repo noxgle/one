@@ -56,10 +56,17 @@ from one.core.oauth import OAuthError
 from one.core.presets import PresetDefinition, PresetError, apply_preset_overrides, discover_presets
 from one.core.run_context import NodeState, RunContext
 from one.core.run_usage import extract_usage_counts, normalize_usage
+from one.core.sampling import normalize_top_k, normalize_top_p, optional_top_k, optional_top_p
 from one.core.session_manager import COMPACTION_DERIVATIVE_TYPES, SessionManager, compaction_failure_metadata
 from one.core.settings_manager import THINKING_LEVELS, SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
-from one.core.temperature import nearest_temperature_mode, normalize_temperature, temperature_for_mode
+from one.core.temperature import (
+    DEFAULT_TEMPERATURE,
+    nearest_temperature_mode,
+    normalize_temperature,
+    resolve_temperature,
+    temperature_for_mode,
+)
 from one.core.tool_output_pruning import (
     prune_stale_tool_outputs,
     prune_tool_outputs_with_evidence,
@@ -320,6 +327,9 @@ class AgentSession:
         mcp_server_ceiling: frozenset[str] | None = None,
         checkpoint_manager: _CheckpointLifecycle | None = None,
         codex_affinity_id: str | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        temperature_source: str | None = None,
     ) -> None:
         self._checkpoint_manager = checkpoint_manager
         self._checkpoint_owner = None
@@ -338,7 +348,41 @@ class AgentSession:
         if thinking_level not in THINKING_LEVELS:
             raise ValueError(f"Invalid thinking level: {thinking_level}")
         self.thinking_level = "off" if self.model and not self.model.reasoning else thinking_level
-        self.temperature = normalize_temperature(settings_manager.get_default_temperature() if temperature is None else temperature)
+        # Temperature resolution mirrors ``top_p``/``top_k``: a layer expresses
+        # an opinion or not, and ``None`` means "no opinion" (never ``0.0``).
+        # The last layer may still decline to force anything, in which case the
+        # provider's own default applies and no ``temperature`` is sent.
+        model_default = self.model.default_temperature if self.model is not None else None
+        getter = getattr(settings_manager, "get_temperature_default", None)
+        settings_default = getter() if callable(getter) else None
+        if temperature is None:
+            if temperature_source == "none":
+                # An explicit opt-out was inherited (parent/settings ``null``):
+                # no layer may force a value, even the child's own model.
+                self.temperature = DEFAULT_TEMPERATURE
+                self.temperature_source = "none"
+            else:
+                resolved = resolve_temperature(model_default=model_default, settings_default=settings_default)
+                if resolved is None:
+                    # Nothing forced a value: keep the legacy display default
+                    # but let the provider decide, so nothing is sent.
+                    self.temperature = DEFAULT_TEMPERATURE
+                    self.temperature_source = "none"
+                else:
+                    self.temperature = resolved
+                    self.temperature_source = "model" if model_default is not None else "settings"
+        else:
+            self.temperature = normalize_temperature(temperature)
+            # Callers that resolved a value (the runtime) pass its provenance;
+            # a direct construction is an explicit caller decision.
+            self.temperature_source = temperature_source or "explicit"
+        # Effective sampling values.  ``None`` means "not set here": the model
+        # default (then the settings fallback) applies.  It never means
+        # "disabled", which is ``top_k = 0``.  When the caller resolves nothing,
+        # a resumed session's persisted values are the fallback.
+        restored_sampling = session_manager.build_session_context()
+        self.top_p = optional_top_p(top_p) if top_p is not None else optional_top_p(restored_sampling.get("topP"))
+        self.top_k = optional_top_k(top_k) if top_k is not None else optional_top_k(restored_sampling.get("topK"))
         self.scoped_models = scoped_models or []
         self._subagents_hard_disabled = subagents_hard_disabled
         self._extensions_bound = False
@@ -350,7 +394,9 @@ class AgentSession:
         # is a single source of truth.
         self._extension_shutdown = False
         self.providers = build_provider_registry()
-        self.messages: list[dict[str, Any]] = self.session_manager.build_session_context()["messages"]
+        # Reuse the context already built for sampling instead of parsing the
+        # JSONL branch a second time.
+        self.messages: list[dict[str, Any]] = restored_sampling["messages"]
         self._native_view: NativeCompactionView | None = None
         self._native_pending_output: list[dict[str, Any]] | None = None
         self._plan: list[dict[str, str]] | str | None = None
@@ -467,7 +513,7 @@ class AgentSession:
         if self._preset is not None:
             # A selected bootstrap preset always has an immutable effective
             # baseline, including a branch that already has user messages.
-            self._preset_effective = (f"{self.model.provider}/{self.model.id}" if self.model else None, self.temperature, self.thinking_level, tuple(self._base_tools), self._tool_policy.allowed)
+            self._preset_effective = (f"{self.model.provider}/{self.model.id}" if self.model else None, self.temperature, self.thinking_level, tuple(self._base_tools), self._tool_policy.allowed, self.top_p, self.top_k)
         if not self.session_manager.get_branch():
             if self.model:
                 self.session_manager.append_model_change(self.model.provider, self.model.id)
@@ -815,7 +861,8 @@ class AgentSession:
     def preset_effective_settings(self) -> dict[str, object]:
         """Safe effective configuration projection; never expose prompt/body."""
         return {"model": f"{self.model.provider}/{self.model.id}" if self.model else None,
-                "temperature": self.temperature, "thinking": self.thinking_level,
+                "temperature": self.effective_temperature, "thinking": self.thinking_level,
+                "topP": self.effective_top_p, "topK": self.effective_top_k,
                 "tools": self._model_visible_tools(), "mcp_diagnostics": self.preset_mcp_diagnostics,
                 "preset_source": "builtin" if self._preset is not None and self._preset.is_builtin else "user",
                 "extension_lifecycle": self.extension_lifecycle,
@@ -829,7 +876,7 @@ class AgentSession:
             return False
         model_id = f"{self.model.provider}/{self.model.id}" if self.model else None
         baseline = getattr(self, "_preset_effective", None)
-        return bool(baseline and baseline != (model_id, self.temperature, self.thinking_level, tuple(self._base_tools), self._tool_policy.allowed))
+        return bool(baseline and baseline != (model_id, self.temperature, self.thinking_level, tuple(self._base_tools), self._tool_policy.allowed, self.top_p, self.top_k))
 
     @property
     def extension_lifecycle(self) -> str:
@@ -950,6 +997,33 @@ class AgentSession:
             raise PresetError(f"Unsupported thinking level: {candidate.thinking}")
         # Resolve every fallible effective value before mutating session state.
         temperature = self.temperature if candidate.temperature is None else normalize_temperature(candidate.temperature)
+        # A preset only supplies a temperature for itself; keep the provenance
+        # of an inherited value (model default or settings default) intact.
+        if candidate.temperature is not None:
+            temperature_source = "preset"
+        else:
+            temperature_source = self.temperature_source
+        # A preset may also switch the model.  A temperature inherited from the
+        # previous model/settings must be re-resolved against the new model
+        # before it is persisted, exactly like ``set_model`` does.
+        model_default = model.default_temperature if model is not None else None
+        settings_getter = getattr(self.settings_manager, "get_temperature_default", None)
+        if temperature_source in {"model", "settings", "none"}:
+            resolved_temperature = resolve_temperature(
+                explicit=normalize_temperature(candidate.temperature) if candidate.temperature is not None else None,
+                model_default=model_default,
+                settings_default=settings_getter() if callable(settings_getter) else None,
+            )
+            if resolved_temperature is None:
+                temperature = DEFAULT_TEMPERATURE
+                temperature_source = "none"
+            else:
+                temperature = resolved_temperature
+                temperature_source = (
+                    "preset" if candidate.temperature is not None
+                    else "model" if model_default is not None
+                    else "settings"
+                )
         requested_thinking = self.thinking_level if candidate.thinking is None else candidate.thinking
         thinking = "off" if model and not model.reasoning else requested_thinking
         allowed_base, next_policy = self._resolve_preset_tools(
@@ -958,8 +1032,16 @@ class AgentSession:
         # MCP discovery is fallible.  Prepare it before durability/state commits
         # so a broken manager cannot leave a partial preset transition behind.
         active_tools = self._computed_active_tools(allowed_base, next_policy, preset=candidate)
-        next_baseline = (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(allowed_base), next_policy.allowed)
-        snapshot = self._preset_state(candidate, model, temperature, thinking, allowed_base, next_policy, baseline=next_baseline)
+        # Preset sampling is a request: it applies only when the session has no
+        # explicit value, so a manual override survives a preset switch.
+        next_top_p = self.top_p if self.top_p is not None else getattr(candidate, "top_p", None)
+        next_top_k = self.top_k if self.top_k is not None else getattr(candidate, "top_k", None)
+        next_baseline = (f"{model.provider}/{model.id}" if model else None, temperature, thinking,
+                         tuple(allowed_base), next_policy.allowed, next_top_p, next_top_k)
+        snapshot = self._preset_state(
+            candidate, model, temperature, thinking, allowed_base, next_policy,
+            baseline=next_baseline, sampling=(next_top_p, next_top_k),
+        )
         snapshot["dynamic_policy_override"] = None
         previous_id = self.preset_id
         transition = {
@@ -980,11 +1062,14 @@ class AgentSession:
         self._model_metadata_epoch += 1
         self._effective_context_window = _effective_context_window(model)
         self.temperature = temperature
+        self.temperature_source = temperature_source
+        self.top_p = next_top_p
+        self.top_k = next_top_k
         self.thinking_level = thinking
         self._base_tools = allowed_base
         self._active_tools = active_tools
         self._preset_metadata = None
-        self._preset_effective = (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(allowed_base), next_policy.allowed)
+        self._preset_effective = (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(allowed_base), next_policy.allowed, self.top_p, self.top_k)
         self._preset_transition = transition
         # The switch is already committed and persisted.  A listener failure
         # must not surface as an activation failure or roll back visible state.
@@ -1047,12 +1132,39 @@ class AgentSession:
                              or t.server in (preset.mcp_servers or ())) and t.name not in all_tools)
         return ceiling.intersect(RESERVED_READONLY_POLICIES.get(preset.id)).intersect(names)
 
-    def _preset_state(self, preset: PresetDefinition, model: Any, temperature: float, thinking: str, tools: list[str], policy: ToolPolicy, *, baseline: tuple[Any, ...] | None = None) -> dict[str, Any]:
+    def _preset_state(
+        self,
+        preset: PresetDefinition,
+        model: Any,
+        temperature: float,
+        thinking: str,
+        tools: list[str],
+        policy: ToolPolicy,
+        *,
+        baseline: tuple[Any, ...] | None = None,
+        sampling: tuple[float | None, int | None] | None = None,
+    ) -> dict[str, Any]:
+        """Build the durable preset snapshot.
+
+        ``baseline`` is what preset-modification is measured against; the
+        ``topP``/``topK`` keys are the *current* effective session sampling and
+        are what a resume restores.  They must stay distinct: writing the
+        baseline into the effective keys would make a later
+        ``set_sampling`` disappear on resume.
+        """
         allowed = sorted(policy.allowed) if policy.allowed is not None else None
-        effective = baseline or getattr(self, "_preset_effective", (f"{model.provider}/{model.id}" if model else None, temperature, thinking, tuple(tools), policy.allowed))
+        effective = baseline or getattr(self, "_preset_effective", (
+            f"{model.provider}/{model.id}" if model else None, temperature, thinking,
+            tuple(tools), policy.allowed, self.top_p, self.top_k,
+        ))
+        current_top_p, current_top_k = sampling if sampling is not None else (self.top_p, self.top_k)
         transition = getattr(self, "_preset_transition", None)
-        return {"version": 2, "id": preset.id, "name": preset.name, "body": preset.body,
+        # v3 adds sampling to the effective baseline.  v1/v2 snapshots remain
+        # readable (see restore_preset_state); only new writes use v3.
+        return {"version": 3, "id": preset.id, "name": preset.name, "body": preset.body,
             "model": f"{model.provider}/{model.id}" if model else None, "temperature": temperature,
+            "topP": current_top_p,
+            "topK": current_top_k,
             "thinking": thinking, "tools": list(tools), "policy": allowed, "ceiling": sorted(self._policy_ceiling.allowed) if self._policy_ceiling.allowed is not None else None,
             "mcp_servers": sorted(self._mcp_server_ceiling) if self._mcp_server_ceiling is not None else None,
             "preset_mcp_servers": list(preset.mcp_servers) if preset.mcp_servers is not None and preset.mcp_servers != ("*",) else None,
@@ -1063,7 +1175,10 @@ class AgentSession:
             "origin": "builtin" if preset.is_builtin else "user",
             "extension_lifecycle": self.extension_lifecycle,
             "transition": dict(transition) if isinstance(transition, dict) else None,
-            "baseline": [effective[0], effective[1], effective[2], list(effective[3]), sorted(effective[4]) if effective[4] is not None else None]}
+            "baseline": [effective[0], effective[1], effective[2], list(effective[3]),
+                         sorted(effective[4]) if effective[4] is not None else None,
+                         effective[5] if len(effective) > 5 else None,
+                         effective[6] if len(effective) > 6 else None]}
 
     def _persist_preset_state(self, state: dict[str, Any] | None = None) -> None:
         preset = self._preset
@@ -1075,7 +1190,7 @@ class AgentSession:
 
     def restore_preset_state(self, state: Any) -> None:
         """Restore only an explicit supported snapshot; malformed state fails closed."""
-        if not isinstance(state, dict) or type(state.get("version")) is not int or state.get("version") not in (1, 2):
+        if not isinstance(state, dict) or type(state.get("version")) is not int or state.get("version") not in (1, 2, 3):
             raise PresetError("Unsupported or corrupt preset session snapshot")
         snapshot_version = state["version"]
         ident, name, body = state.get("id"), state.get("name"), state.get("body")
@@ -1158,7 +1273,9 @@ class AgentSession:
         next_policy = next_ceiling.intersect(set(policy) if policy is not None else None)
         next_policy = next_policy.intersect(reserved_policy)
         baseline = state.get("baseline")
-        if (not isinstance(baseline, list) or len(baseline) != 5 or
+        # v1/v2 carry a 5-element baseline; v3 appends topP/topK.  Accept both
+        # so a resumed historical session is never rejected by a newer build.
+        if (not isinstance(baseline, list) or len(baseline) not in (5, 7) or
                 (baseline[0] is not None and not isinstance(baseline[0], str)) or
                 isinstance(baseline[1], bool) or not isinstance(baseline[1], (int, float)) or not math.isfinite(baseline[1]) or
                 not isinstance(baseline[2], str) or baseline[2] not in THINKING_LEVELS or not isinstance(baseline[3], list) or
@@ -1166,6 +1283,32 @@ class AgentSession:
                 (baseline[4] is not None and (not isinstance(baseline[4], list) or not all(isinstance(x, str) and x for x in baseline[4]) or len(set(baseline[4])) != len(baseline[4])))):
             raise PresetError("Corrupt preset baseline")
         baseline_policy = frozenset(baseline[4]) if baseline[4] is not None else None
+        # Sampling is optional in the baseline: v1/v2 snapshots leave it unset
+        # and the persisted ``sampling_change`` entries stay authoritative.
+        baseline_top_p: float | None = None
+        baseline_top_k: int | None = None
+        if len(baseline) == 7:
+            try:
+                baseline_top_p = optional_top_p(baseline[5])
+                baseline_top_k = optional_top_k(baseline[6])
+            except ValueError as exc:
+                raise PresetError("Corrupt preset sampling baseline") from exc
+        # ``topP``/``topK`` are the snapshot's effective sampling values; the
+        # baseline only measures preset modification.  Older v3 snapshots used
+        # the baseline for both, so fall back to it when the keys are absent.
+        snapshot_top_p: float | None = baseline_top_p
+        snapshot_top_k: int | None = baseline_top_k
+        if snapshot_version == 3:
+            if "topP" in state:
+                try:
+                    snapshot_top_p = optional_top_p(state["topP"])
+                except ValueError as exc:
+                    raise PresetError("Corrupt preset sampling snapshot") from exc
+            if "topK" in state:
+                try:
+                    snapshot_top_k = optional_top_k(state["topK"])
+                except ValueError as exc:
+                    raise PresetError("Corrupt preset sampling snapshot") from exc
         saved_policy = frozenset(policy) if policy is not None else None
         override = state.get("dynamic_policy_override")
         if override is not None and (not isinstance(override, list) or
@@ -1186,7 +1329,7 @@ class AgentSession:
         ]
         # Validate optional v2 transition metadata before committing anything.
         restored_transition: dict[str, Any] | None = None
-        if snapshot_version == 2:
+        if snapshot_version in (2, 3):
             raw_transition = state.get("transition")
             if raw_transition is not None:
                 if not isinstance(raw_transition, dict):
@@ -1209,6 +1352,14 @@ class AgentSession:
         self._model_metadata_epoch += 1
         self._effective_context_window = _effective_context_window(model)
         self.temperature = temperature
+        # Restored history is authoritative: the snapshot value must not be
+        # re-resolved against a changed model/settings default later.
+        self.temperature_source = "explicit"
+        # v3 snapshots carry the historical effective sampling values; v1/v2
+        # do not, so the persisted ``sampling_change`` entries stay in force.
+        if snapshot_version == 3:
+            self.top_p = snapshot_top_p
+            self.top_k = snapshot_top_k
         self.thinking_level = "off" if self.model and not self.model.reasoning else thinking
         self._base_tools = next_base
         self._policy_ceiling = next_ceiling
@@ -1217,7 +1368,8 @@ class AgentSession:
         self._active_tools = active_tools
         if (selected_servers is not None or wildcard_servers or wildcard_tools) and baseline_policy == saved_policy and next_override is None:
             baseline_policy = next_policy.allowed
-        self._preset_effective = (baseline[0], float(baseline[1]), baseline[2], tuple(baseline[3]), baseline_policy)
+        self._preset_effective = (baseline[0], float(baseline[1]), baseline[2], tuple(baseline[3]), baseline_policy,
+                                  baseline_top_p, baseline_top_k)
         self._preset_transition = restored_transition
 
     @property
@@ -2721,10 +2873,16 @@ class AgentSession:
                                  and child_policy.permits(name) and self._mcp_server_permits(name, preset=preset)]
         if args.get("temperature") is not None:
             child_temperature = normalize_temperature(args["temperature"])
+            child_temperature_source = "explicit"
         elif args.get("temperatureMode") is not None:
             child_temperature = temperature_for_mode(args["temperatureMode"])
+            child_temperature_source = "explicit"
         else:
-            child_temperature = self.temperature
+            # Inherit the parent's *effective* temperature and its provenance.
+            # ``None`` means the parent forced nothing, so the child must not
+            # turn a display fallback into a real sent value.
+            child_temperature = self.effective_temperature
+            child_temperature_source = self.temperature_source
         tool_names = args.get("tools")
         if tool_names is not None:
             if not isinstance(tool_names, list) or not all(isinstance(t, str) for t in tool_names):
@@ -2770,6 +2928,7 @@ class AgentSession:
             )
         if preset and preset.temperature is not None and args.get("temperature") is None and args.get("temperatureMode") is None:
             child_temperature = preset.temperature
+            child_temperature_source = "preset"
         child_thinking = (preset.thinking if preset and preset.thinking is not None else self.thinking_level)
 
         # A child must always retain a terminal path. Preserve caller order,
@@ -2814,6 +2973,7 @@ class AgentSession:
             for child_task, manager, node in zip(requested_tasks, managers, nodes, strict=True):
                 jobs.append(asyncio.create_task(self._run_subagent(
                     child_task, sub_model, sub_tools, depth, temperature=child_temperature,
+                    temperature_source=child_temperature_source,
                     thinking_level=child_thinking, timeout_sec=timeout_sec, preset=preset,
                     mcp_server_ceiling=child_servers, run_manager=manager, run_node_id=node.node_id,
                 )))
@@ -2907,7 +3067,7 @@ class AgentSession:
         self._tool_images.append(image)
 
     async def _run_subagent(
-        self, task: str, sub_model: Any, sub_tools: list[str], depth: int, temperature: float | None = None, thinking_level: str | None = None, *, timeout_sec: int | None = None, preset: PresetDefinition | None = None, mcp_server_ceiling: frozenset[str] | None = None, run_manager: SessionManager | None = None, run_node_id: str | None = None
+        self, task: str, sub_model: Any, sub_tools: list[str], depth: int, temperature: float | None = None, thinking_level: str | None = None, *, timeout_sec: int | None = None, preset: PresetDefinition | None = None, mcp_server_ceiling: frozenset[str] | None = None, run_manager: SessionManager | None = None, run_node_id: str | None = None, temperature_source: str | None = None
     ) -> dict[str, Any]:
         # Use the parent's session_dir so subagent files go to the same directory.
         # Use __init__ directly to bypass SessionManager.create()'s "session_dir or
@@ -2947,7 +3107,10 @@ class AgentSession:
             resource_loader=self.resource_loader,
             model=sub_model,
             thinking_level=thinking_level or self.thinking_level,
-            temperature=self.temperature if temperature is None else temperature,
+            temperature=temperature,
+            temperature_source=temperature_source,
+            top_p=self.top_p,
+            top_k=self.top_k,
             scoped_models=self.scoped_models,
             tools=sub_tools,
             approval_callback=self.approval_callback,
@@ -3480,7 +3643,7 @@ class AgentSession:
             self._dynamic_policy_override = override
             self._tool_policy = next_policy
             if baseline and not modified_policy:
-                self._preset_effective = (*baseline[:4], next_policy.allowed)
+                self._preset_effective = (*baseline[:4], next_policy.allowed, *baseline[5:])
             self._active_tools = active_tools
             return
         self._active_tools = self._computed_active_tools(self._base_tools, self._tool_policy)
@@ -3577,6 +3740,7 @@ class AgentSession:
         self.model = model
         self._effective_context_window = _effective_context_window(model)
         self.session_manager.append_model_change(model.provider, model.id)
+        self._refresh_temperature_for_model()
         if not model.reasoning and self.thinking_level != "off":
             # This is session state, not a preference change: retain the user's
             # global default for a future reasoning-capable model/session.
@@ -3585,6 +3749,35 @@ class AgentSession:
         if self._preset is not None:
             self._persist_preset_state()
         self._emit({"type": "model_change", "provider": self.model.provider, "model": self.model.id})
+
+    def _refresh_temperature_for_model(self) -> None:
+        """Re-resolve an inherited temperature after a model switch.
+
+        An explicit user value and an active preset are opinions of their own
+        and are kept.  A value that came from a model or settings default is
+        re-resolved so a switch to a model that declares `defaultTemperature`
+        (or declares none) takes effect, mirroring ``effective_top_p``.
+        """
+        if self.temperature_source not in {"model", "settings", "none"}:
+            return
+        model_default = self.model.default_temperature if self.model is not None else None
+        getter = getattr(self.settings_manager, "get_temperature_default", None)
+        settings_default = getter() if callable(getter) else None
+        resolved = resolve_temperature(
+            explicit=getattr(self._preset, "temperature", None) if self._preset is not None else None,
+            model_default=model_default,
+            settings_default=settings_default,
+        )
+        if resolved is None:
+            self.temperature = DEFAULT_TEMPERATURE
+            self.temperature_source = "none"
+        else:
+            self.temperature = resolved
+            self.temperature_source = (
+                "preset" if self._preset is not None and getattr(self._preset, "temperature", None) is not None
+                else "model" if model_default is not None
+                else "settings"
+            )
 
     async def refresh_context_window_metadata(self) -> None:
         """Enrich the selected model without making unavailable metadata fatal."""
@@ -3747,6 +3940,7 @@ class AgentSession:
         if persist_default:
             self.settings_manager.set_default_temperature(value)
         self.temperature = value
+        self.temperature_source = "explicit"
         self.session_manager.append_temperature_change(value)
         if self._preset is not None:
             self._persist_preset_state()
@@ -3755,6 +3949,130 @@ class AgentSession:
 
     def adjust_temperature(self, delta: float) -> float:
         return self.set_temperature(max(0.0, min(1.2, self.temperature + delta)))
+
+    @property
+    def effective_temperature(self) -> float | None:
+        """Resolved temperature, or ``None`` when no layer forces a value.
+
+        Mirrors ``effective_top_p``/``effective_top_k``: the session's explicit
+        value (``temperature_source == "explicit"``) wins, then the active
+        preset, then the model default, then the settings default.
+        """
+        if self.temperature_source == "explicit":
+            return self.temperature
+        if self.temperature_source == "none":
+            # An explicit opt-out: nothing is in force, so the provider default
+            # applies.  ``self.temperature`` is only the display fallback.
+            return None
+        preset_value = getattr(self._preset, "temperature", None) if self._preset is not None else None
+        model_default = self.model.default_temperature if self.model is not None else None
+        getter = getattr(self.settings_manager, "get_temperature_default", None)
+        settings_default = getter() if callable(getter) else None
+        return resolve_temperature(
+            explicit=preset_value,
+            model_default=model_default,
+            settings_default=settings_default,
+        )
+
+    # ── Sampling parameters (top_p / top_k) ──────────────────────────────
+    @property
+    def effective_top_p(self) -> float | None:
+        """Session value, else the model default, else the settings fallback.
+
+        ``None`` means no layer supplied a value, so the provider decides.
+        """
+        if self.top_p is not None:
+            return self.top_p
+        if self.model is not None and self.model.default_top_p is not None:
+            return self.model.default_top_p
+        getter = getattr(self.settings_manager, "get_default_top_p", None)
+        return optional_top_p(getter()) if callable(getter) else None
+
+    @property
+    def effective_top_k(self) -> int | None:
+        """Session value, else the model default, else the settings fallback."""
+        if self.top_k is not None:
+            return self.top_k
+        if self.model is not None and self.model.default_top_k is not None:
+            return self.model.default_top_k
+        getter = getattr(self.settings_manager, "get_default_top_k", None)
+        return optional_top_k(getter()) if callable(getter) else None
+
+    def _sampling_event(self) -> dict[str, Any]:
+        return {
+            "type": "sampling_change",
+            "topP": self.effective_top_p,
+            "topK": self.effective_top_k,
+            "topPExplicit": self.top_p is not None,
+            "topKExplicit": self.top_k is not None,
+        }
+
+    def notify_sampling_defaults_changed(self) -> None:
+        """Re-emit effective sampling after a model-config edit.
+
+        This is not a sampling change: nothing is persisted and the session's
+        explicit ``top_p``/``top_k`` still win over the new model defaults.
+        """
+        self._emit(self._sampling_event())
+
+    def set_sampling(
+        self,
+        *,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        clear: tuple[str, ...] = (),
+        persist_default: bool = False,
+    ) -> dict[str, float | int | None]:
+        """Set and persist effective sampling values.
+
+        ``clear`` names parameters to reset to the model default.  Validation
+        happens before any state changes, so a bad value leaves the session
+        untouched.
+        """
+        new_top_p = self.top_p
+        new_top_k = self.top_k
+        if top_p is not None:
+            new_top_p = normalize_top_p(top_p)
+        if top_k is not None:
+            new_top_k = normalize_top_k(top_k)
+        if "top_p" in clear:
+            new_top_p = None
+        if "top_k" in clear:
+            new_top_k = None
+        if new_top_p == self.top_p and new_top_k == self.top_k and not clear:
+            return {"topP": self.effective_top_p, "topK": self.effective_top_k}
+        self.top_p = new_top_p
+        self.top_k = new_top_k
+        self.session_manager.append_sampling_change(
+            top_p=new_top_p if (top_p is not None or "top_p" in clear) else None,
+            top_k=new_top_k if (top_k is not None or "top_k" in clear) else None,
+            clear=clear,
+        )
+        if persist_default:
+            setter_p = getattr(self.settings_manager, "set_default_top_p", None)
+            setter_k = getattr(self.settings_manager, "set_default_top_k", None)
+            if callable(setter_p) and new_top_p is not None:
+                setter_p(new_top_p)
+            if callable(setter_k) and new_top_k is not None:
+                setter_k(new_top_k)
+        if self._preset is not None:
+            self._persist_preset_state()
+        self._emit(self._sampling_event())
+        return {"topP": self.effective_top_p, "topK": self.effective_top_k}
+
+    def set_top_p(self, value: float, *, persist_default: bool = False) -> float:
+        result = self.set_sampling(top_p=value, persist_default=persist_default)
+        return float(result["topP"]) if result["topP"] is not None else 0.0
+
+    def set_top_k(self, value: int, *, persist_default: bool = False) -> int:
+        result = self.set_sampling(top_k=value, persist_default=persist_default)
+        return int(result["topK"]) if result["topK"] is not None else 0
+
+    def clear_top_p(self) -> None:
+        self.set_sampling(clear=("top_p",))
+
+    def clear_top_k(self) -> None:
+        self.set_sampling(clear=("top_k",))
 
     async def cycle_model(self) -> ModelCycleResult | None:
         if self.scoped_models:
@@ -3912,6 +4230,44 @@ class AgentSession:
               or self._native_view.fingerprint != fingerprint):
             self._native_view.disabled = True
         return None if self._native_view.disabled else self._native_view
+
+    def _apply_sampling_kwargs(
+        self, chat_kwargs: dict[str, Any], sig: inspect.Signature, *, purpose: str = "response"
+    ) -> None:
+        """Add ``top_p``/``top_k`` only where the adapter and model allow it.
+
+        A declared ``supported_parameters`` set is authoritative: a parameter
+        absent from it is skipped even when the adapter signature accepts it.
+        An empty set means "not declared", so the adapter signature decides.
+
+        Compaction summaries are structural and must stay deterministic, so
+        they never inherit the session's sampling values.
+        """
+        if purpose == "compaction":
+            return
+        declared = self.model.supported_parameters if self.model is not None else frozenset()
+        for name, value in (("top_p", self.effective_top_p), ("top_k", self.effective_top_k)):
+            if value is None:
+                continue
+            if declared and name not in declared:
+                self._emit({
+                    "type": "warning", "warning": "sampling_unsupported",
+                    "provider": self.model.provider if self.model else None,
+                    "model": self.model.id if self.model else None,
+                    "parameter": name,
+                    "message": f"{name} is not declared as supported by this model; it was omitted.",
+                })
+                continue
+            if name not in sig.parameters:
+                self._emit({
+                    "type": "warning", "warning": "sampling_unsupported",
+                    "provider": self.model.provider if self.model else None,
+                    "model": self.model.id if self.model else None,
+                    "parameter": name,
+                    "message": f"{name} is not supported by this provider/model; it was omitted.",
+                })
+                continue
+            chat_kwargs[name] = value
 
     async def _invoke_provider(
         self,
@@ -4174,10 +4530,19 @@ class AgentSession:
                 settings = {**settings, "enabled": False}
             chat_kwargs["prompt_cache"] = settings
         if "temperature" in sig.parameters:
-            chat_kwargs["temperature"] = self.temperature
+            # ``"none"`` means no layer forced a value; the provider's own
+            # default applies, so nothing is sent.  Model-declared capability
+            # stays a sampling-only gate (``_apply_sampling_kwargs``), so the
+            # existing temperature behavior is unchanged.
+            if self.temperature_source != "none":
+                chat_kwargs["temperature"] = self.temperature
         elif self.model.provider in {"anthropic", "chatgpt"}:
             self._emit({"type": "warning", "warning": "temperature_unsupported", "provider": self.model.provider,
                         "model": self.model.id, "message": "Temperature is not supported by this provider/model; it was omitted."})
+        # Sampling parameters are only sent when the adapter accepts them and
+        # the model does not explicitly declare them unsupported.  Compaction
+        # summaries stay deterministic, so they never inherit sampling.
+        self._apply_sampling_kwargs(chat_kwargs, sig, purpose=purpose)
         if images and "images" not in sig.parameters:
             # Adapter cannot accept images — raise explicit capability error
             # instead of silently dropping them.
@@ -4902,8 +5267,9 @@ class AgentSession:
             "messages": request,
             "thinking_level": self.thinking_level,
             "headers": auth.get("headers"),
-            "temperature": self.temperature,
         }
+        if self.temperature_source != "none":
+            kwargs["temperature"] = self.temperature
         images = self._all_images()
         if images:
             kwargs["images"] = images
