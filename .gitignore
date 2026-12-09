@@ -21,6 +21,11 @@ tmp/*
 
 fix_bugs_idea.txt
 
+# Local planning notes: the `project` preset writes this file, but it is not a
+# repository artifact (the tracked roadmap was removed in 0.1.162). Ignoring it
+# also keeps scripts/test_changed.py from treating it as an unmapped change.
+TODO.md
+
 .env
 
 docker-data/
