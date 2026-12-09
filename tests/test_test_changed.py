@@ -26,6 +26,7 @@ AVAILABLE = {
     "tests/test_codex_cache_fallback.py",
     "tests/test_provider_cache_telemetry.py",
     "tests/test_temperature.py",
+    "tests/test_sampling.py",
     "tests/test_thinking_levels.py",
     "tests/test_agent_timeouts_limits.py",
     "tests/test_agent_retry_abort.py",

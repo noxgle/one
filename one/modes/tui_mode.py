@@ -321,6 +321,16 @@ class TuiSessionView:
         return str(self._snapshot["sidebar"].get("temperatureMode", "balanced"))
 
     @property
+    def top_p(self) -> float | None:
+        value = self._snapshot["sidebar"].get("topP")
+        return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+    @property
+    def top_k(self) -> int | None:
+        value = self._snapshot["sidebar"].get("topK")
+        return int(value) if isinstance(value, int) and not isinstance(value, bool) else None
+
+    @property
     def preset_id(self) -> str:
         return str(self._snapshot["sidebar"].get("preset", "default"))
 
@@ -628,6 +638,15 @@ def build_sidebar_snapshot(
         "thinking": getattr(session, "thinking_level", "medium"),
         "temperature": float(getattr(session, "temperature", 0.5)),
         "temperatureMode": getattr(session, "temperature_mode", "balanced"),
+        # ``temperature`` stays numeric for legacy consumers; the effective
+        # value is ``None`` when no layer forces one (the provider default
+        # applies and nothing is sent).
+        "temperatureEffective": getattr(
+            session, "effective_temperature", float(getattr(session, "temperature", 0.5))
+        ),
+        "temperatureSource": getattr(session, "temperature_source", "explicit"),
+        "topP": getattr(session, "effective_top_p", None),
+        "topK": getattr(session, "effective_top_k", None),
         "preset": getattr(session, "preset_id", "default"),
         "presetName": getattr(session, "preset_name", "Default"),
         "presetModified": bool(getattr(session, "preset_modified", False)),
@@ -6138,9 +6157,11 @@ if TEXTUAL_AVAILABLE:
             preset = sanitize_display_text(str(snapshot.get("presetName", snapshot.get("preset", "Default"))))
             modified = " (modified)" if snapshot.get("presetModified") else ""
             tool_limit = snapshot.get("toolMaxSteps", 100) or "unlimited"
+            effective_temperature = snapshot.get("temperatureEffective", snapshot.get("temperature"))
+            temp_display = f"{effective_temperature:.1f}" if isinstance(effective_temperature, (int, float)) else "\u2014"
             prefix = f"v{VERSION} | "
             suffix = (
-                f" | Think: {thinking} | Preset: {preset}{modified} | Temp: {snapshot['temperature']:.1f}"
+                f" | Think: {thinking} | Preset: {preset}{modified} | Temp: {temp_display}"
                 f" | Tool Limit: {tool_limit} | Coop: {coop.lower()} | Status: {runtime_status}"
             )
             # Account for main padding, header borders, and header padding.
@@ -6252,7 +6273,16 @@ if TEXTUAL_AVAILABLE:
             info_block.append(f"Theme: {sanitize_display_text(self._theme.name)}\n")
             info_block.append(f"Thinking: {sanitize_display_text(s['thinking'])}\n")
             info_block.append(f"Preset: {sanitize_display_text(str(s.get('presetName', s.get('preset', 'Default'))))}{' (modified)' if s.get('presetModified') else ''}\n")
-            info_block.append(f"Temperature: {s['temperature']:.1f}\n")
+            effective_temperature = s.get("temperatureEffective", s["temperature"])
+            info_block.append(
+                f"Temperature: {effective_temperature:.1f}\n" if isinstance(effective_temperature, (int, float))
+                else "Temperature: — (provider default)\n"
+            )
+            if s.get("topP") is not None or s.get("topK") is not None:
+                info_block.append(
+                    f"Sampling: top_p={s.get('topP') if s.get('topP') is not None else '-'}"
+                    f" top_k={s.get('topK') if s.get('topK') is not None else '-'}\n"
+                )
             context = self._context_meter(s["contextPercent"]) if s["contextKnown"] else "unknown"
             info_block.append(f"Input budget: {context}\n")
             info_block.append(f"Retry: {sanitize_display_text(s['retry'])}\n")

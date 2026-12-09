@@ -154,6 +154,33 @@ async def test_rpc_set_temperature_accepts_numeric_and_mode(tmp_path: Path, monk
 
 
 @pytest.mark.asyncio
+async def test_rpc_set_sampling_and_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    session = _mk_session(tmp_path)
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "set_sampling", "id": "set", "topP": "0.95", "topK": 20}),
+            json.dumps({"type": "get_state", "id": "state"}),
+            json.dumps({"type": "set_sampling", "id": "clear", "clear": ["topK"]}),
+            json.dumps({"type": "set_sampling", "id": "bad", "topP": 2}),
+        ],
+    )
+    assert _resp(responses, "set_sampling", "set")["data"] == {
+        "topP": 0.95, "topK": 20, "topPExplicit": True, "topKExplicit": True,
+    }
+    state = _resp(responses, "get_state", "state")["data"]
+    assert state["topP"] == 0.95 and state["topK"] == 20
+    assert state["topPExplicit"] is True and state["topKExplicit"] is True
+    cleared = _resp(responses, "set_sampling", "clear")["data"]
+    assert cleared["topK"] is None and cleared["topKExplicit"] is False
+    assert cleared["topP"] == 0.95
+    assert _resp(responses, "set_sampling", "bad")["success"] is False
+    assert session.top_p == 0.95
+
+
+@pytest.mark.asyncio
 async def test_rpc_get_session_stats_and_queue(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
     session = _mk_session(tmp_path)
     session.messages.append({"role": "user", "content": "hi", "timestamp": 0})

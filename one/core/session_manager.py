@@ -62,6 +62,22 @@ _NON_MODEL_FAILURE_REASONS = frozenset({
 })
 
 
+def _validated_sampling(value: Any, name: str) -> Any:
+    """Validate a persisted sampling value; a corrupt entry reads as unset.
+
+    A damaged JSONL line must never block resume, so an invalid value is
+    treated as "not set" rather than raising.
+    """
+    from one.core.sampling import normalize_top_k, normalize_top_p
+
+    if value is None:
+        return None
+    try:
+        return normalize_top_p(value) if name == "top_p" else normalize_top_k(value)
+    except ValueError:
+        return None
+
+
 def _derivative_blocks(value: Any) -> list[dict[str, Any]]:
     if not isinstance(value, list) or len(value) > 7:
         raise ValueError("Invalid compaction derivative blocks")
@@ -754,6 +770,36 @@ class SessionManager:
     def append_temperature_change(self, temperature: float) -> str:
         return self._append({"type": "temperature_change", "id": _id(), "parentId": self._leaf_id,
                              "timestamp": _now_iso(), "temperature": temperature})
+
+    def append_sampling_change(
+        self,
+        *,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        clear: tuple[str, ...] = (),
+    ) -> str:
+        """Persist an effective sampling change.
+
+        Only keys that are explicitly set (or explicitly cleared) are written:
+        an absent key means "unchanged", while ``null`` means "reset to the
+        model default".  This keeps old sessions readable and lets a single
+        entry carry both parameters.
+        """
+        from one.core.sampling import optional_top_k, optional_top_p
+
+        entry: dict[str, Any] = {
+            "type": "sampling_change",
+            "id": _id(),
+            "parentId": self._leaf_id,
+            "timestamp": _now_iso(),
+        }
+        if top_p is not None or "top_p" in clear:
+            entry["topP"] = optional_top_p(top_p)
+        if top_k is not None or "top_k" in clear:
+            entry["topK"] = optional_top_k(top_k)
+        if "topP" not in entry and "topK" not in entry:
+            raise ValueError("sampling change requires top_p, top_k, or a clear target")
+        return self._append(entry)
 
     def append_model_change(self, provider: str, model_id: str) -> str:
         return self._append(
@@ -1627,6 +1673,9 @@ class SessionManager:
         messages: list[dict[str, Any]] = []
         thinking_level = "off"
         temperature = None
+        top_p = None
+        top_k = None
+        sampling_present = False
         model = None
         compaction = None
         preset_state = None
@@ -1638,6 +1687,12 @@ class SessionManager:
                 thinking_level = e.get("thinkingLevel", thinking_level)
             elif t == "temperature_change":
                 temperature = e.get("temperature", temperature)
+            elif t == "sampling_change":
+                sampling_present = True
+                if "topP" in e:
+                    top_p = _validated_sampling(e.get("topP"), "top_p")
+                if "topK" in e:
+                    top_k = _validated_sampling(e.get("topK"), "top_k")
             elif t == "model_change":
                 model = {"provider": e.get("provider"), "modelId": e.get("modelId")}
             elif t == "message":
@@ -1705,6 +1760,9 @@ class SessionManager:
             "messages": messages,
             "thinkingLevel": thinking_level,
             "temperature": temperature,
+            "topP": top_p,
+            "topK": top_k,
+            "samplingPresent": sampling_present,
             "model": model,
             "presetState": preset_state,
             "presetStatePresent": preset_state_present,

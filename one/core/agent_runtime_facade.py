@@ -218,6 +218,7 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
         "ok", "reason", "error", "errorType", "attempt", "aborted", "cancelled", "timedOut",
         "willRetry", "used", "count", "kind", "enabled", "fireCount", "elapsedMs", "exitCode",
         "tool", "toolCallId", "provider", "model", "temperature", "temperatureMode", "warning",
+        "topP", "topK", "topPExplicit", "topKExplicit", "parameter",
         "question", "answer", "task",
     )
     known_lifecycle = {
@@ -226,6 +227,7 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
         "subagent_start", "subagent_end", "warning", "error", "budget_exceeded", "compaction_start",
         "compaction_end", "compaction_progress", "auto_retry_start", "auto_retry_end", "tool_call_nudge_start", "tool_call_nudge_end",
         "tool_response_repair_start", "tool_response_repair_end", "cooperation_changed", "temperature_change",
+        "sampling_change",
         "provider_request_start", "provider_request_end",
     }
     if event_type in known_lifecycle:

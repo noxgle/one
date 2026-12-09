@@ -20,16 +20,43 @@ determine which controls a request accepts.
 
 ### Temperature
 
-Temperature defaults to **balanced (0.5)**. Presets are `coder` (0.2),
+Temperature for a new session resolves in this order: explicit override
+(`--temperature`/`--temperature-mode`, RPC/TUI change) → active preset's
+`temperature` → the model's `defaultTemperature` from `models.json` → the
+`defaultTemperature` setting → the provider's own default. The last two are
+optional: an absent `defaultTemperature` keeps the historical balanced value
+(0.5), while an explicit `"defaultTemperature": null` leaves the provider
+default in force and no `temperature` is sent. Presets are `coder` (0.2),
 `balanced` (0.5), `creative` (0.8), and `experimental` (1.2); numeric values
-are rounded to tenths and bounded to `0.0..1.2`. The TUI shows the nearest mode
-and exact value and changes it with **Ctrl+Left/Right** or
-`/temperature <value|mode>`. Startup accepts `--temperature` and
-`--temperature-mode`; numeric wins when both are supplied. `get_state` exposes
-temperature through RPC, and `set_temperature` accepts a numeric `temperature`
-or preset `mode`. Subagents inherit their parent's effective value unless their
-`spawn_subagent` call supplies `temperature` (which wins) or `temperatureMode`.
-Anthropic and Codex omit temperature and emit a warning; requests still run.
+are rounded to tenths and bounded to `0.0..1.2`. A resumed or forked session
+keeps its persisted temperature, so a later model or settings default change
+does not rewrite history. The TUI shows the nearest mode and exact value and
+changes it with **Ctrl+Left/Right** or `/temperature <value|mode>`.
+`get_state` exposes temperature plus its `temperatureSource` provenance through
+RPC, and `set_temperature` accepts a numeric `temperature` or preset `mode`. Subagents inherit the parent's resolved
+value unless their `spawn_subagent` call supplies `temperature` (which wins) or
+`temperatureMode`. Anthropic and Codex omit temperature and emit a warning;
+requests still run.
+
+### Sampling (`top_p` / `top_k`)
+
+`top_p` (0.0–1.0, not rounded) and `top_k` (non-negative integer; `0` means no
+filter) are generation parameters, not process settings. Defaults belong to the
+model: declare `defaultTopP`, `defaultTopK`, and `supportedParameters` in
+`models.json`. A session stores its effective values and persists changes as a
+`sampling_change` entry, so resume/fork keeps them even if the model default
+changes later. `generation.defaultTopP`/`defaultTopK` in `settings.json` are
+only a fallback when neither the session nor the model supplies a value.
+
+RPC exposes `topP`/`topK` (and `topPExplicit`/`topKExplicit`) in `get_state`;
+`set_sampling` accepts `topP`, `topK`, and `clear: ["top_p"|"top_k"]`. The TUI
+shows the effective values in the Info panel. OpenAI-compatible endpoints
+receive `top_p`, and `top_k` only where the adapter opts in (llama.cpp, local
+Ollama, Strata, OpenRouter); Gemini uses `generationConfig.topP/topK`; the
+native Ollama adapter uses `options.top_p/top_k`. Anthropic and Codex omit both
+and emit `sampling_unsupported`; the GPT-6.2 family omits
+`temperature`/`top_p`/`top_k` entirely. Compaction summaries never inherit
+sampling values.
 
 OpenRouter uses its native `reasoning: {"effort": ...}` request dialect and
 streams reasoning separately. OpenRouter and DeepSeek also use native Chat

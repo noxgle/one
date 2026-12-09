@@ -41,6 +41,15 @@ class ModelInfo:
     pricing: PriceSnapshot | None = None
     # Only populate from a verified serving hard cap, not advertised capability.
     server_output_limit: int | None = None
+    # Generation sampling defaults belong to the model, not the provider: two
+    # models behind one provider can need different values or support none.
+    # ``None`` means "no forced value"; the provider/model decides.
+    default_temperature: float | None = None
+    default_top_p: float | None = None
+    default_top_k: int | None = None
+    # Declared capability names (``temperature``, ``top_p``, ``top_k``).
+    # Empty means "not declared", which adapters treat as unsupported.
+    supported_parameters: frozenset[str] = field(default_factory=frozenset)
 
 
 @dataclass

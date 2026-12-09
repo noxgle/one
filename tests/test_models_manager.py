@@ -273,3 +273,192 @@ async def test_default_rejects_unregistered_model(session):
         "provider": "openai", "model": "does-not-exist",
     })
     assert result["ok"] is False and "not configured" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_save_persists_sampling_defaults_and_capability(session):
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, "defaultTopP": 0.9, "defaultTopK": 20,
+        "supportedParameters": ["top_p"],
+    })
+    assert result["ok"], result
+    entry = next(
+        item for item in json.loads(session.model_registry._models_path.read_text())["providers"]["openai"]
+        if item["id"] == "gpt-4.1"
+    )
+    assert entry["defaultTopP"] == 0.9
+    assert entry["defaultTopK"] == 20
+    assert entry["supportedParameters"] == ["top_p"]
+    model = session.model_registry.find("openai", "gpt-4.1")
+    assert model is not None
+    assert (model.default_top_p, model.default_top_k) == (0.9, 20)
+    assert model.supported_parameters == frozenset({"top_p"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("field", "value"), [
+    ("defaultTopP", 1.5),
+    ("defaultTopP", True),
+    ("defaultTopP", "0.5"),
+    ("defaultTopK", -1),
+    ("defaultTopK", 1.5),
+    ("defaultTopK", True),
+])
+async def test_save_rejects_invalid_sampling_without_writing(session, field, value):
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, field: value,
+    })
+    assert result["ok"] is False
+    assert not session.model_registry._models_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_save_omitting_sampling_keys_keeps_stored_values(session):
+    base = {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False,
+    }
+    assert (await models_registry_operation(session, "models_save", {
+        **base, "defaultTopP": 0.8, "defaultTopK": 12,
+    }))["ok"]
+    # An older caller that does not know the fields must not erase them.
+    assert (await models_registry_operation(session, "models_save", base))["ok"]
+    model = session.model_registry.find("openai", "gpt-4.1")
+    assert model is not None
+    assert (model.default_top_p, model.default_top_k) == (0.8, 12)
+
+
+@pytest.mark.asyncio
+async def test_save_explicit_none_clears_sampling_defaults(session):
+    base = {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False,
+    }
+    assert (await models_registry_operation(session, "models_save", {
+        **base, "defaultTopP": 0.8, "defaultTopK": 12, "supportedParameters": ["top_p", "top_k"],
+    }))["ok"]
+    assert (await models_registry_operation(session, "models_save", {
+        **base, "defaultTopP": None, "defaultTopK": None, "supportedParameters": [],
+    }))["ok"]
+    entry = next(
+        item for item in json.loads(session.model_registry._models_path.read_text())["providers"]["openai"]
+        if item["id"] == "gpt-4.1"
+    )
+    assert "defaultTopP" not in entry
+    assert "defaultTopK" not in entry
+    # An empty declaration is stored as absence, not as a restrictive [].
+    assert "supportedParameters" not in entry
+
+
+@pytest.mark.asyncio
+async def test_save_preserves_other_declared_parameters(session):
+    session.model_registry.upsert_model("openai", {
+        "id": "gpt-4.1", "supportedParameters": ["temperature", "top_p"],
+    })
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, "supportedParameters": ["top_k"],
+    })
+    assert result["ok"], result
+    entry = next(
+        item for item in json.loads(session.model_registry._models_path.read_text())["providers"]["openai"]
+        if item["id"] == "gpt-4.1"
+    )
+    assert entry["supportedParameters"] == ["temperature", "top_k"]
+
+
+@pytest.mark.asyncio
+async def test_save_refreshes_sampling_on_the_live_model(session):
+    session.model_registry.upsert_model("openai", {"id": "gpt-4.1"})
+    live = session.model_registry.find("openai", "gpt-4.1")
+    assert live is not None
+    session.model = live
+    events: list[dict] = []
+    session.notify_sampling_defaults_changed = lambda: events.append({"notified": True})
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, "defaultTopP": 0.75, "defaultTopK": 30,
+        "supportedParameters": ["top_p", "top_k"],
+    })
+    assert result["ok"], result
+    assert live.default_top_p == 0.75
+    assert live.default_top_k == 30
+    assert live.supported_parameters == frozenset({"top_p", "top_k"})
+    assert events == [{"notified": True}]
+
+
+@pytest.mark.asyncio
+async def test_entries_expose_sampling_fields(session):
+    session.model_registry.upsert_model("openai", {
+        "id": "gpt-4.1", "defaultTopP": 0.85, "defaultTopK": 25,
+        "supportedParameters": ["top_p", "top_k"],
+    })
+    entries = await _entries(session)
+    entry = next(item for item in entries if item["id"] == "gpt-4.1")
+    assert entry["defaultTopP"] == 0.85
+    assert entry["defaultTopK"] == 25
+    assert entry["supportedParameters"] == ["top_k", "top_p"]
+
+
+@pytest.mark.asyncio
+async def test_save_persists_temperature_default(session):
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, "defaultTemperature": 0.74,
+    })
+    assert result["ok"], result
+    entry = next(
+        item for item in json.loads(session.model_registry._models_path.read_text())["providers"]["openai"]
+        if item["id"] == "gpt-4.1"
+    )
+    # Temperature is rounded to the supported tenth, unlike top_p.
+    assert entry["defaultTemperature"] == 0.7
+    model = session.model_registry.find("openai", "gpt-4.1")
+    assert model is not None
+    assert model.default_temperature == 0.7
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [1.3, -0.1, True, "abc"])
+async def test_save_rejects_invalid_temperature_without_writing(session, value):
+    result = await models_registry_operation(session, "models_save", {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False, "defaultTemperature": value,
+    })
+    assert result["ok"] is False
+    assert "temperature" in result["error"].lower()
+    assert not session.model_registry._models_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_save_explicit_none_clears_temperature_default(session):
+    base = {
+        "provider": "openai", "model": "gpt-4.1", "url": "", "contextWindow": None,
+        "reasoning": True, "inputImage": False, "apiKey": "", "clearKey": False,
+        "makeDefault": False,
+    }
+    assert (await models_registry_operation(session, "models_save", {**base, "defaultTemperature": 0.9}))["ok"]
+    assert (await models_registry_operation(session, "models_save", {**base, "defaultTemperature": None}))["ok"]
+    entry = next(
+        item for item in json.loads(session.model_registry._models_path.read_text())["providers"]["openai"]
+        if item["id"] == "gpt-4.1"
+    )
+    assert "defaultTemperature" not in entry
+
+
+@pytest.mark.asyncio
+async def test_entries_expose_temperature_default(session):
+    session.model_registry.upsert_model("openai", {"id": "gpt-4.1", "defaultTemperature": 0.3})
+    entries = await _entries(session)
+    entry = next(item for item in entries if item["id"] == "gpt-4.1")
+    assert entry["defaultTemperature"] == 0.3

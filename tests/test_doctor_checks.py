@@ -210,6 +210,8 @@ def test_extensible_maps_merge_like_consumers(tmp_path, monkeypatch):
     ({"subagents": {"maxDurationSec": "-1"}}, True),
     ({"subagents": {"maxDurationSec": None}}, False),
     ({"subagents": {"maxDurationSec": "0"}}, False),
+    ({"defaultTemperature": None}, False),
+    ({"defaultTemperature": 1.3}, True),
 ])
 def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting, invalid):
     agent, project = tmp_path / "agent", tmp_path / "project"

@@ -46,3 +46,25 @@ def nearest_temperature_mode(value: Any) -> str:
     temperature = normalize_temperature(value)
     # min retains the declared preset order for equal distances.
     return min(TEMPERATURE_PRESETS, key=lambda item: abs(item[1] - temperature))[0]
+
+
+def resolve_temperature(
+    *,
+    explicit: float | None = None,
+    preset: float | None = None,
+    model_default: float | None = None,
+    settings_default: float | None = None,
+) -> float | None:
+    """Return the first layer that declares a temperature, in precedence order.
+
+    Order: explicit override, preset, per-model default (``models.json``
+    ``defaultTemperature``), then the settings default.
+
+    ``None`` means "this layer has no opinion", never "force zero" (``0.0`` is a
+    real value).  A ``None`` result therefore means no layer forced a
+    temperature and the provider's own default applies.
+    """
+    for value in (explicit, preset, model_default, settings_default):
+        if value is not None:
+            return normalize_temperature(value)
+    return None

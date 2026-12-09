@@ -22,7 +22,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "defaultModel": None,
     "defaultThinkingLevel": "medium",
     "context": {"policy": "endpoint-max"},
-    "generation": {"maxOutputTokens": 16384},
+    "generation": {"maxOutputTokens": 16384, "defaultTopP": None, "defaultTopK": None},
     "defaultTemperature": DEFAULT_TEMPERATURE,
     "enabledModels": [],
     "compaction": {
@@ -282,6 +282,28 @@ class SettingsManager:
     def get_default_temperature(self) -> float:
         try:
             return normalize_temperature(self.merged().get("defaultTemperature", DEFAULT_TEMPERATURE))
+        except ValueError:
+            return DEFAULT_TEMPERATURE
+
+    def get_temperature_default(self) -> float | None:
+        """Return the settings layer for temperature resolution.
+
+        An absent key keeps the historical balanced default (``0.5``).  An
+        explicit ``"defaultTemperature": null`` opts out: no layer forces a
+        value, so the provider's own default applies.  This is the only way to
+        reach "no forced value" without changing the existing default.
+        """
+        # Read the same two layers the other getters use: ``set_default_temperature``
+        # writes ``_global`` even for in-memory instances, so consulting
+        # ``_initial`` there would silently ignore a persisted change.
+        configured = _deep_merge(self._global or {}, self._project)
+        if "defaultTemperature" not in configured:
+            return DEFAULT_TEMPERATURE
+        value = configured["defaultTemperature"]
+        if value is None:
+            return None
+        try:
+            return normalize_temperature(value)
         except ValueError:
             return DEFAULT_TEMPERATURE
 
@@ -553,6 +575,31 @@ class SettingsManager:
         generation = configured.get("generation", {})
         value = generation.get("maxOutputTokens") if isinstance(generation, dict) else None
         return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+    def get_default_top_p(self) -> float | None:
+        """Optional global/project fallback for ``top_p``.
+
+        The model default wins over this value; it exists only so a user can
+        set a house-wide preference without editing every model entry.
+        """
+        from one.core.sampling import optional_top_p
+
+        generation = self.merged().get("generation", {})
+        value = generation.get("defaultTopP") if isinstance(generation, dict) else None
+        try:
+            return optional_top_p(value)
+        except ValueError:
+            return None
+
+    def get_default_top_k(self) -> int | None:
+        from one.core.sampling import optional_top_k
+
+        generation = self.merged().get("generation", {})
+        value = generation.get("defaultTopK") if isinstance(generation, dict) else None
+        try:
+            return optional_top_k(value)
+        except ValueError:
+            return None
 
     def get_context_policy(self) -> str:
         context = self.merged().get("context", {})
@@ -920,6 +967,24 @@ class SettingsManager:
         self._require_writable_global()
         value = normalize_temperature(temperature)
         self._global["defaultTemperature"] = value
+        self._save_global()
+
+    def set_default_top_p(self, top_p: float | None) -> None:
+        from one.core.sampling import optional_top_p
+
+        self._require_writable_global()
+        generation = dict(self._global.get("generation", {}))
+        generation["defaultTopP"] = optional_top_p(top_p)
+        self._global["generation"] = generation
+        self._save_global()
+
+    def set_default_top_k(self, top_k: int | None) -> None:
+        from one.core.sampling import optional_top_k
+
+        self._require_writable_global()
+        generation = dict(self._global.get("generation", {}))
+        generation["defaultTopK"] = optional_top_k(top_k)
+        self._global["generation"] = generation
         self._save_global()
 
     def set_tool_settings(self, max_steps: int | None = None, timeout_sec: int | None = None) -> None:

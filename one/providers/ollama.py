@@ -59,6 +59,8 @@ class OllamaCloudAdapter(ProviderAdapter):
         max_tokens: int | None = None, images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
         temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> dict[str, Any]:
         """Build a native Ollama chat payload.
 
@@ -115,12 +117,16 @@ class OllamaCloudAdapter(ProviderAdapter):
             "messages": payload_messages,
             "think": self._think_value(thinking_level),
         }
-        if max_tokens is not None or temperature is not None:
+        if max_tokens is not None or temperature is not None or top_p is not None or top_k is not None:
             payload["options"] = {}
             if max_tokens is not None:
                 payload["options"]["num_predict"] = max_tokens
             if temperature is not None:
                 payload["options"]["temperature"] = temperature
+            if top_p is not None:
+                payload["options"]["top_p"] = top_p
+            if top_k is not None:
+                payload["options"]["top_k"] = top_k
         return payload
 
     async def chat(
@@ -132,9 +138,12 @@ class OllamaCloudAdapter(ProviderAdapter):
         storage_dir: str = "",
         temperature: float | None = None,
         stream_transport_timeout: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> ChatResult:
         payload = self._build_payload(
-            model, messages, thinking_level, max_tokens, images, storage_dir, temperature
+            model, messages, thinking_level, max_tokens, images, storage_dir, temperature,
+            top_p=top_p, top_k=top_k,
         )
         use_stream = callable(on_delta)
         transport_timeout = stream_transport_timeout or _IDLE_SSE_TIMEOUT

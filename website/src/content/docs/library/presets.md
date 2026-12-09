@@ -13,6 +13,8 @@ name: Reviewer
 model: openai/gpt-4.1
 thinking: high
 temperature: 0.2
+top_p: 0.9
+top_k: 20
 tools: [read, grep, find, ls, evidence_read, finish]
 mcp_servers: []
 sandboxes: []
@@ -48,7 +50,10 @@ must be empty; sandboxing is not implemented or enforced.
 The required schema is integer `version: 1`, `id`, and `name` (non-empty, at
 most 120 characters). Optional `model` must have the form `provider/model`;
 the provider/model must be available when the preset is applied. `temperature`
-must be finite and is normalized using the shared temperature rules. `thinking`
+must be finite and is normalized using the shared temperature rules. Optional
+`top_p` (0.0–1.0, not rounded) and `top_k` (non-negative integer, `0` means no
+filter) request generation sampling; they are validated with the same rules as
+`models.json` and never grant authority. `thinking`
 must be one of `off`, `on`, `minimal`, `low`, `medium`, `high`, or `xhigh`.
 `description` is at most 500 characters. `tools`, when present, is a non-empty
 list of unique tool names; `sandboxes` is as described above. The optional
@@ -221,8 +226,13 @@ and applies only the requested preset.
 Dialogs and open overlays keep their normal Shift+Tab focus navigation.
 
 For a new session the order is explicit CLI provider/model, temperature mode or
-temperature, and thinking setting; then preset fields; then the existing resolved
-settings. A resumed or forked session restores its saved effective preset snapshot
+temperature, and thinking setting; then preset fields; then the model's
+`defaultTemperature` from `models.json`; then the `defaultTemperature` setting.
+Sampling follows the same shape: explicit bootstrap value, then preset
+`top_p`/`top_k`, then the model default, then the optional
+`generation.defaultTopP`/`defaultTopK` settings fallback. A resumed or forked
+session restores its persisted `sampling_change` values instead, so a changed
+model default cannot rewrite historical behaviour. A resumed or forked session restores its saved effective preset snapshot
 (including its prompt and restrictions) rather than re-reading a changed file.
 Manual model, thinking, temperature, or tool changes retain the preset identity and
 are shown as `modified`. Selecting a preset is rejected while the session is busy.

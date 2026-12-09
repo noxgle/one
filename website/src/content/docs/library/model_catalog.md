@@ -87,6 +87,12 @@ window, so the context gauge and budget use the real capacity. They also accept
 `xhigh` reasoning effort natively (older models clamp it to `high`) and reject
 `temperature`/`top_p`, which `one` omits for that family.
 
+The catalogue carries capacity facts only. Generation defaults and capability
+(`defaultTemperature`, `defaultTopP`, `defaultTopK`, `supportedParameters`) are
+local `models.json` declarations; a catalogue refresh never overwrites them.
+`defaultTemperature` participates in session temperature resolution for a new
+session (after an explicit value and preset, before the settings default).
+
 `/stats` → `contextUsage` exposes `selectedOutputLimit`, `outputLimitSource`
 (`models.json`, `catalog`, or `settings`), `outgoingMaxTokens`, and
 `outputLimitReason`. `lastRequest` separately records the last limit passed to

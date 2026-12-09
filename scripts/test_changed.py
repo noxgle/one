@@ -97,6 +97,7 @@ RULES: tuple[Rule, ...] = (
             "tests/test_codex_cache_fallback.py",
             "tests/test_provider_cache_telemetry.py",
             "tests/test_temperature.py",
+            "tests/test_sampling.py",
             "tests/test_thinking_levels.py",
             "tests/test_agent_timeouts_limits.py",
             "tests/test_agent_retry_abort.py",
@@ -311,9 +312,23 @@ RULES: tuple[Rule, ...] = (
         ),
     ),
     Rule(
+        # Sampling validation feeds the model registry, the session and every
+        # adapter, so its tests must run for a change to the module itself.
+        "sampling",
+        ("one/core/sampling.py",),
+        (
+            "tests/test_sampling.py",
+            "tests/test_temperature.py",
+            "tests/test_provider_payloads.py",
+            "tests/test_presets.py",
+            "tests/test_settings.py",
+        ),
+    ),
+    Rule(
         "models-registry",
         ("one/core/model_registry.py", "one/core/model_catalog.py", "one/core/run_pricing.py"),
         (
+            "tests/test_sampling.py",
             "tests/test_model_catalog.py",
             "tests/test_generate_model_catalog.py",
             "tests/test_pricing_registry.py",

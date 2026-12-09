@@ -42,6 +42,7 @@ class LlamaCppAdapter(OpenAICompatibleAdapter):
             supports_reasoning_effort=supports_reasoning_effort,
             default_temperature=default_temperature,
             supports_native_tools=True,
+            supports_top_k=True,
         )
 
     def with_base_url(self, base_url: str) -> LlamaCppAdapter:
@@ -103,10 +104,13 @@ class LlamaCppAdapter(OpenAICompatibleAdapter):
         tools: list[dict[str, Any]] | None = None,
         *,
         disable_tool_calls: bool = False,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> dict[str, Any]:
         payload = super()._build_payload(
             model, messages, thinking_level, images=images, storage_dir=storage_dir,
             temperature=temperature, tools=tools, disable_tool_calls=disable_tool_calls,
+            top_p=top_p, top_k=top_k,
         )
         # llama.cpp chat templates such as Qwen use this template argument to
         # suppress their reasoning block. It is deliberately provider-specific:
@@ -126,6 +130,8 @@ class LlamaCppAdapter(OpenAICompatibleAdapter):
         storage_dir: str = "",
         temperature: float | None = None,
         tools: list[dict[str, Any]] | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
     ) -> int | None:
         """Count a llama.cpp chat request with its native template/tokenizer.
 
@@ -137,6 +143,7 @@ class LlamaCppAdapter(OpenAICompatibleAdapter):
             payload = self._build_payload(
                 model, messages, thinking_level, images=images,
                 storage_dir=storage_dir, temperature=temperature, tools=tools,
+                top_p=top_p, top_k=top_k,
             )
             template_payload: dict[str, Any] = {
                 "messages": payload["messages"],

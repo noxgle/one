@@ -25,7 +25,8 @@ from .reports import safe_diff as safe_diff
 # (such as thinkingBudgets and mcpServers) must not be inferred from defaults.
 _NESTED_SETTINGS_TYPES = {
     "context": {"policy": str},
-    "generation": {"maxOutputTokens": int},
+    "generation": {"maxOutputTokens": int, "defaultTopP": (int, float, type(None)),
+                   "defaultTopK": (int, type(None))},
     "compaction": {"enabled": bool, "thresholdPercent": (int, float), "recentTokens": int,
                    "minKeptMessages": int, "summarizeWithModel": bool, "maxSummaryInputTokens": int},
     "toolOutputPruning": {"enabled": bool, "recentTokens": int, "minResultTokens": int, "marker": str},
@@ -167,9 +168,22 @@ class SettingsCheck(DoctorCheck):
                     invalid = True
             if "defaultTemperature" in data:
                 try:
-                    normalize_temperature(data["defaultTemperature"])
+                    # An explicit ``null`` opts out of forcing a temperature
+                    # (the provider default applies); it is not invalid.
+                    if data["defaultTemperature"] is not None:
+                        normalize_temperature(data["defaultTemperature"])
                 except ValueError:
                     invalid = True
+            generation = data.get("generation")
+            if isinstance(generation, dict):
+                from one.core.sampling import optional_top_k, optional_top_p
+
+                for name, validator in (("defaultTopP", optional_top_p), ("defaultTopK", optional_top_k)):
+                    if name in generation:
+                        try:
+                            validator(generation[name])
+                        except ValueError:
+                            invalid = True
             tui = data.get("tui")
             if isinstance(tui, dict):
                 for name, allowed in (("infoPanel", ("top", "sidebar")), ("manualBashMode", ("strict", "dev"))):
