@@ -38,9 +38,9 @@ async def test_system_prompt_includes_header_tools_and_project_context(tmp_path:
     assert 'Return exactly ONE dict per response:' in prompt
 
     # Tools listed with arg schemas.
-    assert "- read {path, offset?, limit?}" in prompt
-    assert "- bash {command, timeout?}" in prompt
-    assert "- grep {pattern, path?}" in prompt
+    assert "- read {path, offset?, limit?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert "- grep {pattern, path?, progress_summary?}" in prompt
     assert "- finish {summary, goal_success}" in prompt
 
     # Project context still appended.

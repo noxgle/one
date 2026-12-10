@@ -151,15 +151,15 @@ def test_prompt_includes_all_schemas_regression():
     tools = ["read", "bash", "spawn_subagent", "ask_user", "edit", "write", "grep", "find", "ls", "finish", "plan"]
     prompt = loader.get_system_prompt(selected_tools=tools)
     # Regression guards for existing schemas
-    assert "- read {path, offset?, limit?}" in prompt
-    assert "- bash {command, timeout?}" in prompt
-    assert '- edit {path, edits: [{oldString, newString}]}  # path is TOP-LEVEL' in prompt
+    assert "- read {path, offset?, limit?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert '- edit {path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL' in prompt
     assert 'newString may be empty to delete' in prompt
     assert 'prefer apply_patch over overwriting the whole file with write' in prompt
     assert r'Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}' in prompt
-    assert "- write {path, content}" in prompt
-    assert "- grep {pattern, path?}" in prompt
-    assert "- find {pattern?, path?}" in prompt
+    assert "- write {path, content, progress_summary?}" in prompt
+    assert "- grep {pattern, path?, progress_summary?}" in prompt
+    assert "- find {pattern?, path?, progress_summary?}" in prompt
     assert "- ls {path?}" in prompt
     assert "- finish {summary, goal_success}" in prompt
     assert "- plan {plan: [{step, status}]}" in prompt
@@ -199,9 +199,9 @@ def test_get_system_prompt_default_tools():
     settings = _make_settings()
     loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent", settings=settings)
     prompt = loader.get_system_prompt()  # defaults to ["read", "bash", "edit", "write"]
-    assert "- read {path, offset?, limit?}" in prompt
-    assert "- bash {command, timeout?}" in prompt
-    assert '- edit {path, edits: [{oldString, newString}]}  # path is TOP-LEVEL' in prompt
+    assert "- read {path, offset?, limit?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert '- edit {path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL' in prompt
     assert 'newString may be empty to delete' in prompt
     assert 'prefer apply_patch over overwriting the whole file with write' in prompt
     assert r'Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}' in prompt

@@ -81,6 +81,14 @@ accept additional keys beyond this inventory.
     "minResultTokens": 2048,
     "marker": "Stale tool output pruned from active context. Re-run the tool if details are required."
   },
+  "workingContext": {
+    "enabled": false,
+    "injectSummary": true,
+    "selectRecentPairs": true,
+    "recentToolPairs": 5,
+    "summaryMaxChars": 1000,
+    "echoSummaryInToolResult": false
+  },
   "evidence": { "maxSegments": 32, "retentionDays": 30 },
   "retry": { "enabled": true, "mode": "on", "maxRetries": 3, "baseDelayMs": 1500, "maxDelayMs": 20000 },
   "image": { "autoResize": true, "blockImages": false },
@@ -166,6 +174,11 @@ accept additional keys beyond this inventory.
   set false to opt out).
 
 **Tool output pruning** — `toolOutputPruning.{enabled,recentTokens,minResultTokens,marker}`.
+
+**Progress handoff and working context** —
+`workingContext.{enabled,injectSummary,selectRecentPairs,recentToolPairs,summaryMaxChars,echoSummaryInToolResult}`.
+All values are opt-in; `enabled` defaults to false, so the provider request is
+unchanged. See [progress handoff](../library/progress-summary.md).
 
 **Evidence** — `evidence.{maxSegments,retentionDays}`. The sidecar is split into
 8 MB segments with a checksummed manifest; rotation only removes unpinned

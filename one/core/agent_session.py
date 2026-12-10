@@ -74,13 +74,14 @@ from one.core.tool_output_pruning import (
 from one.core.tool_policy import RESERVED_READONLY_POLICIES, ToolPolicy
 from one.core.tool_text_protocols import is_dsml_tool_call_candidate, parse_dsml_tool_calls
 from one.core.types import ModelInfo
+from one.core.working_context import append_handoff, select_recent_tool_pairs
 from one.mcp import McpManager
 from one.providers.codex_responses import PromptCacheUnsupportedError
 from one.providers.native_compaction import NativeCompactionProtocolError
 from one.providers.openai_compatible import NONSTREAM_TIMEOUT_SEC, OpenAICompatibleAdapter
 from one.providers.registry import build_provider_registry
 from one.resources.extension_runtime import ExtensionContext, ExtensionRuntime, find_worktree
-from one.tools.index import all_tools, native_tool_definitions
+from one.tools.index import PROGRESS_SUMMARY_MAX_CHARS, PROGRESS_SUMMARY_TOOL_NAMES, all_tools, native_tool_definitions
 from one.tools.plan import plan_tool, render_plan
 
 # Set only while an approval callback is being invoked.  Callbacks are shared
@@ -198,6 +199,80 @@ def _sanitise_tool_args(tool_name: str, args: dict[str, Any]) -> dict[str, Any]:
     if tool_name == "web_connect":
         return _sanitise_web_connect_args(args)
     return dict(args)
+
+
+class InvalidProgressSummary(ValueError):
+    """A direct caller supplied unusable ``progress_summary`` metadata.
+
+    Model-driven tool calls never raise this: per the context-injection
+    contract, bad metadata must not block a correct operation.  Direct
+    ``_execute_tool_by_name`` callers are programmatic, so they get a hard
+    error instead of a silently dropped field.
+    """
+
+
+@dataclass(frozen=True)
+class ProgressSummaryResult:
+    """Outcome of splitting ``progress_summary`` from operational arguments."""
+
+    args: dict[str, Any]
+    summary: str | None = None
+    reason: str | None = None
+    chars: int = 0
+    limit: int = 0
+
+
+def _truncate_progress_summary(text: str, limit: int) -> str:
+    """Cut ``text`` to ``limit`` code points without leaving a lone surrogate."""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    if cut and 0xD800 <= ord(cut[-1]) <= 0xDBFF:
+        cut = cut[:-1]
+    return cut
+
+
+def _split_progress_summary(
+    tool_name: str, args: dict[str, Any], *, max_chars: int, strict: bool = False
+) -> ProgressSummaryResult:
+    """Split ``progress_summary`` from real tool arguments.
+
+    The field is orchestration metadata: it is never forwarded to the executing
+    function, approval callback, extension hooks, evidence or
+    ``toolResult.args``.
+
+    Model-path rules (``strict=False``): an unsupported tool, a non-string, or
+    an empty value drops the field and reports a reason; an oversized value is
+    truncated to ``max_chars`` and reported.  The operational call always
+    proceeds.  ``strict=True`` (direct programmatic callers) raises
+    :class:`InvalidProgressSummary` instead.
+    """
+    if "progress_summary" not in args:
+        return ProgressSummaryResult(args=dict(args))
+    clean = {key: value for key, value in args.items() if key != "progress_summary"}
+    limit = max(1, int(max_chars))
+    raw = args.get("progress_summary")
+
+    def fail(reason: str, message: str) -> ProgressSummaryResult:
+        if strict:
+            raise InvalidProgressSummary(message)
+        return ProgressSummaryResult(args=clean, reason=reason, limit=limit)
+
+    if tool_name not in PROGRESS_SUMMARY_TOOL_NAMES:
+        return fail("not_supported", f"tool '{tool_name}' does not accept progress_summary; remove the field")
+    if not isinstance(raw, str):
+        return fail("not_a_string", "progress_summary must be a string")
+    summary = raw.strip()
+    if not summary:
+        return fail("empty", "progress_summary must not be empty")
+    if len(summary) > limit:
+        truncated = _truncate_progress_summary(summary, limit)
+        if not truncated:
+            return fail("too_long", f"progress_summary is {len(summary)} characters; the limit is {limit}")
+        return ProgressSummaryResult(args=clean, summary=truncated, reason="truncated", chars=len(summary), limit=limit)
+    return ProgressSummaryResult(args=clean, summary=summary, chars=len(summary), limit=limit)
 
 
 def _sanitise_runtime_tool_payload(payload: dict[str, Any]) -> dict[str, Any]:
@@ -402,6 +477,17 @@ class AgentSession:
         self._plan: list[dict[str, str]] | str | None = None
         self._plan_just_created = False
         self._restore_plan_from_messages(self.messages)
+        # Latest model-authored handoff.  It is orchestration state, persisted
+        # as a ``progress_state`` entry and injected into the next request at
+        # most once; it is never a tool argument or a stored toolResult field.
+        restored_progress = restored_sampling.get("progressState") or {}
+        restored_summary = restored_progress.get("summary") if isinstance(restored_progress, dict) else None
+        self._progress_summary: str | None = restored_summary if isinstance(restored_summary, str) and restored_summary else None
+        # Task identity scopes the handoff: a fork may inherit the state only
+        # when the fork point belongs to the same task.
+        restored_task = restored_progress.get("taskId") if isinstance(restored_progress, dict) else None
+        self._progress_task_id: str | None = restored_task if isinstance(restored_task, str) and restored_task else None
+        self._task_sequence = 0
         self._listeners: list[Callable[[dict[str, Any]], None]] = []
         self.subagent_monitor = SubagentMonitor(self.session_manager.session_file)
         self._activity_callback = activity_callback
@@ -2004,6 +2090,11 @@ class AgentSession:
             # In particular, evidence_read exposes nextOffset here.  This is
             # additive metadata and is still subject to the normal result cap.
             msg_payload["details"] = payload["details"]
+        if payload.get("progressSummary"):
+            # Measurement-only echo (``workingContext.echoSummaryInToolResult``).
+            # Disabled by default: repeating the handoff in every historical
+            # toolResult grows the context linearly.
+            msg_payload["progressSummary"] = str(payload["progressSummary"])[: self._progress_summary_max_chars()]
         # Sanitise read_image path arguments: replace full source paths with
         # just the basename so the absolute path never leaks into JSONL /
         # toolResult messages / summaries / event payloads.
@@ -2196,6 +2287,15 @@ class AgentSession:
     async def _execute_tool_by_name(self, tool_name: str, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         # Direct callers must hit the same capability boundary before argument
         # validation, MCP lookup, approvals, hooks, or tool bodies.
+        # ``progress_summary`` is never a tool argument: ``_run_tool_call``
+        # already strips it, but a direct caller must not be able to smuggle it
+        # into a filesystem/search/shell function either.
+        if "progress_summary" in args:
+            # Programmatic callers bypass the model contract; an invalid field
+            # is a bug, so it raises instead of being silently dropped.
+            args = _split_progress_summary(
+                tool_name, args, max_chars=self._progress_summary_max_chars(), strict=True
+            ).args
         policy = getattr(self, "_tool_policy", ToolPolicy())
         if tool_name not in self._active_tools or not policy.permits(tool_name) or not self._mcp_server_permits(tool_name):
             raise RuntimeError(f"Tool '{tool_name}' is disabled")
@@ -2479,6 +2579,107 @@ class AgentSession:
             return 120
         return value
 
+    def _progress_summary_max_chars(self) -> int:
+        getter = getattr(self.settings_manager, "get_working_context_summary_max_chars", None)
+        if callable(getter):
+            try:
+                return max(1, int(getter()))
+            except (TypeError, ValueError):
+                pass
+        return PROGRESS_SUMMARY_MAX_CHARS
+
+    def _record_progress_summary(
+        self,
+        summary: str,
+        tool_name: str,
+        tool_call_id: str,
+        *,
+        truncated_from: int | None = None,
+        limit: int | None = None,
+    ) -> None:
+        """Store one current handoff; never append it to the tool result."""
+        self._progress_summary = summary
+        try:
+            self.session_manager.append_progress_state(
+                summary,
+                tool=tool_name,
+                tool_call_id=tool_call_id,
+                turn_id=self._active_turn_id,
+                task_id=self._progress_task_id,
+            )
+        except Exception:
+            # Persistence must not fail a tool call; the in-memory state still
+            # applies to the next request in this process.
+            pass
+        event: dict[str, Any] = {
+            "type": "progress_summary_updated",
+            "tool": tool_name,
+            "toolCallId": tool_call_id,
+            "chars": len(summary),
+        }
+        if truncated_from is not None:
+            event["truncatedFrom"] = truncated_from
+            event["limit"] = limit
+        self._emit(event)
+        if truncated_from is not None:
+            self._emit(
+                {
+                    "type": "progress_summary_truncated",
+                    "tool": tool_name,
+                    "toolCallId": tool_call_id,
+                    "chars": truncated_from,
+                    "keptChars": len(summary),
+                    "limit": limit,
+                }
+            )
+
+    def _begin_task(self) -> str:
+        """Start a new task scope and clear any handoff from a previous task.
+
+        A fresh session writes no boundary entry: there is nothing to clear,
+        and the history should not start with bookkeeping noise.
+        """
+        self._task_sequence += 1
+        self._progress_task_id = f"task-{self._task_sequence}-{uuid.uuid4().hex[:8]}"
+        # ``_clear_progress_summary`` is a no-op when no handoff exists, so a
+        # session that never uses the field stays free of boundary entries.
+        self._clear_progress_summary("new_task")
+        return self._progress_task_id
+
+    def _clear_progress_summary(self, reason: str) -> None:
+        """Drop the active handoff and record the boundary in the session.
+
+        A boundary entry is written only when a state actually existed.  With
+        the feature unused, prompts and ``finish`` must not litter the session
+        file with bookkeeping entries.
+        """
+        if self._progress_summary is None:
+            return
+        self._progress_summary = None
+        try:
+            self.session_manager.append_progress_state(
+                "", cleared=True, turn_id=self._active_turn_id, task_id=self._progress_task_id
+            )
+        except Exception:
+            # Persistence failure must not break the turn boundary.
+            pass
+        self._emit({"type": "progress_summary_cleared", "reason": reason})
+
+    def _emit_progress_summary_diagnostic(
+        self, tool_name: str, tool_call_id: str, reason: str, limit: int, chars: int = 0
+    ) -> None:
+        """Content-free rejection notice; the operational call still proceeds."""
+        self._emit(
+            {
+                "type": "progress_summary_rejected",
+                "tool": tool_name,
+                "toolCallId": tool_call_id,
+                "reason": reason,
+                "chars": chars,
+                "limit": limit,
+            }
+        )
+
     async def _run_tool_call(
         self,
         tool_name: str,
@@ -2494,6 +2695,26 @@ class AgentSession:
         # Do not count the guarded finish itself as that step.
         if tool_name not in {"plan", "finish"}:
             self._plan_just_created = False
+        # ``progress_summary`` is orchestration metadata: split it from the
+        # operational arguments before approvals, hooks, events, evidence or
+        # the executing function can observe it.  Bad metadata never blocks a
+        # correct operation: the field is dropped or truncated and reported.
+        split = _split_progress_summary(
+            tool_name, args, max_chars=self._progress_summary_max_chars()
+        )
+        args = split.args
+        progress_summary = split.summary
+        if split.reason == "truncated" and split.summary is not None:
+            self._record_progress_summary(
+                split.summary, tool_name, tool_call_id,
+                truncated_from=split.chars, limit=split.limit,
+            )
+        elif split.summary is not None:
+            self._record_progress_summary(split.summary, tool_name, tool_call_id)
+        elif split.reason is not None:
+            self._emit_progress_summary_diagnostic(
+                tool_name, tool_call_id, split.reason, split.limit, split.chars
+            )
         requires_approval = (
             getattr(self, "_tool_policy", ToolPolicy()).permits(tool_name)
             and tool_name in self._active_tools
@@ -2755,6 +2976,10 @@ class AgentSession:
         # Retrieval is itself bounded and must not recursively create evidence.
         evidence_id: str | None = None
         evidence_error: str | None = None
+        if progress_summary is not None and self._working_context_echo_summary():
+            # Measurement-only (``workingContext.echoSummaryInToolResult``);
+            # off by default because it duplicates the handoff in every result.
+            payload["progressSummary"] = progress_summary
         if tool_name != "evidence_read":
             evidence_id, evidence_error = self._store_tool_evidence(payload)
             if evidence_id:
@@ -2771,6 +2996,10 @@ class AgentSession:
             msg["_nativeToolCallId"] = native_replay_call_id
         self.messages.append(msg)
         self.session_manager.append_message(msg)
+        if tool_name == "finish" and payload.get("ok"):
+            # finish is a terminal task boundary: the handoff must not leak
+            # into the next task.  The audit entry stays in the session.
+            self._clear_progress_summary("finish")
         runtime_payload = _sanitise_runtime_tool_payload(payload)
         await self._invoke_extension_after_tool(
             tool_name,
@@ -4990,7 +5219,7 @@ class AgentSession:
         if provider is None or "prompt_cache" not in inspect.signature(provider.chat).parameters:
             return
         try:
-            messages = self._flatten_messages_for_provider()
+            messages = self._flatten_messages_for_provider(include_handoff=self._handoff_for_purpose("prewarm"))
             await self._invoke_provider(
                 messages, allow_live_stream=False, count_output_generation=False, purpose="prewarm",
             )
@@ -5155,14 +5384,77 @@ class AgentSession:
             text,
         ))
 
-    def _flatten_messages_for_provider(self) -> list[dict[str, Any]]:
-        conversation, stats = self._pruned_provider_conversation(self.messages)
+    #: Purposes that must never receive the progress handoff: compaction builds
+    #: its own checkpoint, and prewarm only warms the stable cache prefix.
+    _HANDOFF_EXCLUDED_PURPOSES = frozenset({"compaction", "prewarm"})
+
+    def _provider_request_view(
+        self,
+        messages: list[dict[str, Any]] | None = None,
+        *,
+        include_handoff: bool = True,
+        record_pruning_stats: bool = False,
+    ) -> list[dict[str, Any]]:
+        """The single builder of a provider-shaped request.
+
+        Every token count (estimate, exact, gauge, compaction trigger) and the
+        actual provider call go through here, so they all see the same view:
+        pruning, compaction projection, the optional selective window and the
+        optional handoff.  ``self.messages`` is never mutated.
+        """
+        source = self.messages if messages is None else messages
+        conversation, stats = self._pruned_provider_conversation(source)
         conversation = self._project_provider_conversation(conversation)
-        self._last_tool_output_pruning = stats
-        return [
+        if record_pruning_stats:
+            self._last_tool_output_pruning = stats
+        conversation = self._working_context_view(conversation)
+        request = [
             {"role": "system", "content": self._provider_system_prompt()},
             *self._flatten_conversation(conversation),
         ]
+        # One current handoff, appended last: near the end of the prompt (away
+        # from the stable cache prefix) and never inside the untrusted boundary.
+        if include_handoff and self._working_context_enabled() and self._working_context_inject_summary():
+            request = append_handoff(request, self._progress_summary)
+        return request
+
+    def _handoff_for_purpose(self, purpose: str) -> bool:
+        """Whether a request with ``purpose`` may carry the handoff (§5)."""
+        return purpose not in self._HANDOFF_EXCLUDED_PURPOSES
+
+    def _flatten_messages_for_provider(self, *, include_handoff: bool = True) -> list[dict[str, Any]]:
+        return self._provider_request_view(include_handoff=include_handoff, record_pruning_stats=True)
+
+    def _working_context_enabled(self) -> bool:
+        getter = getattr(self.settings_manager, "get_working_context_enabled", None)
+        return bool(getter()) if callable(getter) else False
+
+    def _working_context_inject_summary(self) -> bool:
+        getter = getattr(self.settings_manager, "get_working_context_inject_summary", None)
+        return bool(getter()) if callable(getter) else True
+
+    def _working_context_echo_summary(self) -> bool:
+        getter = getattr(self.settings_manager, "get_working_context_echo_summary_in_tool_result", None)
+        return bool(getter()) if callable(getter) else False
+
+    def _working_context_view(self, conversation: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Apply the opt-in selective window; never mutates stored history."""
+        if not self._working_context_enabled():
+            return conversation
+        # Pair identity is only explicit for native tool calls.  A text-protocol
+        # transcript stores the call as assistant prose, so dropping its result
+        # alone could orphan a call; leave those sessions untouched.
+        if not any(isinstance(message.get("_nativeToolCalls"), list) for message in conversation):
+            return conversation
+        selector = getattr(self.settings_manager, "get_working_context_select_recent_pairs", None)
+        if not (selector() if callable(selector) else True):
+            return conversation
+        getter = getattr(self.settings_manager, "get_working_context_recent_tool_pairs", None)
+        try:
+            recent_pairs = int(getter()) if callable(getter) else 5
+        except (TypeError, ValueError):
+            recent_pairs = 5
+        return select_recent_tool_pairs(conversation, recent_tool_pairs=recent_pairs)
 
     def _project_provider_conversation(self, conversation: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not self.settings_manager.get_compaction_experimental_v2():
@@ -5200,19 +5492,20 @@ class AgentSession:
         character-based estimate is optimistic across tokenizers.  Include the
         actual flattened request plus a conservative 15% tokenizer/serialization
         margin so auto-compaction happens before the provider rejects it.
+
+        An explicit ``messages`` argument is a concrete candidate request
+        (compaction planning), not the live one, so it never counts the live
+        handoff.
         """
-        conversation = self.messages if messages is None else messages
-        conversation, _ = self._pruned_provider_conversation(conversation)
-        conversation = self._project_provider_conversation(conversation)
-        request = [
-            {"role": "system", "content": self._provider_system_prompt()},
-            *self._flatten_conversation(conversation),
-        ]
-        return self._estimate_wire_request_tokens(request)
+        return self._estimate_wire_request_tokens(
+            self._provider_request_view(messages, include_handoff=messages is None)
+        )
 
     def _native_tool_definitions(self) -> list[dict[str, Any]]:
         visible_tools = self._model_visible_tools()
-        definitions = native_tool_definitions(visible_tools)
+        definitions = native_tool_definitions(
+            visible_tools, progress_summary_max_chars=self._progress_summary_max_chars()
+        )
         # A manager may expose only ``server_status`` (lightweight test doubles,
         # read-only diagnostics). Tool discovery is optional, not assumed.
         discover = getattr(self._mcp_manager, "tools", None) if self._mcp_manager is not None else None
@@ -5251,13 +5544,11 @@ class AgentSession:
             return None
         if wire_request is not None:
             request = wire_request
-        elif messages is None:
-            request = self._flatten_messages_for_provider()
         else:
-            conversation, _ = self._pruned_provider_conversation(messages)
-            conversation = self._project_provider_conversation(conversation)
-            request = [{"role": "system", "content": self._provider_system_prompt()},
-                       *self._flatten_conversation(conversation)]
+            # An explicit ``messages`` argument is a concrete candidate (a
+            # compaction summary, a required-block projection, ...), never the
+            # live response request, so it must not inherit the live handoff.
+            request = self._provider_request_view(messages, include_handoff=messages is None)
         auth = self.model_registry.get_api_key_and_headers(self.model)
         if not auth.get("ok"):
             return None
@@ -5544,6 +5835,12 @@ class AgentSession:
         images: list[dict[str, Any]] | None = None,
     ) -> None:
         options = options or {}
+        # A prompt that starts a new turn is an independent task boundary; a
+        # queued steering/follow-up (``_continuation``) and input delivered
+        # mid-stream (which is only queued below) belong to the current task.
+        starts_new_task = not self._is_streaming and not options.get("_continuation")
+        if starts_new_task:
+            self._begin_task()
         if self._is_streaming:
             # Resolve the delivery mode for input received while the model is
             # still streaming a response.  *steeringMode* is the primary signal
@@ -6348,11 +6645,11 @@ class AgentSession:
         if self._steering:
             msg = self._steering.pop(0)
             self._emit({"type": "queue_update", "steering": list(self._steering), "followUp": list(self._follow_up)})
-            await self._prompt_impl(msg)
+            await self._prompt_impl(msg, {"_continuation": True})
         elif self._follow_up:
             msg = self._follow_up.pop(0)
             self._emit({"type": "queue_update", "steering": list(self._steering), "followUp": list(self._follow_up)})
-            await self._prompt_impl(msg)
+            await self._prompt_impl(msg, {"_continuation": True})
 
     async def steer(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Queue a steering message. Text-only; images are not supported."""
@@ -6495,7 +6792,7 @@ class AgentSession:
                 snapshot = (copy.deepcopy(self.messages), self.session_manager.get_message_entry_ids(),
                             copy.deepcopy(self.model), copy.deepcopy(self._preset),
                             copy.deepcopy(self.settings_manager.merged()), copy.deepcopy(self._native_tool_definitions()))
-                cache_snapshot = copy.deepcopy(self._flatten_messages_for_provider())
+                cache_snapshot = copy.deepcopy(self._flatten_messages_for_provider(include_handoff=self._handoff_for_purpose("compaction")))
             if not self.messages:
                 result = {"aborted": False, "summary": "", "tokensBefore": 0, "kept": 0, "skipped": True}
                 record_skip()

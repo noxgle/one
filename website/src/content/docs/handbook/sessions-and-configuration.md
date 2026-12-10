@@ -121,7 +121,9 @@ context receives bounded tool/MCP previews; durable sessions can retain complete
 sanitized results in an evidence sidecar retrievable by the `evidence_read` tool.
 See [Cooperation and safety](cooperation-and-safety.md) and the slash-command
 help for configuration such as `tools.maxSteps` (`0` means unlimited tool steps)
-and optional `toolOutputPruning`.
+and optional `toolOutputPruning`. The opt-in `workingContext` block enables the
+model-authored `progress_summary` handoff and the selective recent-tool window;
+see [Progress handoff and working context](../library/progress-summary.md).
 
 ### Native HTTP retrieval (`web_connect`)
 

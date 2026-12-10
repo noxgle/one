@@ -138,6 +138,7 @@ RULES: tuple[Rule, ...] = (
             "tests/test_web_connect.py",
             "tests/test_web_connect_runtime.py",
             "tests/test_write_tool_diagnostic.py",
+            "tests/test_progress_summary.py",
         ),
     ),
     Rule(
@@ -159,6 +160,7 @@ RULES: tuple[Rule, ...] = (
             "tests/test_stream_suppression.py",
             "tests/test_steering_mode_queue.py",
             "tests/test_system_prompt.py",
+            "tests/test_progress_summary.py",
             "tests/test_unlimited_steps.py",
         ),
     ),
@@ -269,6 +271,18 @@ RULES: tuple[Rule, ...] = (
         "tool-observations",
         ("one/core/tool_observation.py", "one/core/tool_output_pruning.py"),
         ("tests/test_compaction*.py", "tests/test_tool_output_pruning.py"),
+    ),
+    Rule(
+        # Selective working context and the progress handoff shape the provider
+        # request without touching stored history, compaction or evidence.
+        "working-context",
+        ("one/core/working_context.py",),
+        (
+            "tests/test_progress_summary.py",
+            "tests/test_tool_output_pruning.py",
+            "tests/test_agent_tool_calls.py",
+            "tests/test_event_snapshots.py",
+        ),
     ),
     Rule(
         "runs",

@@ -234,7 +234,15 @@ def force_truncate(
     # which case no reduction is needed; otherwise move the boundary forward
     # (dropping the oldest kept messages) while preserving atomic pairs until a
     # suffix fits, or the boundary reaches the single newest atomic message.
-    cost = prefix_cost + serialize_tokens(list(messages[mandatory:]))
+    def projected_cost(start: int) -> int:
+        # ``serialize_tokens`` measures whatever list it is given.  Always give
+        # it the complete projection (pinned prefix + kept suffix) so a
+        # request-level estimator that includes fixed system/tool overhead is
+        # not double-counted, while a plain message-sum estimator still sees
+        # the prefix.
+        return serialize_tokens([*messages[:preserve_from], *messages[start:]])
+
+    cost = projected_cost(mandatory)
     if cost <= limit:
         return TruncationPlan(mandatory, cost, "ok")
 
@@ -244,10 +252,10 @@ def force_truncate(
         if nxt <= start:
             nxt = start + 1  # a native pair pulled it back; force progress
         start = nxt
-        cost = prefix_cost + serialize_tokens(list(messages[start:]))
+        cost = projected_cost(start)
         if cost <= limit:
             return TruncationPlan(start, cost, "ok")
 
     # Even the single newest atomic message does not fit alongside the pins.
-    cost = prefix_cost + serialize_tokens(list(messages[start:]))
+    cost = projected_cost(start)
     return TruncationPlan(total, cost, "impossible", start, "atomic_tail_exceeds_budget")

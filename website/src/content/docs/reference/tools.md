@@ -15,7 +15,7 @@ Read a text file with original 1-based line numbers. The 'N: ' prefixes are not 
 
 Default list: yes.
 
-Prompt syntax: `{path, offset?, limit?} # Read text with original 1-based line numbers; offset=1-based line. 'N: ' prefixes are not file content; omit them from edits. May truncate. Images: read_image.`
+Prompt syntax: `{path, offset?, limit?, progress_summary?} # Read text with original 1-based line numbers; offset=1-based line. 'N: ' prefixes are not file content; omit them from edits. May truncate. Images: read_image.`
 
 ```json
 {
@@ -68,7 +68,7 @@ Execute bash commands
 
 Default list: yes.
 
-Prompt syntax: `{command, timeout?}  # timeout in seconds; default if omitted`
+Prompt syntax: `{command, timeout?, progress_summary?}  # timeout in seconds; default if omitted`
 
 ```json
 {
@@ -96,7 +96,7 @@ Replace a short unique block in an existing file. path is top-level; oldString m
 
 Default list: yes.
 
-Prompt syntax: `{path, edits: [{oldString, newString}]}  # path is TOP-LEVEL; match a short, non-empty, unique oldString; newString may be empty to delete. In literal JSON escape newlines, quotes and backslashes according to JSON rules. For long/hard-to-escape edits prefer apply_patch over overwriting the whole file with write. Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}`
+Prompt syntax: `{path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL; match a short, non-empty, unique oldString; newString may be empty to delete. In literal JSON escape newlines, quotes and backslashes according to JSON rules. For long/hard-to-escape edits prefer apply_patch over overwriting the whole file with write. Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}`
 
 ```json
 {
@@ -157,7 +157,7 @@ Overwrite one complete file. path and content must be explicit strings; content:
 
 Default list: yes.
 
-Prompt syntax: `{path, content}  # content must be an explicit string; overwrites the entire file and content:'' deliberately empties it. Never use writeContentOmitted or '[omitted from model context]' history metadata as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. If bash is available and JSON serialization is difficult, use <<'ONE_EOF' with a delimiter absent as a standalone body line, quote the destination, preserve literal $/backticks/backslashes, and verify the resulting file (the JSON command string must still be valid).`
+Prompt syntax: `{path, content, progress_summary?}  # content must be an explicit string; overwrites the entire file and content:'' deliberately empties it. Never use writeContentOmitted or '[omitted from model context]' history metadata as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. If bash is available and JSON serialization is difficult, use <<'ONE_EOF' with a delimiter absent as a standalone body line, quote the destination, preserve literal $/backticks/backslashes, and verify the resulting file (the JSON command string must still be valid).`
 
 ```json
 {
@@ -185,7 +185,7 @@ Search file contents
 
 Default list: yes.
 
-Prompt syntax: `{pattern, path?}`
+Prompt syntax: `{pattern, path?, progress_summary?}`
 
 ```json
 {
@@ -211,7 +211,7 @@ Find files by pattern
 
 Default list: yes.
 
-Prompt syntax: `{pattern?, path?}`
+Prompt syntax: `{pattern?, path?, progress_summary?}`
 
 ```json
 {
@@ -436,7 +436,7 @@ Apply an OpenCode patch-format patch, NOT a standard ---/+++ unified diff. patch
 
 Default list: yes.
 
-Prompt syntax: `{patchText}  # non-empty string in OpenCode patch format, NOT ---/+++ unified diff. Exact Update example: *** Begin Patch
+Prompt syntax: `{patchText, progress_summary?}  # non-empty string in OpenCode patch format, NOT ---/+++ unified diff. Exact Update example: *** Begin Patch
 *** Update File: file.txt
 @@
 -old

@@ -750,12 +750,12 @@ def test_every_builtin_native_tool_has_a_meaningful_json_schema() -> None:
         assert schema["additionalProperties"] is False
         assert schema.get("properties"), definition["name"]
     write = next(definition for definition in definitions if definition["name"] == "write")
-    assert write["parameters"] == {
-        "type": "object",
-        "properties": {"path": {"type": "string", "minLength": 1}, "content": {"type": "string"}},
-        "required": ["path", "content"],
-        "additionalProperties": False,
-    }
+    # ``write`` advertises the optional progress handoff; its stored execution
+    # contract still has only path/content.
+    assert set(write["parameters"]["properties"]) == {"path", "content", "progress_summary"}
+    assert write["parameters"]["required"] == ["path", "content"]
+    assert write["parameters"]["additionalProperties"] is False
+    assert all_tools["write"].schema["properties"].keys() == {"path", "content"}
     assert "content:'' deliberately empties" in write["description"]
     read = next(definition for definition in definitions if definition["name"] == "read")
     assert "absolute or workspace-relative" in read["description"]

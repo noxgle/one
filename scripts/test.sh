@@ -101,6 +101,7 @@ case "$suite" in
     tools)
         set -- tests/test_tools.py tests/test_apply_patch.py tests/test_plan_tool.py tests/test_ask_user.py \
             tests/test_approval.py tests/test_budget.py tests/test_tool_output_pruning.py \
+            tests/test_progress_summary.py \
             tests/test_read_image_tool.py tests/test_unlimited_steps.py \
             tests/test_capability_error_policy.py tests/test_manual_command_policy.py \
             tests/test_tool_text_protocols.py tests/test_agent_tool_calls.py \
