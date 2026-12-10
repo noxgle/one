@@ -2,7 +2,7 @@
 version: 1
 id: explore
 name: Explore
-description: Read-only fact gathering from local files. Delegate broad searches and extraction; returns concise findings with file:line evidence. No implementation.
+description: Read-only local fact gathering for one bounded assignment. Returns concise findings with file:line evidence and explicit gaps. No implementation.
 mcp_servers: []
 tools:
   - read

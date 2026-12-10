@@ -52,6 +52,15 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **Explore preset description no longer tells the worker to delegate** — the
+  packaged `explore` description said "Delegate broad searches and extraction",
+  but delegation belongs to the coordinating agent and the preset body explicitly
+  forbids the worker from delegating further. The description now states the
+  actual contract: read-only local fact gathering for one bounded assignment,
+  concise findings with `file:line` evidence and explicit gaps, no
+  implementation. It is 145 characters (limit 160); the body, tools and
+  `mcp_servers: []` are unchanged.
+
 - **macOS CI: the one unguarded checkpoint test now skips** — every checkpoint
   test that records a file is guarded on `os.listxattr`, because standard macOS
   Python does not expose it and the engine correctly fails closed there.
