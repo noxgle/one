@@ -166,7 +166,12 @@ async def _communicate_process(proc: asyncio.subprocess.Process, timeout: int | 
     elif trunc["truncated"]:
         shown += f"\n\n[Output truncated. Full output: {full_path}]"
 
-    if proc.returncode is not None and proc.returncode > 0:
+    # A timeout must always return the structured result below (``timedOut``,
+    # ``errorType``): callers and event consumers rely on it.  Some platforms
+    # report a *positive* return code for the killed child (macOS observed 255,
+    # Linux usually -9), so a bare ``returncode > 0`` check would convert the
+    # timeout into a generic RuntimeError and lose the contract.
+    if not timed_out and proc.returncode is not None and proc.returncode > 0:
         raise RuntimeError(shown + f"\n\nCommand exited with code {proc.returncode}")
 
     # Ensure exitCode is never None or zero for timeout/cancel; use actual return code or fallback.

@@ -130,6 +130,12 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   outcome fields (`result`, `output`, `error`), with credentials, ANSI escapes
   and home paths redacted, and is bounded to 160 characters. Markers written by
   older versions stay readable and re-pruning them remains a no-op.
+- **`bash` timeout contract on platforms that report a positive child exit** —
+  a killed child can report a positive return code (macOS observed 255, Linux
+  usually -9). The nonzero-exit branch converted the timeout into a generic
+  `RuntimeError`, so callers lost `timedOut`/`errorType: "TimeoutError"`. The
+  branch now excludes timed-out calls, keeping the structured result.
+  Regression: `test_timeout_keeps_structured_result_when_child_exits_positive`.
 
 ### Changed
 
