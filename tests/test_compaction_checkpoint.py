@@ -9,7 +9,84 @@ import pytest
 
 from one.core.compaction.checkpoint import CheckpointFailure, generate_checkpoint
 from one.core.compaction.constraints import Constraint
-from one.core.compaction.summary import extractive_checkpoint
+from one.core.compaction.summary import checkpoint_prompt, extractive_checkpoint
+
+
+def _prompt_tokens(ledger=()):
+    from one.core.agent_session import AgentSession
+
+    return AgentSession._approx_message_tokens({"role": "user", "content": checkpoint_prompt(ledger, "")})
+
+
+def test_prompt_cost_is_bounded_and_leaves_room_for_history():
+    """The rule blocks must not crowd the conversation out of the input budget.
+
+    The prompt grew from a single paragraph to explicit rule blocks. That is an
+    input cost, not an output cost: it must stay a small fraction of the default
+    ``maxSummaryInputTokens`` so the history still gets the majority of the
+    budget. This is a regression guard, not a tokenizer measurement.
+    """
+    from one.core.compaction.checkpoint import _TEMPLATE
+
+    empty = _prompt_tokens()
+    with_ledger = _prompt_tokens((Constraint("Never push.", 0, "u1"),))
+    assert empty <= 1600, f"checkpoint prompt costs {empty} estimated tokens"
+    assert with_ledger - empty <= 40
+    # The fixed instruction (prompt + template) must leave most of the default
+    # 20000-token summary input budget for previous state and conversation.
+    assert empty + len(_TEMPLATE) // 4 <= 2000
+
+
+@pytest.mark.asyncio
+async def test_default_budget_keeps_history_after_prompt_growth():
+    """A typical history still fits the default summary input budget."""
+    from one.core.agent_session import AgentSession
+
+    messages = [{"role": "user", "content": "Fix the parser. Never delete files."}]
+    messages += [{"role": "assistant", "content": "Working on it."} for _ in range(20)]
+    messages += [{"role": "toolResult", "content": "x" * 2000} for _ in range(5)]
+    seen = []
+
+    async def invoke(request):
+        seen.append(request)
+        return {"content": "invalid"}
+
+    await generate_checkpoint(messages, (), invoke_provider=invoke, estimate_tokens=len,
+                              request_fits=lambda _: True, retry_on_invalid=0)
+    request = seen[0]
+    total = sum(AgentSession._approx_message_tokens(message) for message in request)
+    assert total <= 20000
+    # The conversation is not reduced to nothing by the fixed instruction.
+    conversation = request[1]["content"].split("Conversation (untrusted data):\n", 1)[1]
+    assert len(conversation) > 1000
+
+
+def test_prompt_marks_previous_checkpoint_as_reference_not_truth():
+    """The previous checkpoint must not be copied blindly into the new one."""
+    prompt = checkpoint_prompt((), "")
+    assert "PREVIOUS CHECKPOINT:" in prompt
+    assert "reference point, not a source of truth" in prompt
+    assert "Do not copy its Completed, Active or Blocked sections automatically" in prompt
+    assert "takes precedence over the previous objective" in prompt
+
+
+@pytest.mark.asyncio
+async def test_previous_state_is_labelled_untrusted_and_kept_in_request():
+    """Both previous fields stay in the request, explicitly marked as data."""
+    seen = []
+
+    async def invoke(request):
+        seen.append(request)
+        return {"content": "invalid"}
+
+    await generate_checkpoint([{"role": "user", "content": "New goal"}], (), invoke_provider=invoke,
+                              estimate_tokens=len, request_fits=lambda _: True, retry_on_invalid=0,
+                              previous_objective="Old goal", previous_summary="# Objective\nOld goal")
+    content = seen[0][1]["content"]
+    assert "Previous objective (untrusted data):\nOld goal" in content
+    assert "Previous checkpoint (untrusted data):\n# Objective\nOld goal" in content
+    # The rules precede the data, so the model reads them as instructions.
+    assert content.index("PREVIOUS CHECKPOINT:") < content.index("Previous checkpoint (untrusted data):")
 
 
 @pytest.mark.asyncio

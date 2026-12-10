@@ -163,6 +163,7 @@ case "$suite" in
     compaction)
         set -- tests/test_compaction.py tests/test_compaction_benchmark.py \
             tests/test_compaction_cache_aware.py tests/test_compaction_checkpoint.py \
+            tests/test_compaction_checkpoint_quality.py \
             tests/test_compaction_constraints.py tests/test_compaction_fidelity.py \
             tests/test_compaction_native.py \
             tests/test_compaction_native_provider.py tests/test_compaction_native_session.py \

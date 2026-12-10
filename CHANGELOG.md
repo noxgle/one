@@ -90,6 +90,31 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Changed
 
+- **Compaction checkpoints describe the current state, not a retelling** — the
+  V2 checkpoint prompt now carries explicit rule blocks: state accuracy (newer
+  directly observed evidence wins; an intention or attempted action is never a
+  completed result), source priority for contradictions (tool results → user
+  statements → evidence-backed assistant statements → older history → previous
+  checkpoint), per-section rules for `Completed`/`Active`/`Blocked`/`Next Move`,
+  technical fidelity (paths, symbols, config keys, versions, numbers), tool
+  evidence semantics (a write is not a test, a test is not a commit), guidance
+  for `Important Context`, and `Confirmed:`/`Unverified:`/`Unknown:` labels.
+  The previous checkpoint is now explicitly a reference point, not a source of
+  truth, and an explicit user goal change takes precedence over the previous
+  objective. The prompt grows from ~680 to ~5400 characters (~174 → ~1350
+  estimated tokens), which is input cost only: `summary.maxOutputTokens` (4000)
+  and `maxSummaryInputTokens` (20000) are unchanged, and a new test guards that
+  the history still gets the majority of the budget.
+
+  `validate_checkpoint()` now exempts lines explicitly attributed as
+  `Untrusted tool result:` / `Untrusted tool error:` from the residue guard, so
+  a checkpoint that quotes a real observation may contain JSON or a tool name;
+  the same text without attribution is still rejected. A narrow directive check
+  rejects imperative tool invocation (`call the bash tool`, `edit(path=…)`)
+  while allowing an ordinary next step such as "run the test suite". Ten
+  deterministic quality regressions live in
+  `tests/test_compaction_checkpoint_quality.py`.
+
 - **`defaultTemperature` from `models.json` now applies to new sessions** —
   temperature resolves with the same layered shape as `top_p`/`top_k`: explicit
   override → preset → model `defaultTemperature` → `settings.json`
