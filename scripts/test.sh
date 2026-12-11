@@ -76,6 +76,7 @@ case "$suite" in
         set -- tests/test_tui_bounded_fixes.py tests/test_tui_checkpoints.py \
             tests/test_tui_command_catalog.py tests/test_tui_command_center.py \
             tests/test_tui_commands.py tests/test_tui_cooperation.py \
+            tests/test_cooperation_activation.py \
             tests/test_tui_image_input.py tests/test_tui_input.py \
             tests/test_tui_local_provider_setup.py tests/test_tui_mcp_browser.py \
             tests/test_tui_model_picker.py tests/test_tui_navigation.py \
@@ -100,7 +101,7 @@ case "$suite" in
         ;;
     tools)
         set -- tests/test_tools.py tests/test_apply_patch.py tests/test_plan_tool.py tests/test_ask_user.py \
-            tests/test_approval.py tests/test_budget.py tests/test_tool_output_pruning.py \
+            tests/test_approval.py tests/test_cooperation_activation.py tests/test_budget.py tests/test_tool_output_pruning.py \
             tests/test_progress_summary.py \
             tests/test_read_image_tool.py tests/test_unlimited_steps.py \
             tests/test_capability_error_policy.py tests/test_manual_command_policy.py \

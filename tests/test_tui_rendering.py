@@ -167,7 +167,8 @@ def test_tui_shortcuts_are_single_source_of_truth() -> None:
         ("Ctrl+C", "Abort"),
         ("Ctrl+L", "Clear output"),
         ("Ctrl+Q", "Quit"),
-        ("Ctrl+Z", "Toggle cooperation"),
+        ("Ctrl+Z", "Toggle tool approval"),
+        ("Ctrl+Y", "Toggle agent autonomy"),
         ("Ctrl+S", "Toggle subagents"),
         ("Ctrl+U", "Toggle tool limit"),
         ("Ctrl+O", "Toggle details"),
@@ -410,7 +411,8 @@ async def test_tui_temperature_mode_renders_in_compact_header_and_wide_sidebar(t
         assert "Preset: Default" in header
         assert "Temp: 0.5" in header
         assert "Think: medium" in header
-        assert "Coop: off" in header
+        assert "Approval: off" in header
+        assert "Autonomy: on" in header
         assert "Status: ready" in header
 
     wide = _OneTextualApp(_mk_app_session(tmp_path, settings_override={"tui": {"infoPanel": "sidebar"}}))
@@ -1302,7 +1304,8 @@ async def test_tui_welcome_logo_is_a_dedicated_non_transcript_widget(tmp_path: P
         assert "v" in header
         assert "openai/" in header
         assert "Think: medium" in header
-        assert "Coop: off" in header
+        assert "Approval: off" in header
+        assert "Autonomy: on" in header
         assert "Status: ready" in header
 
         # Initial conversation rendering follows the shared stream container;

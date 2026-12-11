@@ -33,7 +33,7 @@ def test_prompt_includes_spawn_subagent_schema():
     assert "omit to inherit, [] denies MCP" in prompt
     assert "named servers restrict access within the parent ceiling and tool policy" in prompt
     assert "A preset supplies child configuration; model and temperature overrides take precedence." in prompt
-    assert "- ask_user {question, timeoutSec?}" in prompt
+    assert "- ask_user {question} or {questions:" in prompt
 
 
 def test_prompt_includes_plan_schema():
@@ -124,8 +124,8 @@ def test_prompt_limits_read_only_plan_mode_and_cooperation_approval():
 
     assert "Do not assume every request is read-only planning." in prompt
     assert "only when Plan Mode is explicitly activated or required by task policy" in prompt
-    assert "When Plan Mode is active and cooperation mode is enabled, the existing cooperation approval callback handles the pause after successful plan creation" in prompt
-    assert "Without cooperation mode, continue according to the original execution request" in prompt
+    assert "When Plan Mode is active and the tool approval gate is enabled, the existing approval callback handles the pause after successful plan creation" in prompt
+    assert "Without that gate, continue according to the original execution request" in prompt
     assert "do not add another approval gate." in prompt
 
 
@@ -139,7 +139,7 @@ def test_planning_policy_precedes_action_strategy():
         "simple single-file fixes with clear requirements",
         "User-provided phases are draft scope",
         "Never claim that a plan exists unless the plan tool succeeded",
-        "When Plan Mode is active and cooperation mode is enabled",
+        "When Plan Mode is active and the tool approval gate is enabled",
         "After creating a plan, do not call finish immediately.",
     )
     assert all(prompt.index(rule) < action_strategy_index for rule in policy_rules)

@@ -90,6 +90,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "providerProfiles": {},
     "shellCommandPrefix": None,
     "tools": {"maxSteps": 100, "timeoutSec": 30, "approval": False, "approvalTools": ["bash", "write", "edit", "plan", "apply_patch"]},
+    # Independent autonomy axis: whether the agent may work without asking a
+    # human question.  It is never derived from tools.approval at runtime; the
+    # only derivation is the read-time compatibility rule below for settings
+    # written before this key existed.
+    "agent": {"autonomous": True},
     "bash": {"showOutput": False},
     "webConnect": {
         "timeoutSec": 15,
@@ -141,6 +146,10 @@ class SettingsManager:
         self._errors: list[dict[str, Any]] = []
         self._in_memory = in_memory
         self._initial = deepcopy(initial or {}) if in_memory else None
+        # True when a caller (typically a runtime override) explicitly set the
+        # key after construction.  A real manager still treats its global file
+        # layer as the raw source.
+        self._agent_autonomous_override: bool | None = None
         # Guard: refuse to overwrite a known-malformed global settings file.
         self._global_is_locked: bool = False
         # Project settings use the same protection when they are the selected
@@ -752,6 +761,76 @@ class SettingsManager:
                 else:
                     self._global["tools"] = previous
                 raise
+
+    def get_agent_settings(self) -> dict[str, Any]:
+        settings = self.merged().get("agent", {})
+        return settings if isinstance(settings, dict) else {}
+
+    def has_explicit_agent_autonomous(self) -> bool:
+        """Whether a settings layer explicitly pins ``agent.autonomous``.
+
+        The check must look at raw layers, never at merged defaults: the
+        compatibility rule is only allowed to derive autonomy when the user
+        did not express a preference.
+
+        In-memory managers deep-merge ``DEFAULT_SETTINGS`` into their stored
+        global layer, so their raw source is the ``initial`` mapping instead.
+        A real manager keeps file layers unmerged.
+        """
+        layers = (self._project, self._initial if self._in_memory else self._global)
+        for layer in layers:
+            if not isinstance(layer, dict):
+                continue
+            agent = layer.get("agent")
+            if isinstance(agent, dict) and "autonomous" in agent:
+                return True
+        return self._agent_autonomous_override is not None
+
+    def get_agent_autonomous(self) -> bool:
+        """Effective autonomy, with read-time compatibility for old configs.
+
+        An explicit ``agent.autonomous`` always wins.  Otherwise an enabled
+        ``tools.approval`` implies the historical cooperation behaviour
+        (autonomy off); without it, the new default is autonomous work.  This
+        never writes to disk.
+        """
+        if self.has_explicit_agent_autonomous():
+            if self._agent_autonomous_override is not None:
+                return self._agent_autonomous_override
+            return bool(self.get_agent_settings().get("autonomous", True))
+        return not self.get_tool_approval()
+
+    def set_agent_autonomous(self, enabled: bool, persist: bool = True) -> None:
+        """Persist ``agent.autonomous`` without touching the approval axis.
+
+        Project precedence mirrors ``subagents.enabled``: an existing project
+        value stays the selected scope; otherwise the global file is used.
+        """
+        project_agent = self._project.get("agent")
+        target = self._project if isinstance(project_agent, dict) and "autonomous" in project_agent else self._global
+        if persist and target is self._global:
+            self._require_writable_global()
+        if persist and target is self._project and self._project_is_locked:
+            raise RuntimeError(
+                "project settings file is malformed or not a JSON object; "
+                "repair it before the agent can persist config"
+            )
+        previous = target.get("agent")
+        agent = dict(previous) if isinstance(previous, dict) else {}
+        agent["autonomous"] = bool(enabled)
+        target["agent"] = agent
+        # Remember the explicit choice even when this is a non-persisted
+        # per-run override or an in-memory manager whose raw mapping is
+        # intentionally immutable.
+        self._agent_autonomous_override = bool(enabled)
+        # ``_initial`` is only a load-time source for in-memory managers.  All
+        # reads and writes go through the merged layer, so mutating the raw
+        # mapping would create a second, stale source of truth.
+        if persist:
+            if target is self._project:
+                self._save_project()
+            else:
+                self._save_global()
 
     def get_subagents_max_concurrent(self) -> int:
         return int(self.merged().get("subagents", {}).get("maxConcurrent", 2))

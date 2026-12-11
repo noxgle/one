@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from collections import deque
 from typing import Any
 
 from one.core.provider_login import _redact_credentials, validate_and_fetch
@@ -36,15 +37,115 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
     async def rebind() -> None:
         nonlocal session
         session = runtime_host.session
+        # A session switch invalidates every pending approval id/epoch.
+        _rebind_approval_channel()
 
         def on_event(event: dict[str, Any]) -> None:
             output(event)
 
         session.subscribe(on_event)
 
-    await rebind()
     prompt_tasks: set[asyncio.Task[None]] = set()
     wait_tasks: set[asyncio.Task[None]] = set()
+    # Approval channel state.  RPC has its own correlated request/response
+    # protocol; it must not reuse ask_user or inject wakeup messages.  Requests
+    # are queued FIFO: concurrent gated calls (main + children) each get one
+    # correlated id and are answered one at a time.
+    approval_counter = 0
+    approval_queue: deque[dict[str, Any]] = deque()
+    approval_active: dict[str, Any] | None = None
+    rpc_epoch = 1
+
+    def _install_approval_channel() -> None:
+        """Attach the RPC transport/closer to the current session."""
+        session.pending_approval_closer = _close_approvals
+        _bind_approval_channel()
+
+    def _bind_approval_channel() -> None:
+        """Bind the RPC approval callback only while the approval axis is on."""
+        bind = getattr(session, "bind_approval_callback", None)
+        if not callable(bind):
+            return
+        enabled = bool(getattr(session, "tool_approval_enabled", False))
+        bind(rpc_approval_callback if enabled else None)
+
+    async def rpc_approval_callback(tool_name: str, args: dict[str, Any]) -> tuple[bool, str]:
+        nonlocal approval_counter
+        approval_counter += 1
+        approval_id = f"rpc-{approval_counter}"
+        future: asyncio.Future[tuple[bool, str]] = asyncio.get_running_loop().create_future()
+        try:
+            from one.core.subagent_monitor import SubagentMonitor
+
+            display_args = SubagentMonitor.display_tool_args(args)
+        except Exception:
+            display_args = ""
+        pending = {"id": approval_id, "tool": tool_name, "future": future, "displayArgs": display_args}
+        approval_queue.append(pending)
+        _publish_next_approval()
+        try:
+            return await future
+        finally:
+            # A closer may resolve the future while the queue already moved on.
+            try:
+                approval_queue.remove(pending)
+            except ValueError:
+                pass
+
+    def _publish_next_approval() -> None:
+        nonlocal approval_active
+        if approval_active is not None or not approval_queue:
+            return
+        approval_active = approval_queue.popleft()
+        pending = approval_active
+        output(
+            {
+                "type": "tool_approval_request",
+                "approvalId": pending["id"],
+                "tool": pending["tool"],
+                "origin": "main",
+                "displayArgs": pending.get("displayArgs", ""),
+                "epoch": rpc_epoch,
+            }
+        )
+
+    def _close_approvals(reason: str) -> None:
+        """Reject active and queued approvals; used on disable/session change."""
+        nonlocal approval_active
+        pending = list(approval_queue)
+        if approval_active is not None:
+            pending.append(approval_active)
+        approval_queue.clear()
+        approval_active = None
+        for item in pending:
+            future = item.get("future")
+            if future is not None and not future.done():
+                future.set_result((False, reason))
+
+    def _rebind_approval_channel() -> None:
+        """Drop stale approvals and attach the transport to the new session."""
+        nonlocal rpc_epoch
+        _close_approvals("Session changed")
+        rpc_epoch += 1
+        _install_approval_channel()
+
+    # Initial binding happens after the helpers exist; ``rebind`` is also used
+    # by every session-switch command below.
+    await rebind()
+
+    async def resolve_approval(
+        approval_id: str, approved: bool, reason: str, epoch: int
+    ) -> dict[str, Any]:
+        nonlocal approval_active
+        if epoch != rpc_epoch or approval_active is None or approval_id != approval_active.get("id"):
+            raise ValueError("stale or invalid approval response")
+        future = approval_active.get("future")
+        if future is None or future.done():
+            raise ValueError("stale or invalid approval response")
+        approval_active = None
+        future.set_result((bool(approved), "" if approved else (reason.strip() or "Rejected by user")))
+        _publish_next_approval()
+        return {"accepted": True}
 
     async def run_prompt(request_id: str | None, message: str, options: dict[str, Any], images: list[dict[str, Any]] | None) -> None:
         """Run an accepted prompt and consume failures from its detached task."""
@@ -465,14 +566,112 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                         cid,
                         ctype,
                         {
-                            "enabled": session.settings_manager.get_tool_approval(),
+                            # Report the effective axis, which may include a
+                            # per-run CLI override that is not persisted.
+                            "enabled": bool(
+                                getattr(
+                                    session,
+                                    "tool_approval_enabled",
+                                    session.settings_manager.get_tool_approval(),
+                                )
+                            ),
                             "tools": session.settings_manager.get_tool_approval_tools(),
+                            "agentAutonomous": bool(
+                                getattr(
+                                    session,
+                                    "agent_autonomous",
+                                    getattr(session.settings_manager, "get_agent_autonomous", lambda: True)(),
+                                )
+                            ),
+                        },
+                    )
+                )
+            elif ctype in {"set_tool_approval", "set_agent_autonomy"}:
+                enabled = cmd.get("enabled")
+                if type(enabled) is not bool:
+                    output(error(cid, ctype, "enabled must be true or false"))
+                    continue
+                try:
+                    if ctype == "set_tool_approval":
+                        session.settings_manager.set_tool_approval(enabled)
+                        session.set_tool_approval_enabled(enabled)
+                        _bind_approval_channel()
+                    else:
+                        session.settings_manager.set_agent_autonomous(enabled)
+                        session.set_agent_autonomous(enabled)
+                except Exception as e:  # noqa: BLE001 - surface actionable RPC errors
+                    output(error(cid, ctype, str(e)))
+                else:
+                    output(success(cid, ctype, {"enabled": enabled}))
+            elif ctype == "get_agent_autonomy":
+                getter = getattr(session, "agent_autonomous", None)
+                if getter is None:
+                    settings_getter = getattr(session.settings_manager, "get_agent_autonomous", None)
+                    getter = settings_getter() if callable(settings_getter) else True
+                output(success(cid, ctype, {"enabled": bool(getter)}))
+            elif ctype == "approval_resolve":
+                approval_id = cmd.get("approvalId", cmd.get("approval_id", ""))
+                approved = cmd.get("approved")
+                reason = cmd.get("reason", "")
+                epoch = cmd.get("epoch")
+                if not isinstance(approval_id, str) or not approval_id or type(approved) is not bool:
+                    output(error(cid, ctype, "approvalId and a boolean approved are required"))
+                    continue
+                if type(epoch) is not int or not isinstance(reason, str):
+                    output(error(cid, ctype, "epoch (integer) and reason (string) are required"))
+                    continue
+                try:
+                    result = await resolve_approval(approval_id, approved, reason, epoch)
+                except ValueError as e:
+                    output(error(cid, ctype, str(e)))
+                else:
+                    output(success(cid, ctype, {"accepted": bool(result.get("accepted", True))}))
+            elif ctype == "get_pending_approvals":
+                active = approval_active
+                output(
+                    success(
+                        cid,
+                        ctype,
+                        {
+                            "approvals": (
+                                [{
+                                    "approvalId": str(active.get("id", "")),
+                                    "tool": str(active.get("tool", "")),
+                                    "origin": "main",
+                                    "epoch": rpc_epoch,
+                                }]
+                                if isinstance(active, dict)
+                                else []
+                            )
                         },
                     )
                 )
             elif ctype == "answer_question":
                 try:
-                    session.answer_question(cmd.get("questionId", cmd.get("id", "")), cmd.get("answer", ""))
+                    # Structured form answers may be a dict; legacy clients
+                    # still send a plain string and remain supported. A legacy
+                    # client that sends text for a multi-question form is
+                    # rejected with a clear error instead of losing answers.
+                    question_id = cmd.get("questionId", cmd.get("id", ""))
+                    answer = cmd.get("answer", "")
+                    if cmd.get("answers") is not None or cmd.get("additional_text") is not None:
+                        answer = {
+                            "answers": cmd.get("answers") or [],
+                            "additional_text": str(cmd.get("additional_text") or ""),
+                            **({"cancelled": True, "reason": str(cmd.get("reason") or "cancelled")}
+                               if cmd.get("cancelled") is True else {}),
+                        }
+                    else:
+                        pending = next(
+                            (item for item in session.get_pending_questions() if item.get("id") == question_id),
+                            None,
+                        )
+                        if pending is not None and pending.get("questions"):
+                            raise ValueError(
+                                "this question is a multi-question form; send structured 'answers' "
+                                f"(schemaVersion {pending.get('schemaVersion', 1)}) instead of plain text"
+                            )
+                    session.answer_question(question_id, answer)
                 except ValueError as e:
                     output(error(cid, ctype, str(e)))
                 else:
@@ -565,7 +764,7 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                             "baseDir": result["baseDir"],
                             "trustWarning": (
                                 "Skill instructions are loaded as user input. "
-                                "Review the skill before granting cooperation approval for file operations."
+                                "Review the skill before granting tool approval for file operations."
                             ),
                         }
                         # Forward skill metadata when available.

@@ -21,12 +21,27 @@ startup banner and instead prints exactly:
 
 The task command can cooperate with a human without an interactive UI:
 
-- `--cooperation` prompts on stdin before mutating tools; EOF rejects.
-- `--answer-file PATH` writes an `ask_user` question to the file and polls until
-  its content changes to an answer. Without it, questions receive a deterministic
-  “proceed with best judgment” answer.
+- `--cooperation` is the legacy alias for `--confirm-tools --no-autonomous`:
+  approval on, questions allowed. Approval prompts on stdin; EOF rejects.
+- `--confirm-tools` / `--no-confirm-tools` and `--autonomous` /
+  `--no-autonomous` control each axis for this run only.
+- `--answer-file PATH` is the question channel. It does not enable approval.
+  The question document is `{"kind":"question","id":"…","schemaVersion":2,
+  "questions":[{"id":"…","question":"…","options":[{"id":"…","label":"…"}×3],
+  "recommended_option":"…","recommendation_reason":"…"}],
+  "additional_text_allowed":true}`; a legacy open question keeps
+  `{"kind":"question","id":"…","question":"…"}`.
+  Answer with `{"answers":[{"questionId":"…","selected_option":"…"}],
+  "additional_text":"…"}`, using `"selected_option":"custom"` plus
+  `"answer_text"` for a written answer; a plain string still answers an open
+  question. `"cancelled":true` releases the form with the recommendations.
+  Without the file, forms are released with their recommendations and open
+  questions receive a deterministic “proceed with best judgment” answer;
+  `--no-autonomous` without `--answer-file` is a usage error.
 - `--steer-file PATH` polls for text, submits non-empty contents as steering,
   then clears the file. These channels are text-only.
+- With `--json`, approval prompts go to stderr so stdout remains the result
+  document.
 
 Exit status is `0` only when the agent finishes with `goalSuccess`; `1` means a
 failed, unfinished, aborted, or resumed-without-task result; `2` is usage or

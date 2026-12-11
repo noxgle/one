@@ -47,7 +47,7 @@ stopped; inspect external state before retrying a potentially destructive task.
 
 ## How do I avoid accidental changes?
 
-Say explicitly that the task is read-only, keep cooperation enabled, and review
+Say explicitly that the task is read-only, keep tool approval enabled, and review
 every approval. You can disable all built-in tools with `--no-tools` for a
 text-only run. For an untrusted repository use:
 

@@ -169,8 +169,8 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
     if event_type == "status_invalidated":
         return result
 
-    if event_type == "tui_approval_request":
-        result.update(_fields(event, ("approvalId", "tool", "origin", "reason", "displayArgs")))
+    if event_type in {"tui_approval_request", "tool_approval_request"}:
+        result.update(_fields(event, ("approvalId", "tool", "origin", "reason", "displayArgs", "epoch")))
         return result
 
     if event_type in {"extension_ui_request", "extension_ui_response"}:
@@ -223,15 +223,66 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
     )
     known_lifecycle = {
         "agent_start", "agent_end", "turn_start", "turn_end", "ask_user", "ask_user_answered",
-        "ask_user_released", "tool_approval_rejected", "tool_call_error", "tool_call_parse_failed",
+        "ask_user_released", "tool_approval_rejected", "tool_approval_request", "tool_call_error", "tool_call_parse_failed",
         "subagent_start", "subagent_end", "warning", "error", "budget_exceeded", "compaction_start",
         "compaction_end", "compaction_progress", "auto_retry_start", "auto_retry_end", "tool_call_nudge_start", "tool_call_nudge_end",
-        "tool_response_repair_start", "tool_response_repair_end", "cooperation_changed", "temperature_change",
+        "tool_response_repair_start", "tool_response_repair_end", "cooperation_changed",
+        "tool_approval_changed", "agent_autonomy_changed", "temperature_change",
         "sampling_change",
         "provider_request_start", "provider_request_end",
     }
     if event_type in known_lifecycle:
         result.update(_fields(event, _IDENTITY_FIELDS + lifecycle_fields))
+        if event_type == "ask_user":
+            # The structured form is the only nested payload the detached UI
+            # needs.  Project it explicitly and bound every field; never forward
+            # the raw event object.
+            raw_questions = event.get("questions")
+            if isinstance(raw_questions, list):
+                projected_questions: list[dict[str, Any]] = []
+                for item in raw_questions[:8]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    question: dict[str, Any] = {}
+                    for name in (
+                        "id",
+                        "question",
+                        "recommendation",
+                        "recommended_option",
+                        "recommendation_reason",
+                    ):
+                        value = item.get(name)
+                        if isinstance(value, str):
+                            question[name] = _display_text(value) if name != "id" else _bounded_text(value, 256)
+                    options = item.get("options")
+                    if isinstance(options, list):
+                        projected_options: list[dict[str, str]] = []
+                        for option in options[:3]:
+                            if not isinstance(option, Mapping):
+                                continue
+                            projected_option: dict[str, str] = {}
+                            for name in ("id", "label"):
+                                value = option.get(name)
+                                if isinstance(value, str):
+                                    projected_option[name] = (
+                                        _bounded_text(value, 256) if name == "id" else _display_text(value)
+                                    )
+                            if projected_option:
+                                projected_options.append(projected_option)
+                        if projected_options:
+                            question["options"] = projected_options
+                    if question:
+                        projected_questions.append(question)
+                if projected_questions:
+                    result["questions"] = projected_questions
+            # The version describes the request, not the presence of a form:
+            # an open question is still schemaVersion 1.
+            if isinstance(event.get("schemaVersion"), int):
+                result["schemaVersion"] = event["schemaVersion"]
+            if isinstance(event.get("legacy"), bool):
+                result["legacy"] = event["legacy"]
+            if isinstance(event.get("epoch"), int):
+                result["epoch"] = event["epoch"]
         if event_type == "tool_call_parse_failed":
             # Safe parser diagnostics only: never forward candidate text/args.
             result.update(_fields(event, ("source", "category", "reason", "tool", "toolCallId")))

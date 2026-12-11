@@ -134,6 +134,9 @@ See [configuration and security](../guides/configuration-security.md).
       "apply_patch"
     ]
   },
+  "agent": {
+    "autonomous": true
+  },
   "bash": {
     "showOutput": false
   },

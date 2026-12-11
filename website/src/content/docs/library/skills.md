@@ -158,7 +158,7 @@ Skills are loaded as **user input** — not as system instructions. This means:
 
 ### Cooperation
 
-In cooperation mode, the agent must ask for approval before:
+When tool approval is enabled, the agent must ask for approval before:
 
 - Writing/editing files (as specified by the skill)
 - Running destructive bash commands

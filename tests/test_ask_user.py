@@ -160,7 +160,7 @@ async def test_cooperative_text_prompt_resumes_with_safe_read_after_answer(tmp_p
     agent.answer_question(question_id, "chosen.txt")
     await task
 
-    assert "Cooperation is ON. The ask_user tool is active." in provider.requests[0][0]["content"]
+    assert "Agent autonomy is OFF, so you may ask the human to decide." in provider.requests[0][0]["content"]
     assert any("confirmed" in message.get("content", "") for message in agent.messages if message["role"] == "toolResult")
     assert agent.get_last_finish_result()["goalSuccess"] is True
 
@@ -233,7 +233,7 @@ async def test_ask_user_off_returns_deterministic_result_without_event_or_wait(t
     result = await asyncio.wait_for(agent._run_tool_call("ask_user", {"question": "stale context?"}), timeout=0.1)
 
     assert result["ok"] is True
-    assert result["result"] == "Cooperation is disabled; proceed with best judgment without asking the user."
+    assert result["result"] == "Agent autonomy is enabled, so ask_user is unavailable; proceed with best judgment using safe, reasonable defaults and never guess credentials or authorization."
     assert agent.get_pending_questions() == []
     assert not [event for event in events if event["type"] == "ask_user"]
 
@@ -269,7 +269,7 @@ def test_default_prompt_has_mode_aware_cooperation_guidance(tmp_path: Path) -> N
 
     off_prompt = agent._build_runtime_system_prompt()
     assert "Autonomous mode: do not ask the user." not in off_prompt
-    assert "Cooperation is OFF. ask_user is unavailable" in off_prompt
+    assert "Agent autonomy is ON, so ask_user is unavailable" in off_prompt
     assert "- ask_user " not in off_prompt
 
     async def approve(_tool: str, _args: dict[str, Any]) -> tuple[bool, str]:
@@ -277,8 +277,9 @@ def test_default_prompt_has_mode_aware_cooperation_guidance(tmp_path: Path) -> N
 
     agent.approval_callback = approve
     on_prompt = agent._build_runtime_system_prompt()
-    assert "Cooperation is ON. The ask_user tool is active." in on_prompt
-    assert "- ask_user {question, timeoutSec?}" in on_prompt
+    assert "Agent autonomy is OFF, so you may ask the human to decide." in on_prompt
+    assert "- ask_user " in on_prompt
+    assert "questions:[{id, question, options:[{id,label}]x3, recommended_option" in on_prompt
     assert '"tool":"ask_user"' in on_prompt
     assert "Never put a request for missing information in finish.summary" in on_prompt
 
@@ -304,7 +305,7 @@ def test_cooperation_prompt_handles_tools_excluding_ask_user_and_custom_loader(t
     agent.approval_callback = approve
     prompt = agent._build_runtime_system_prompt()
     assert "CUSTOM SYSTEM PROMPT" in prompt
-    assert "Cooperation is ON, but ask_user is unavailable" in prompt
+    assert "Agent autonomy is OFF, but ask_user is unavailable" in prompt
     assert "Do not call a nonexistent human-question tool." in prompt
 
     active_agent = AgentSession(
@@ -314,7 +315,7 @@ def test_cooperation_prompt_handles_tools_excluding_ask_user_and_custom_loader(t
     active_agent.approval_callback = approve
     active_prompt = active_agent._build_runtime_system_prompt()
     assert "CUSTOM SYSTEM PROMPT" in active_prompt
-    assert "Cooperation is ON. The ask_user tool is active." in active_prompt
+    assert "Agent autonomy is OFF, so you may ask the human to decide." in active_prompt
 
 
 @pytest.mark.asyncio
@@ -331,7 +332,7 @@ async def test_disabling_cooperation_releases_pending_question(tmp_path: Path):
     result = await task
 
     assert released.is_set()
-    assert result["output"] == "Cooperation is disabled; proceed with best judgment without asking the user."
+    assert result["output"] == "Agent autonomy is enabled, so ask_user is unavailable; proceed with best judgment using safe, reasonable defaults and never guess credentials or authorization."
     assert agent.get_pending_questions() == []
 
 
@@ -349,7 +350,7 @@ async def test_answer_question_ignores_released_or_duplicate_answers(tmp_path: P
     agent.answer_question(question_id, "late answer")
     result = await task
 
-    assert result["output"] == "Cooperation is disabled; proceed with best judgment without asking the user."
+    assert result["output"] == "Agent autonomy is enabled, so ask_user is unavailable; proceed with best judgment using safe, reasonable defaults and never guess credentials or authorization."
     assert not [event for event in events if event["type"] == "ask_user_answered"]
 
     async def approve(_tool: str, _args: dict[str, Any]) -> tuple[bool, str]:
@@ -410,7 +411,9 @@ async def test_get_pending_questions(tmp_path: Path):
     prompt_task = asyncio.create_task(agent.prompt("go"))
     await question_event.wait()
 
-    assert agent.get_pending_questions() == [{"id": qid, "question": "which dir?"}]
+    assert agent.get_pending_questions() == [
+        {"id": qid, "question": "which dir?", "legacy": True, "schemaVersion": 1, "questions": []}
+    ]
 
     agent.answer_question(qid, "the answer")
     await prompt_task
@@ -450,3 +453,380 @@ async def test_ask_user_abort_cancels_wait(tmp_path: Path):
     ask_user_end = [e for e in events if e.get("type") == "tool_call_end" and e.get("tool") == "ask_user"]
     assert len(ask_user_end) >= 1
     assert ask_user_end[-1].get("aborted") is True
+
+
+@pytest.mark.asyncio
+async def test_ask_user_structured_questions_validation_and_answer(tmp_path: Path):
+    """1-5 closed questions, runtime IDs, one structured tool result."""
+    payload = {
+        "tool": "ask_user",
+        "args": {
+            "questions": [
+                {"question": "Keep the structure?", "recommendation": "yes", "recommendation_reason": "Used elsewhere."},
+                {"question": "Add integration tests?", "recommendation": "yes", "recommendation_reason": "Touches modes."},
+            ]
+        },
+    }
+    finish_json = json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}})
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=True)
+    agent.providers = {"openai": _Provider([json.dumps(payload), finish_json])}
+
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+    question_event = asyncio.Event()
+    qid_holder: dict[str, str] = {}
+
+    def on_event(event: dict[str, Any]) -> None:
+        if event.get("type") == "ask_user":
+            qid_holder["id"] = event["id"]
+            question_event.set()
+
+    agent.subscribe(on_event)
+    task = asyncio.create_task(agent.prompt("go"))
+    await question_event.wait()
+
+    event = next(e for e in events if e.get("type") == "ask_user")
+    assert event["legacy"] is False
+    assert event["schemaVersion"] == 1
+    # v1 questions are adapted to two synthetic options and a runtime id.
+    assert [q["id"] for q in event["questions"]] == [f"{qid_holder['id']}-1", f"{qid_holder['id']}-2"]
+    assert [[o["id"] for o in q["options"]] for q in event["questions"]] == [["yes", "no"], ["yes", "no"]]
+    assert [q["recommended_option"] for q in event["questions"]] == ["yes", "yes"]
+    pending = agent.get_pending_questions()[0]
+    assert [q["recommendation"] for q in pending["questions"]] == ["yes", "yes"]
+
+    structured = {
+        "answers": [
+            {"questionId": f"{qid_holder['id']}-1", "selected_option": "yes"},
+            {"questionId": f"{qid_holder['id']}-2", "selected_option": "no"},
+        ],
+        "additional_text": "Tests later.",
+    }
+    agent.answer_question(qid_holder["id"], structured)
+    await task
+
+    tool_results = [m for m in agent.messages if m.get("role") == "toolResult"]
+    content = json.loads(next(m for m in tool_results if json.loads(m["content"]).get("tool") == "ask_user")["content"])
+    result = json.loads(content["result"])
+    assert result["additional_text"] == "Tests later."
+    assert [a["selected_option"] for a in result["answers"]] == ["yes", "no"]
+    assert [a["recommended_option"] for a in result["answers"]] == ["yes", "yes"]
+    assert result["answers"][0]["selected_label"] == "Yes"
+    assert all(a["answer_text"] is None for a in result["answers"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,message",
+    [
+        ({"questions": []}, "non-empty list"),
+        ({"questions": [{"question": "a", "recommendation": "maybe", "recommendation_reason": "x"}]}, "yes or no"),
+        ({"questions": [{"question": "a", "recommendation": "yes"}]}, "recommendation_reason"),
+        ({"questions": [{"question": f"q{i}", "recommendation": "yes", "recommendation_reason": "x"} for i in range(9)]}, "at most 8"),
+    ],
+)
+async def test_ask_user_structured_validation_errors(tmp_path: Path, args: dict[str, Any], message: str):
+    from one.core.agent_session import _AbortSignal  # noqa: F401 - imported for parity/documentation
+
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    with pytest.raises(RuntimeError, match=message):
+        await agent._ask_user(args)
+
+
+V2_QUESTIONS = [
+    {
+        "id": "compatibility",
+        "question": "How should compatibility be kept?",
+        "options": [
+            {"id": "full", "label": "Keep full compatibility"},
+            {"id": "migration", "label": "Keep compatibility through a migration window"},
+            {"id": "remove", "label": "Remove the old configuration in this version"},
+        ],
+        "recommended_option": "migration",
+        "recommendation_reason": "A migration window avoids a sudden behaviour change.",
+    },
+    {
+        "id": "scope",
+        "question": "Where should the new setting live?",
+        "options": [
+            {"id": "global", "label": "Global settings.json"},
+            {"id": "project", "label": "Project .one/settings.json"},
+            {"id": "both", "label": "Both scopes"},
+        ],
+        "recommended_option": "global",
+        "recommendation_reason": "Global keeps behaviour consistent across projects.",
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_ask_user_v2_options_are_preserved_in_event_and_pending(tmp_path: Path):
+    """v2 questions keep model-owned ids, three options and the recommendation."""
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=True)
+    agent.set_agent_autonomous(False)
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    assert len(agent.get_pending_questions()) == 1
+    request_id = agent.get_pending_questions()[0]["id"]
+    event = next(e for e in events if e.get("type") == "ask_user")
+    assert event["schemaVersion"] == 2
+    assert [q["id"] for q in event["questions"]] == ["compatibility", "scope"]
+    assert [len(q["options"]) for q in event["questions"]] == [3, 3]
+    assert event["questions"][0]["options"][1] == {
+        "id": "migration",
+        "label": "Keep compatibility through a migration window",
+    }
+    assert [q["recommended_option"] for q in event["questions"]] == ["migration", "global"]
+
+    agent.answer_question(
+        request_id,
+        {
+            "answers": [
+                {"questionId": "compatibility", "selected_option": "migration"},
+                {"questionId": "scope", "selected_option": "custom", "answer_text": "Global, then project."},
+            ],
+            "additional_text": "Migrate existing files.",
+        },
+    )
+    result = await task
+    payload = json.loads(result["output"])
+    assert payload["additional_text"] == "Migrate existing files."
+    assert [a["selected_option"] for a in payload["answers"]] == ["migration", "custom"]
+    assert payload["answers"][1]["answer_text"] == "Global, then project."
+    assert [a["recommended_option"] for a in payload["answers"]] == ["migration", "global"]
+    assert payload["answers"][0]["selected_label"] == "Keep compatibility through a migration window"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args,message",
+    [
+        (
+            {"questions": [{"id": "q", "question": "a", "options": V2_QUESTIONS[0]["options"][:2],
+                           "recommended_option": "full", "recommendation_reason": "x"}]},
+            "exactly 3 options",
+        ),
+        (
+            {"questions": [{"id": "q", "question": "a",
+                           "options": V2_QUESTIONS[0]["options"] + [{"id": "full", "label": "Keep full compatibility"}],
+                           "recommended_option": "full", "recommendation_reason": "x"}]},
+            "exactly 3 options",
+        ),
+        (
+            {"questions": [{"id": "q", "question": "a",
+                           "options": [{"id": "a", "label": "A"}, {"id": "a", "label": "B"}, {"id": "c", "label": "C"}],
+                           "recommended_option": "a", "recommendation_reason": "x"}]},
+            "duplicate option id",
+        ),
+        (
+            {"questions": [{"id": "q", "question": "a",
+                           "options": [{"id": "a", "label": "Same"}, {"id": "b", "label": "Same"}, {"id": "c", "label": "C"}],
+                           "recommended_option": "a", "recommendation_reason": "x"}]},
+            "duplicate option label",
+        ),
+        (
+            {"questions": [{"id": "q", "question": "a",
+                           "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"}],
+                           "recommended_option": "zzz", "recommendation_reason": "x"}]},
+            "must reference one of its options",
+        ),
+        (
+            {"questions": [{"id": "q", "question": "a",
+                           "options": [{"id": "a", "label": "A"}, {"id": "b", "label": ""}, {"id": "c", "label": "C"}],
+                           "recommended_option": "a", "recommendation_reason": "x"}]},
+            "requires non-empty 'label'",
+        ),
+        (
+            {"questions": [{"question": "a", "options": V2_QUESTIONS[0]["options"],
+                           "recommended_option": "full", "recommendation_reason": "x"}]},
+            "requires a non-empty 'id'",
+        ),
+        (
+            {"questions": [dict(V2_QUESTIONS[0]), dict(V2_QUESTIONS[0])]},
+            "must not repeat the same text",
+        ),
+        (
+            {"questions": [dict(V2_QUESTIONS[0]), {**V2_QUESTIONS[1], "id": "compatibility"}]},
+            "duplicate id",
+        ),
+        (
+            {"questions": [V2_QUESTIONS[0], {"question": "b", "recommendation": "yes", "recommendation_reason": "x"}]},
+            "must not mix",
+        ),
+    ],
+)
+async def test_ask_user_v2_validation_errors(tmp_path: Path, args: dict[str, Any], message: str):
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    with pytest.raises(RuntimeError, match=message):
+        await agent._ask_user(args)
+
+
+@pytest.mark.asyncio
+async def test_ask_user_v2_rejects_incomplete_or_stale_answers(tmp_path: Path):
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = agent.get_pending_questions()[0]["id"]
+
+    with pytest.raises(ValueError, match="exactly 2 question"):
+        agent.answer_question(request_id, {"answers": [{"questionId": "compatibility", "selected_option": "full"}]})
+    with pytest.raises(ValueError, match="missing answer for question 'scope'"):
+        agent.answer_question(
+            request_id,
+            {"answers": [{"questionId": "compatibility", "selected_option": "full"},
+                         {"questionId": "other", "selected_option": "full"}]},
+        )
+    with pytest.raises(ValueError, match="not one of its options"):
+        agent.answer_question(
+            request_id,
+            {"answers": [{"questionId": "compatibility", "selected_option": "nope"},
+                         {"questionId": "scope", "selected_option": "global"}]},
+        )
+    with pytest.raises(ValueError, match="requires 'answer_text'"):
+        agent.answer_question(
+            request_id,
+            {"answers": [{"questionId": "compatibility", "selected_option": "custom"},
+                         {"questionId": "scope", "selected_option": "global"}]},
+        )
+    with pytest.raises(ValueError, match="must not carry 'answer_text'"):
+        agent.answer_question(
+            request_id,
+            {"answers": [{"questionId": "compatibility", "selected_option": "full", "answer_text": "why"},
+                         {"questionId": "scope", "selected_option": "global"}]},
+        )
+    # A rejected answer must not release the pending question.
+    assert agent.get_pending_questions()
+    agent.answer_question(
+        request_id,
+        {"answers": [{"questionId": "compatibility", "selected_option": "full"},
+                     {"questionId": "scope", "selected_option": "project"}]},
+    )
+    result = await task
+    assert json.loads(result["output"])["answers"][0]["selected_label"] == "Keep full compatibility"
+
+
+@pytest.mark.asyncio
+async def test_ask_user_v2_accepts_four_to_eight_questions(tmp_path: Path):
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    questions = [
+        {
+            "id": f"q{i}",
+            "question": f"Decision {i}?",
+            "options": [{"id": "a", "label": "A"}, {"id": "b", "label": "B"}, {"id": "c", "label": "C"}],
+            "recommended_option": "a",
+            "recommendation_reason": "A is simplest.",
+        }
+        for i in range(8)
+    ]
+    task = asyncio.create_task(agent._ask_user({"questions": questions}))
+    await asyncio.sleep(0)
+    request_id = agent.get_pending_questions()[0]["id"]
+    agent.answer_question(
+        request_id,
+        {"answers": [{"questionId": f"q{i}", "selected_option": "a"} for i in range(8)]},
+    )
+    result = await task
+    assert len(json.loads(result["output"])["answers"]) == 8
+
+
+@pytest.mark.asyncio
+async def test_ask_user_release_uses_a_valid_structured_payload(tmp_path: Path):
+    """Enabling autonomy mid-form must not produce an unparseable tool result."""
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=True)
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    agent.set_agent_autonomous(True)
+    result = await task
+    payload = json.loads(result["output"])
+    assert payload["cancelled"] is True
+    assert [a["selected_option"] for a in payload["answers"]] == ["migration", "global"]
+    assert all(a["answer_text"] is None for a in payload["answers"])
+
+
+@pytest.mark.asyncio
+async def test_ask_user_rejects_plain_text_for_a_form(tmp_path: Path):
+    """A bare string cannot answer a multi-question form (no correlation)."""
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = agent.get_pending_questions()[0]["id"]
+    with pytest.raises(ValueError, match="multi-question form"):
+        agent.answer_question(request_id, "yes")
+    # The rejected answer must not release the question.
+    assert agent.get_pending_questions()
+    agent.answer_question(
+        request_id,
+        {"answers": [{"questionId": "compatibility", "selected_option": "full"},
+                     {"questionId": "scope", "selected_option": "global"}]},
+    )
+    await task
+
+
+@pytest.mark.asyncio
+async def test_ask_user_cancel_without_answers_uses_recommendations(tmp_path: Path):
+    """The documented ``cancelled`` payload needs no hand-built answers."""
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = agent.get_pending_questions()[0]["id"]
+    agent.answer_question(request_id, {"cancelled": True, "reason": "client closed"})
+    payload = json.loads((await task)["output"])
+    assert payload["cancelled"] is True
+    assert payload["reason"] == "client closed"
+    assert [a["selected_option"] for a in payload["answers"]] == ["migration", "global"]
+    assert all(a["answer_text"] is None for a in payload["answers"])
+
+
+@pytest.mark.asyncio
+async def test_ask_user_reserves_the_custom_option_id(tmp_path: Path):
+    """``custom`` is runtime-owned; a model option with that id is rejected."""
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    with pytest.raises(RuntimeError, match="reserved for the runtime"):
+        await agent._ask_user(
+            {
+                "questions": [
+                    {
+                        "id": "scope",
+                        "question": "Which?",
+                        "options": [
+                            {"id": "custom", "label": "A"},
+                            {"id": "b", "label": "B"},
+                            {"id": "c", "label": "C"},
+                        ],
+                        "recommended_option": "b",
+                        "recommendation_reason": "x",
+                    }
+                ]
+            }
+        )
+
+
+@pytest.mark.asyncio
+async def test_ask_user_missing_answer_names_the_question(tmp_path: Path):
+    agent = _mk_agent(tmp_path, tools=["ask_user", "finish"], cooperation=False)
+    agent.set_agent_autonomous(False)
+    task = asyncio.create_task(agent._ask_user({"questions": V2_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = agent.get_pending_questions()[0]["id"]
+    with pytest.raises(ValueError, match="missing answer for question 'scope'"):
+        agent.answer_question(
+            request_id,
+            {"answers": [{"questionId": "compatibility", "selected_option": "full"},
+                         {"questionId": "other", "selected_option": "full"}]},
+        )
+    agent.answer_question(
+        request_id,
+        {"answers": [{"questionId": "compatibility", "selected_option": "full"},
+                     {"questionId": "scope", "selected_option": "global"}]},
+    )
+    await task

@@ -453,12 +453,13 @@ try:
     from textual import events
     from textual.app import App, ComposeResult
     from textual.binding import Binding
+    from textual.color import Color
     from textual.containers import Horizontal, Vertical, VerticalScroll
     from textual.content import Content
     from textual.message import Message
     from textual.screen import ModalScreen
     from textual.style import Style as TextualStyle
-    from textual.widgets import Button, Input, OptionList, Select, Static, TextArea
+    from textual.widgets import Button, Input, OptionList, RadioButton, RadioSet, Select, Static, TextArea
     from textual.widgets.option_list import Option
     from textual.widgets.text_area import Edit
 
@@ -656,7 +657,12 @@ def build_sidebar_snapshot(
         "streaming": bool(getattr(session, "is_streaming", False)),
         "compacting": bool(getattr(session, "is_compacting", False)),
         "retry": retry_display,
-        "coop": "on" if getattr(session, "approval_callback", None) is not None else "off",
+        # ``coop`` remains the compatibility alias for approval; the two axes
+        # are reported separately and never derived from callback presence.
+        "coop": "on" if bool(getattr(session, "tool_approval_enabled", False)) else "off",
+        "cooperation": bool(getattr(session, "tool_approval_enabled", False)),
+        "toolApproval": bool(getattr(session, "tool_approval_enabled", False)),
+        "agentAutonomous": bool(getattr(session, "agent_autonomous", True)),
         "contextPercent": float(usage.get("percent") or 0.0),
         "contextTotalPercent": usage.get("contextPercent"),
         "contextWindow": usage.get("contextWindow") if isinstance(usage.get("contextWindow"), int) else None,
@@ -865,7 +871,8 @@ TUI_SHORTCUTS: tuple[tuple[str, str], ...] = (
     ("Ctrl+C", "Abort"),
     ("Ctrl+L", "Clear output"),
     ("Ctrl+Q", "Quit"),
-    ("Ctrl+Z", "Toggle cooperation"),
+    ("Ctrl+Z", "Toggle tool approval"),
+    ("Ctrl+Y", "Toggle agent autonomy"),
     ("Ctrl+S", "Toggle subagents"),
     ("Ctrl+U", "Toggle tool limit"),
     ("Ctrl+O", "Toggle details"),
@@ -1164,6 +1171,33 @@ def _tui_palette_to_textual_theme(palette: TuiPalette) -> Theme:
     )
 
 
+def _relative_luminance(value: Any) -> float:
+    """WCAG relative luminance of a ``Color`` or ``#RRGGBB`` palette string."""
+    color = Color.parse(value) if isinstance(value, str) else value
+
+    def channel(component: int) -> float:
+        v = component / 255
+        return v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * channel(color.r) + 0.7152 * channel(color.g) + 0.0722 * channel(color.b)
+
+
+def _contrast_ratio(first: Any, second: Any) -> float:
+    hi, lo = sorted((_relative_luminance(first), _relative_luminance(second)), reverse=True)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _readable_on(background: str, *candidates: str) -> str:
+    """Return the candidate with the highest contrast against ``background``.
+
+    The palettes are hand-tuned per theme, so the accent that looks right on
+    one panel can be a low-contrast pair on another (Solarized ``user`` on its
+    muted green button). Choosing from the palette's own foregrounds keeps
+    every theme legible instead of hard-coding one accent.
+    """
+    return max(candidates, key=lambda candidate: _contrast_ratio(background, candidate))
+
+
 # Pre-computed Textual Theme objects keyed by one theme name.
 _TEXTUAL_THEME_MAP: dict[str, Theme] = {
     name: _tui_palette_to_textual_theme(palette) for name, palette in BUILTIN_TUI_THEMES.items()
@@ -1245,6 +1279,8 @@ _SLASH_COMMANDS: tuple[str, ...] = (
     "/config",
     "/extui",
     "/cooperation",
+    "/approval",
+    "/autonomous",
     "/subagents",
     "/agents",
     "/details-show",
@@ -2741,6 +2777,31 @@ if TEXTUAL_AVAILABLE:
         #approval_actions { height: auto; margin: 1 0 0 0; }
         #approval_actions Button { margin: 0 1 0 0; }
 
+        #askuser_overlay {
+            display: none;
+            position: absolute;
+            offset: 8% 12%;
+            width: 84%;
+            max-height: 76%;
+            padding: 1 2;
+            layer: above;
+            layout: vertical;
+            overflow-y: auto;
+        }
+        #askuser_overlay.visible { display: block; }
+        #askuser_header { height: auto; }
+        /* The body must own the only flexible row. With height:auto a long
+           form pushed the actions row past the overlay's max-height, clipping
+           the Send answers button down to its top border. */
+        #askuser_body { height: 1fr; min-height: 3; overflow-y: auto; }
+        #askuser_footer { height: auto; margin: 1 0 0 0; }
+        #askuser_actions { height: auto; margin: 1 0 0 0; }
+        #askuser_actions Button { margin: 0 1 0 0; }
+        .askuser_question { height: auto; margin: 0 0 1 0; }
+        .askuser_text { height: 3; margin: 1 0 0 0; }
+        .askuser-choice { height: auto; margin: 0 0 1 0; }
+        .askuser_custom { height: 3; margin: 0 0 1 2; }
+
         #evidence_overlay {
             display: none;
             position: absolute;
@@ -2765,6 +2826,7 @@ if TEXTUAL_AVAILABLE:
             ("ctrl+l", "clear_stream", "Clear"),
             ("ctrl+q", "quit", "Quit"),
             Binding("ctrl+z", "toggle_cooperation", "Toggle approval", priority=True),
+            Binding("ctrl+y", "toggle_autonomy", "Toggle agent autonomy", priority=True),
             Binding("alt+a", "approve_tool", "Approve pending tool", priority=True),
             Binding("alt+r", "reject_tool", "Reject pending tool", priority=True),
             ("ctrl+s", "toggle_subagents", "Toggle subagents"),
@@ -3015,6 +3077,14 @@ if TEXTUAL_AVAILABLE:
                     yield Static("", id="ext_overlay")
                     yield Static("", id="shortcuts_overlay")
                     yield Static("", id="model_overlay")
+                    with Vertical(id="askuser_overlay"):
+                        yield Static("", id="askuser_header")
+                        with VerticalScroll(id="askuser_body"):
+                            pass
+                        yield Static("", id="askuser_footer")
+                        with Horizontal(id="askuser_actions"):
+                            yield Button("Send answers", id="askuser-send", variant="primary")
+                            yield Button("Cancel (Esc)", id="askuser-cancel")
                     with Vertical(id="evidence_overlay"):
                         yield Static("", id="evidence_header")
                         with VerticalScroll(id="evidence_body"):
@@ -3048,16 +3118,19 @@ if TEXTUAL_AVAILABLE:
         def _command_center_actions(self) -> list[CommandAction]:
             if isinstance(self.session, TuiSessionView):
                 sidebar = self.session.snapshot["sidebar"]
-                cooperation = sidebar.get("cooperation", False)
+                tool_approval = sidebar.get("toolApproval", sidebar.get("cooperation", False))
+                agent_autonomous = sidebar.get("agentAutonomous", True)
                 subagents = sidebar.get("subagents", True)
                 details = sidebar.get("bashOutput", True)
             else:
                 settings = self.session.settings_manager
-                cooperation = self.session.approval_callback is not None
+                tool_approval = bool(getattr(self.session, "tool_approval_enabled", False))
+                agent_autonomous = bool(getattr(self.session, "agent_autonomous", True))
                 subagents = settings.get_subagents_enabled()
                 details = settings.get_bash_show_output()
             return command_actions({"streaming": self.session.is_streaming,
-                "cooperation": cooperation, "subagents": subagents, "details": details,
+                "tool_approval": tool_approval, "agent_autonomous": agent_autonomous,
+                "subagents": subagents, "details": details,
                 "subagents_hard_disabled": getattr(self.session, "subagents_hard_disabled", False)})
 
         def _center_current(self, page: str) -> str:
@@ -3103,8 +3176,10 @@ if TEXTUAL_AVAILABLE:
                 self.action_show_model_picker()
             elif action.id == "models":
                 self.action_show_models()
-            elif action.id == "cooperation":
+            elif action.id == "approval":
                 self.action_toggle_cooperation()
+            elif action.id == "autonomous":
+                self.action_toggle_autonomy()
             elif action.id == "subagents":
                 await self._toggle_subagents()
             elif action.id == "details":
@@ -3261,8 +3336,10 @@ if TEXTUAL_AVAILABLE:
             # returns a command; never install a legacy callback on it.
             if not isinstance(self.session, TuiSessionView) and (
                 self.session.approval_callback is None
-                and getattr(self.session.settings_manager, "get_tool_approval", lambda: False)()
+                and bool(getattr(self.session, "tool_approval_enabled", False))
             ):
+                # Bind the transport but never arm the axis here; the session
+                # derives it from settings and the sync setters own changes.
                 self._install_approval_callback(self.session)
 
         def _prepare_session_change(self) -> None:
@@ -6018,6 +6095,10 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
             try:
+                self._style_ask_user_overlay()
+            except Exception:
+                pass
+            try:
                 evidence_overlay = self.query_one("#evidence_overlay", Vertical)
                 evidence_overlay.styles.background = theme.panel_bg
                 evidence_overlay.styles.border = ("heavy", theme.panel_border)
@@ -6152,6 +6233,7 @@ if TEXTUAL_AVAILABLE:
             coop = "ON" if snapshot["coop"] == "on" or self._approval_pending is not None else "OFF"
             if self._approval_pending is not None:
                 coop += " (PENDING)"
+            autonomous = "ON" if snapshot.get("agentAutonomous", True) else "OFF"
             thinking = sanitize_display_text(str(snapshot["thinking"]))
             runtime_status = self._runtime_status(snapshot)
             preset = sanitize_display_text(str(snapshot.get("presetName", snapshot.get("preset", "Default"))))
@@ -6162,7 +6244,8 @@ if TEXTUAL_AVAILABLE:
             prefix = f"v{VERSION} | "
             suffix = (
                 f" | Think: {thinking} | Preset: {preset}{modified} | Temp: {temp_display}"
-                f" | Tool Limit: {tool_limit} | Coop: {coop.lower()} | Status: {runtime_status}"
+                f" | Tool Limit: {tool_limit} | Approval: {coop.lower()} | Autonomy: {autonomous.lower()}"
+                f" | Status: {runtime_status}"
             )
             # Account for main padding, header borders, and header padding.
             # Keep the variable provider/model segment within the available
@@ -6298,7 +6381,10 @@ if TEXTUAL_AVAILABLE:
                     info_block.append(hline + "\n", style=style)
                 else:
                     info_block.append(hline + "\n")
-            info_block.append(f"Coop: {'on' if s['coop'] == 'on' or self._approval_pending is not None else 'off'}\n")
+            info_block.append(
+                f"Approval: {'on' if s['coop'] == 'on' or self._approval_pending is not None else 'off'}\n"
+            )
+            info_block.append(f"Autonomy: {'on' if s.get('agentAutonomous', True) else 'off'}\n")
             running_agents = sum(
                 1 for child in self._monitor_snapshot.get("children", []) if child.get("status") == "running"
             )
@@ -7193,7 +7279,7 @@ if TEXTUAL_AVAILABLE:
                     # Trust warning for unreviewed skills.
                     self._write(
                         "⚠ Trust warning: skill instructions are loaded as user input. "
-                        "Review the skill before granting cooperation approval for file operations.",
+                        "Review the skill before granting tool approval for file operations.",
                         "warn",
                     )
                 else:
@@ -7983,36 +8069,64 @@ if TEXTUAL_AVAILABLE:
                 self._write("Usage: /extui <list|request|respond|cancel|clear>", "error")
                 return
             if cmd.strip() == "/cooperation":
-                enabled = session.approval_callback is not None
                 self._write(
-                    json.dumps({"enabled": enabled, "tools": sorted(session._approval_tools)}, ensure_ascii=False),
+                    json.dumps(
+                        {
+                            "enabled": bool(getattr(session, "tool_approval_enabled", False)),
+                            "tools": sorted(session._approval_tools),
+                            "agentAutonomous": bool(getattr(session, "agent_autonomous", True)),
+                        },
+                        ensure_ascii=False,
+                    ),
                     "info",
                 )
                 return
             if cmd.startswith("/cooperation "):
                 mode = cmd[len("/cooperation ") :].strip().lower()
                 if mode in {"on", "enable", "yes", "1", "true"}:
-                    enabled = True
+                    await self._set_tool_approval(True)
+                    await self._set_agent_autonomy(False)
                 elif mode in {"off", "disable", "no", "0", "false"}:
-                    enabled = False
+                    await self._set_tool_approval(False)
+                    await self._set_agent_autonomy(True)
                 else:
                     self._write("Usage: /cooperation [on|off]", "error")
-                    return
-                try:
-                    session.settings_manager.set_tool_approval(enabled)
-                except Exception as e:
-                    self._write(f"Unable to persist cooperation setting: {e}", "error")
-                    return
-                if enabled:
-                    self._install_approval_callback(session)
-                    self._cooperation_disabled = False
-                    self._write("[Cooperation] enabled: mutating tools (bash/write/edit) ask first", "info")
+                return
+            if cmd.strip() in {"/approval", "/confirm-tools"}:
+                self._write(
+                    json.dumps(
+                        {
+                            "enabled": bool(getattr(session, "tool_approval_enabled", False)),
+                            "tools": sorted(session._approval_tools),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    "info",
+                )
+                return
+            if cmd.startswith("/approval ") or cmd.startswith("/confirm-tools "):
+                mode = cmd.split(" ", 1)[1].strip().lower()
+                if mode in {"on", "enable", "yes", "1", "true"}:
+                    await self._set_tool_approval(True)
+                elif mode in {"off", "disable", "no", "0", "false"}:
+                    await self._set_tool_approval(False)
                 else:
-                    session.approval_callback = None
-                    self._cooperation_disabled = True
-                    self._reject_all_approvals("Cooperation disabled")
-                    self._write("[Cooperation] disabled: all tools run freely", "info")
-                self._refresh_sidebar()
+                    self._write("Usage: /approval [on|off]", "error")
+                return
+            if cmd.strip() == "/autonomous":
+                self._write(
+                    json.dumps({"enabled": bool(getattr(session, "agent_autonomous", True))}, ensure_ascii=False),
+                    "info",
+                )
+                return
+            if cmd.startswith("/autonomous "):
+                mode = cmd[len("/autonomous ") :].strip().lower()
+                if mode in {"on", "enable", "yes", "1", "true"}:
+                    await self._set_agent_autonomy(True)
+                elif mode in {"off", "disable", "no", "0", "false"}:
+                    await self._set_agent_autonomy(False)
+                else:
+                    self._write("Usage: /autonomous [on|off]", "error")
                 return
             if cmd.startswith("/bash "):
                 command = cmd[len("/bash ") :].strip()
@@ -8406,6 +8520,11 @@ if TEXTUAL_AVAILABLE:
                 await self._handle_login_answer(clean_text)
                 return
             if self._ask_user_pending is not None:
+                if self._ask_user_pending.get("questions"):
+                    # A structured form owns submission; plain input must not
+                    # accidentally answer a multi-question request.
+                    self._write("Fill the question form and press Send answers.", "info")
+                    return
                 await self._handle_ask_user_answer(clean_text)
                 return
 
@@ -8648,6 +8767,7 @@ if TEXTUAL_AVAILABLE:
             if pending is None:
                 return
             self._ask_user_pending = None
+            self._hide_ask_user_form()
             try:
                 input_widget = self.query_one("#input", TextArea)
                 input_widget.placeholder = "Type a command or /help"
@@ -8661,9 +8781,249 @@ if TEXTUAL_AVAILABLE:
                         raise ValueError("stale or invalid question response")
                     await self.session.answer_question(str(pending.get("id") or ""), answer, epoch)
                 else:
-                    await self.session.answer_question(str(pending.get("id") or ""), answer)
+                    # Local AgentSession.answer_question is synchronous.
+                    self.session.answer_question(str(pending.get("id") or ""), answer)
             except ValueError as e:
                 self._write(f"[AskUser] {e}", "error")
+
+        # ── Structured ask_user form (1-5 questions) ────────────────────────
+        # The runtime assigns IDs and adds the final free-text field; the form
+        # only collects the user's choices and never submits automatically.
+
+        def _ask_user_form_clear(self) -> None:
+            try:
+                body = self.query_one("#askuser_body", VerticalScroll)
+                body.remove_children()
+            except Exception:
+                pass
+            try:
+                self.query_one("#askuser_header", Static).update("")
+            except Exception:
+                pass
+            try:
+                self.query_one("#askuser_footer", Static).update("")
+            except Exception:
+                pass
+
+        def _style_ask_user_overlay(self) -> None:
+            """Theme the question form and its button like the other overlays.
+
+            ``Button`` uses ``$button-foreground``/``$primary`` tokens, so a
+            panel that keeps Textual's default surface can render the label in
+            the background colour.  Set explicit palette colours and keep the
+            label readable in every theme.
+            """
+            theme = self._theme
+            overlay = self.query_one("#askuser_overlay", Vertical)
+            overlay.styles.background = theme.panel_bg
+            overlay.styles.border = ("heavy", theme.panel_border)
+            overlay.styles.color = theme.screen_fg
+            header = self.query_one("#askuser_header", Static)
+            header.styles.background = theme.panel_bg
+            header.styles.color = _readable_on(theme.panel_bg, theme.info, theme.screen_fg)
+            body = self.query_one("#askuser_body", VerticalScroll)
+            body.styles.background = theme.panel_bg
+            body.styles.color = theme.screen_fg
+            footer = self.query_one("#askuser_footer", Static)
+            footer.styles.background = theme.panel_bg
+            footer.styles.color = _readable_on(theme.panel_bg, theme.warn, theme.screen_fg)
+            for custom_input in self.query("#askuser_body .askuser_custom"):
+                custom_input.styles.background = theme.input_bg
+                custom_input.styles.color = theme.input_fg
+                custom_input.styles.border = ("round", theme.input_border)
+            additional = self.query_one("#askuser-additional", Input)
+            additional.styles.background = theme.input_bg
+            additional.styles.color = theme.input_fg
+            additional.styles.border = ("round", theme.input_border)
+            actions = self.query_one("#askuser_actions", Horizontal)
+            actions.styles.background = theme.panel_bg
+            send = self.query_one("#askuser-send", Button)
+            label = _readable_on(theme.user_bg, theme.user, theme.input_fg, theme.screen_fg)
+            send.styles.background = theme.user_bg
+            send.styles.color = label
+            send.styles.border = ("round", label)
+            cancel = self.query_one("#askuser-cancel", Button)
+            cancel.styles.background = theme.panel_bg
+            cancel.styles.color = theme.error
+            cancel.styles.border = ("round", theme.error)
+            # RadioButton labels inherit the container colour; be explicit so a
+            # dark panel never hides the Yes/No labels.
+            for button in self.query("#askuser_body RadioButton"):
+                button.styles.background = theme.panel_bg
+                button.styles.color = theme.screen_fg
+            for radio_set in self.query("#askuser_body RadioSet"):
+                radio_set.styles.background = theme.panel_bg
+                radio_set.styles.color = theme.screen_fg
+            for question in self.query("#askuser_body .askuser_question"):
+                question.styles.color = theme.screen_fg
+
+        def _show_ask_user_form(self, pending: dict[str, Any]) -> None:
+            self._ask_user_form_clear()
+            try:
+                self.query_one("#askuser_header", Static).update(
+                    Text("Agent needs your decisions", style="bold")
+                )
+                body = self.query_one("#askuser_body", VerticalScroll)
+                for index, question in enumerate(pending.get("questions") or []):
+                    # Widget ids are positional: model-authored ids may contain
+                    # dots/spaces or start with a digit, which Textual rejects.
+                    # The model id stays in the payload and in the answer.
+                    slot = f"q{index}"
+                    label = Text()
+                    label.append(sanitize_display_text(str(question.get("question", ""))), style="bold")
+                    options = [option for option in question.get("options") or [] if isinstance(option, dict)]
+                    recommended = str(question.get("recommended_option", ""))
+                    recommended_label = next(
+                        (
+                            sanitize_display_text(str(option.get("label", "")))
+                            for option in options
+                            if str(option.get("id", "")) == recommended
+                        ),
+                        "",
+                    )
+                    if recommended_label:
+                        label.append(f"\nRecommended: {recommended_label}", style="italic")
+                    reason = str(question.get("recommendation_reason", ""))
+                    if reason:
+                        label.append(f"\nReason: {sanitize_display_text(reason)}")
+                    body.mount(Static(label, classes="askuser_question"))
+                    radios = [
+                        RadioButton(
+                            # Square brackets would be parsed as Rich markup
+                            # and silently dropped by Textual.
+                            sanitize_display_text(str(option.get("label", "")))
+                            + ("  (recommended)" if str(option.get("id", "")) == recommended else ""),
+                            value=str(option.get("id", "")) == recommended,
+                            id=f"askuser-{slot}-opt{option_index}",
+                        )
+                        for option_index, option in enumerate(options)
+                    ]
+                    radios.append(
+                        RadioButton(
+                            "Custom answer",
+                            value=recommended == "custom",
+                            id=f"askuser-{slot}-own",
+                        )
+                    )
+                    body.mount(RadioSet(*radios, id=f"askuser-{slot}", classes="askuser-choice"))
+                    body.mount(
+                        Input(
+                            placeholder="Your own answer (required when 'Custom answer' is selected)",
+                            id=f"askuser-{slot}-custom",
+                            classes="askuser_custom",
+                        )
+                    )
+                body.mount(
+                    Input(
+                        placeholder="Additional notes for the whole form (optional)",
+                        id="askuser-additional",
+                        classes="askuser_text",
+                    )
+                )
+                overlay = self.query_one("#askuser_overlay", Vertical)
+                overlay.add_class("visible")
+                # The overlay is themed explicitly, like every other panel: the
+                # default widget background would otherwise paint over the
+                # screen and make the button label unreadable.
+                self._style_ask_user_overlay()
+            except Exception as exc:
+                # A render failure must not leave the session waiting forever:
+                # release the question with the recommendations and say why.
+                self._write(f"[AskUser] unable to render form: {exc}", "error")
+                asyncio.create_task(self._cancel_ask_user_form())
+                return
+            self._write(
+                "Recommendations are pre-selected; change them if needed, then press Send answers.", "info"
+            )
+
+        def _hide_ask_user_form(self) -> None:
+            try:
+                self.query_one("#askuser_overlay", Vertical).remove_class("visible")
+            except Exception:
+                pass
+
+        def _ask_user_form_values(self, pending: dict[str, Any]) -> dict[str, Any]:
+            answers: list[dict[str, Any]] = []
+            for index, question in enumerate(pending.get("questions") or []):
+                qid = str(question.get("id", ""))
+                slot = f"q{index}"
+                options = [option for option in question.get("options") or [] if isinstance(option, dict)]
+                option_ids = [str(option.get("id", "")) for option in options]
+                recommended = str(question.get("recommended_option", ""))
+                # The RadioSet always has exactly one child per model option plus
+                # the runtime-owned custom row, so the pressed index maps back
+                # to an option id without a parallel structure to keep in sync.
+                pressed = self.query_one(f"#askuser-{slot}", RadioSet).pressed_index
+                if pressed < 0:
+                    selected = recommended
+                elif pressed < len(option_ids):
+                    selected = option_ids[pressed]
+                else:
+                    selected = "custom"
+                answer_text = ""
+                if selected == "custom":
+                    answer_text = str(self.query_one(f"#askuser-{slot}-custom", Input).value).strip()
+                    if not answer_text:
+                        raise ValueError(f"question {qid!r} needs a custom answer")
+                answers.append(
+                    {
+                        "questionId": qid,
+                        "selected_option": selected,
+                        **({"answer_text": answer_text} if answer_text else {}),
+                    }
+                )
+            try:
+                additional = str(self.query_one("#askuser-additional", Input).value).strip()
+            except Exception:
+                additional = ""
+            return {"answers": answers, "additional_text": additional}
+
+        async def _cancel_ask_user_form(self) -> None:
+            """Dismiss the form and release the question with a safe fallback."""
+            pending = self._ask_user_pending
+            if pending is None:
+                return
+            payload = {"cancelled": True, "reason": "dismissed"}
+            try:
+                if isinstance(self.session, TuiSessionView):
+                    epoch = self._detached_waiter_epoch(pending)
+                    if epoch is None:
+                        raise ValueError("stale or invalid question response")
+                    await self.session.answer_question(str(pending.get("id") or ""), payload, epoch)
+                else:
+                    self.session.answer_question(str(pending.get("id") or ""), payload)
+            except ValueError as e:
+                self._write(f"[AskUser] {e}", "error")
+                return
+            self._ask_user_pending = None
+            self._hide_ask_user_form()
+            self._write("[AskUser] form dismissed; the agent continues with the recommendations.", "info")
+
+        async def _submit_ask_user_form(self) -> None:
+            pending = self._ask_user_pending
+            if pending is None or not pending.get("questions"):
+                return
+            try:
+                payload = self._ask_user_form_values(pending)
+            except Exception as exc:
+                self._write(f"[AskUser] {exc}", "error")
+                return
+            try:
+                if isinstance(self.session, TuiSessionView):
+                    epoch = self._detached_waiter_epoch(pending)
+                    if epoch is None:
+                        raise ValueError("stale or invalid question response")
+                    await self.session.answer_question(str(pending.get("id") or ""), payload, epoch)
+                else:
+                    # Local AgentSession.answer_question is synchronous.
+                    self.session.answer_question(str(pending.get("id") or ""), payload)
+            except ValueError as e:
+                # Keep the form open so the user can correct the answer; the
+                # pending request is still live.
+                self._write(f"[AskUser] {e}", "error")
+                return
+            self._ask_user_pending = None
+            self._hide_ask_user_form()
 
         async def _complete_login(self, provider: str, api_key: str, model_input: str) -> None:
             """Persist provider apiKey + defaults and optionally switch the model."""
@@ -8760,7 +9120,8 @@ if TEXTUAL_AVAILABLE:
                     return False, "Session changed"
                 return await self._approval_prompt(tool_name, args, approval_callback_origin.get())
 
-            session.approval_callback = callback
+            # Transport only: do not flip the independent axes here.
+            session.bind_approval_callback(callback)
 
         def _show_next_approval(self) -> None:
             """Display exactly one FIFO approval request without taking input focus."""
@@ -8877,6 +9238,13 @@ if TEXTUAL_AVAILABLE:
 
         async def _on_key(self, event: events.Key) -> None:
             """Keep overlay navigation ahead of normal app key dispatch."""
+            if event.key == "escape" and self._ask_user_pending is not None:
+                # Scoped to the open form: a global Esc binding would steal the
+                # key from the command palette, session browser and pickers.
+                asyncio.create_task(self._cancel_ask_user_form())
+                event.stop()
+                event.prevent_default()
+                return
             if event.key == "ctrl+c" and self._approval_pending is not None:
                 self._resolve_approval(False, "aborted by user")
                 event.stop()
@@ -9111,45 +9479,110 @@ if TEXTUAL_AVAILABLE:
             if button_id == "evidence-close":
                 self._close_evidence_panel()
                 return
+            if button_id == "askuser-cancel":
+                asyncio.create_task(self._cancel_ask_user_form())
+                return
+            if button_id == "askuser-send":
+                asyncio.create_task(self._submit_ask_user_form())
+                return
 
         def action_toggle_cooperation(self) -> None:
             if not isinstance(self.session, TuiSessionView):
-                enabled = self.session.approval_callback is None
-                try:
-                    self.session.settings_manager.set_tool_approval(enabled)
-                except Exception as e:
-                    self._write(f"Unable to persist cooperation setting: {e}", "error")
-                    return
-                if enabled:
-                    self._install_approval_callback(self.session)
-                    self._cooperation_disabled = False
-                    self._write(
-                        "[Cooperation] enabled: mutating tools (bash/write/edit/plan/apply_patch) ask first", "info"
-                    )
-                else:
-                    self.session.approval_callback = None
-                    self._cooperation_disabled = True
-                    self._reject_all_approvals("Cooperation disabled")
-                    self._write("[Cooperation] disabled: all tools run freely", "info")
-                self._schedule_sidebar_refresh()
+                # Ctrl+Z toggles only the approval axis; use Ctrl+Y for
+                # autonomy.  ``/cooperation`` remains the pair alias.
+                self._apply_tool_approval_sync(not bool(getattr(self.session, "tool_approval_enabled", False)))
                 return
-            asyncio.create_task(self._toggle_cooperation())
+            asyncio.create_task(self._toggle_tool_approval())
 
-        async def _toggle_cooperation(self) -> None:
-            """Ctrl+Z: toggle ask-before-running (cooperation) mode.
-
-            Disabling cooperation releases pending approvals and model
-            questions.
-            """
-            enabled = not bool(self.session.snapshot["sidebar"].get("cooperation", False))
+        def _tool_approval_state(self) -> bool:
             if isinstance(self.session, TuiSessionView):
-                if not await self._run_view_command("set_cooperation", {"enabled": enabled}):
-                    return
-                self._cooperation_disabled = not enabled
-                if not enabled:
-                    self._reject_all_approvals("Cooperation disabled")
-                self._write(f"[Cooperation] {'enabled' if enabled else 'disabled'}", "info")
+                sidebar = self.session.snapshot["sidebar"]
+                return bool(sidebar.get("toolApproval", sidebar.get("cooperation", False)))
+            return bool(getattr(self.session, "tool_approval_enabled", False))
+
+        def _agent_autonomy_state(self) -> bool:
+            if isinstance(self.session, TuiSessionView):
+                return bool(self.session.snapshot["sidebar"].get("agentAutonomous", True))
+            return bool(getattr(self.session, "agent_autonomous", True))
+
+        async def _toggle_tool_approval(self) -> None:
+            """Ctrl+Z: toggle only the tool approval gate."""
+            await self._set_tool_approval(not self._tool_approval_state())
+
+        async def _set_tool_approval(self, enabled: bool) -> None:
+            if isinstance(self.session, TuiSessionView):
+                if await self._run_view_command("set_tool_approval", {"enabled": enabled}):
+                    self._finish_tool_approval_toggle(enabled)
                 return
+            self._apply_tool_approval_sync(enabled)
+
+        def _apply_tool_approval_sync(self, enabled: bool) -> bool:
+            """Apply the approval axis to a local (non-detached) session."""
+            target = self.session.settings_manager
+            try:
+                target.set_tool_approval(enabled)
+            except Exception as e:
+                self._write(f"Unable to persist tool approval setting: {e}", "error")
+                return False
+            if enabled:
+                self._install_approval_callback(self.session)
+            else:
+                self.session.bind_approval_callback(None)
+            self.session.set_tool_approval_enabled(enabled, reason="Cooperation disabled")
+            self._finish_tool_approval_toggle(enabled)
+            return True
+
+        def _finish_tool_approval_toggle(self, enabled: bool) -> None:
+            self._cooperation_disabled = not enabled
+            if not enabled:
+                self._reject_all_approvals("Cooperation disabled")
+            self._write(
+                "[Approval] enabled: tools ask before running" if enabled
+                else "[Approval] disabled: tools run freely",
+                "info",
+            )
+            self._schedule_sidebar_refresh()
+
+        def action_toggle_autonomy(self) -> None:
+            if not isinstance(self.session, TuiSessionView):
+                self._apply_agent_autonomy_sync(not bool(getattr(self.session, "agent_autonomous", True)))
+                return
+            asyncio.create_task(self._toggle_autonomy())
+
+        async def _toggle_autonomy(self) -> None:
+            """Ctrl+Y: toggle only whether the agent may ask questions."""
+            await self._set_agent_autonomy(not self._agent_autonomy_state())
+
+        async def _set_agent_autonomy(self, enabled: bool) -> None:
+            if isinstance(self.session, TuiSessionView):
+                if await self._run_view_command("set_agent_autonomy", {"enabled": enabled}):
+                    self._finish_agent_autonomy_toggle(enabled)
+                return
+            self._apply_agent_autonomy_sync(enabled)
+
+        def _apply_agent_autonomy_sync(self, enabled: bool) -> bool:
+            try:
+                self.session.settings_manager.set_agent_autonomous(enabled)
+            except Exception as e:
+                self._write(f"Unable to persist autonomy setting: {e}", "error")
+                return False
+            self.session.set_agent_autonomous(enabled)
+            self._finish_agent_autonomy_toggle(enabled)
+            return True
+
+        def _finish_agent_autonomy_toggle(self, enabled: bool) -> None:
+            if enabled:
+                self._ask_user_pending = None
+                try:
+                    self.query_one("#input", TextArea).placeholder = "Type a command or /help"
+                except Exception:
+                    pass
+            self._write(
+                "[Autonomy] enabled: the agent will proceed without questions" if enabled
+                else "[Autonomy] disabled: the agent may ask questions",
+                "info",
+            )
+            self._schedule_sidebar_refresh()
 
         def action_approve_tool(self) -> None:
             self._resolve_approval(True)
@@ -9754,13 +10187,30 @@ if TEXTUAL_AVAILABLE:
             elif et == "tool_approval_rejected":
                 self._write(f"[Rejected] {event.get('tool')}: {event.get('reason', '')}", "warn")
             elif et == "ask_user":
-                pending = {"id": str(event.get("id") or ""), "epoch": event.get("epoch")}
+                questions = event.get("questions")
+                pending = {
+                    "id": str(event.get("id") or ""),
+                    "epoch": event.get("epoch"),
+                    "legacy": bool(event.get("legacy", not questions)),
+                    "question": str(event.get("question") or ""),
+                    "questions": [dict(item) for item in questions if isinstance(item, dict)]
+                    if isinstance(questions, list)
+                    else [],
+                }
                 if isinstance(self.session, TuiSessionView) and self._detached_waiter_epoch(pending) is None:
                     self._write("[AskUser] ignored stale or invalid question request", "error")
                     return
                 self._ask_user_pending = pending
-                self._write_tool_block(f"agent asks: {event.get('question')}")
+                if pending["questions"]:
+                    self._write_tool_block(
+                        f"agent asks: {len(pending['questions'])} decision(s); fill the form and send."
+                    )
+                else:
+                    self._write_tool_block(f"agent asks: {event.get('question')}")
                 self._toast("Agent waiting for response", severity="warning")
+                if pending["questions"]:
+                    self._show_ask_user_form(pending)
+                    return
                 try:
                     input_widget = self.query_one("#input", TextArea)
                     input_widget.placeholder = "Answer for agent:"
@@ -9771,15 +10221,27 @@ if TEXTUAL_AVAILABLE:
                 # The session released a model question after cooperation was
                 # disabled. Do not leave a stale input prompt/spinner behind.
                 self._ask_user_pending = None
+                self._hide_ask_user_form()
                 try:
                     self.query_one("#input", TextArea).placeholder = "Type a command or /help"
                 except Exception:
                     pass
                 self._schedule_stream_render()
                 self._schedule_sidebar_refresh()
-            elif et == "cooperation_changed" and not event.get("enabled"):
+            elif et == "tool_approval_changed" and not event.get("enabled"):
                 self._cooperation_disabled = True
                 self._reject_all_approvals("Cooperation disabled")
+            elif et == "agent_autonomy_changed" and event.get("enabled"):
+                # The session has already released the pending question; clear
+                # the local prompt so the UI does not keep asking for input.
+                self._ask_user_pending = None
+                self._hide_ask_user_form()
+                try:
+                    self.query_one("#input", TextArea).placeholder = "Type a command or /help"
+                except Exception:
+                    pass
+                self._schedule_stream_render()
+                self._schedule_sidebar_refresh()
             elif et == "ask_user_answered":
                 self._write(f"[AskUser] answer: {event.get('answer')}", "info")
             elif et == "extension_ui_request":
@@ -9932,10 +10394,7 @@ class TuiMode:
             else:
                 session = self.runtime_host.session
             app = _OneTextualApp(session, self.options, self.runtime_host)
-            if facade is None and (
-                bool(self.options.get("cooperation"))
-                or getattr(session.settings_manager, "get_tool_approval", lambda: False)()
-            ):
+            if facade is None and bool(getattr(session, "tool_approval_enabled", False)):
                 app._install_approval_callback(session)
             await app.run_async()
         finally:

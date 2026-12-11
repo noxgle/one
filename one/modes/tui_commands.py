@@ -27,7 +27,9 @@ class CommandAction:
 def command_actions(state: dict) -> list[CommandAction]:
     """Return the ordered palette actions for the supplied session state."""
     streaming = bool(state.get("streaming", False))
-    cooperation = bool(state.get("cooperation", False))
+    # ``cooperation`` is the legacy approval state; autonomy is independent.
+    approval = bool(state.get("tool_approval", state.get("cooperation", False)))
+    autonomous = bool(state.get("agent_autonomous", True))
     subagents = bool(state.get("subagents", False))
     subagents_hard_disabled = bool(state.get("subagents_hard_disabled", False))
     details = bool(state.get("details", False))
@@ -50,13 +52,22 @@ def command_actions(state: dict) -> list[CommandAction]:
         CommandAction("temperature", "Temperature", "Set the response temperature.", "Model & agent", "", "/temperature", ("temperatura",)),
         CommandAction("agents", "Agent status", "Inspect the agent and its current state.", "Model & agent", "", "", ("agenci",)),
         CommandAction(
-            "cooperation",
-            "Disable cooperation" if cooperation else "Enable cooperation",
-            "Turn cooperation OFF." if cooperation else "Turn cooperation ON.",
+            "approval",
+            "Disable tool approval" if approval else "Enable tool approval",
+            "Turn tool approval OFF." if approval else "Turn tool approval ON (Approve/Reject before gated tools).",
             "Model & agent",
-            "ON" if cooperation else "OFF",
-            "/cooperation",
-            ("wspolpraca", "współpraca"),
+            "Ctrl+Z",
+            "/approval",
+            ("cooperation", "wspolpraca", "współpraca", "confirm-tools"),
+        ),
+        CommandAction(
+            "autonomous",
+            "Disable agent autonomy" if autonomous else "Enable agent autonomy",
+            "Let the agent ask questions." if autonomous else "Stop the agent from asking questions.",
+            "Model & agent",
+            "Ctrl+Y",
+            "/autonomous",
+            ("autonomy", "autonomia", "self-work"),
         ),
         CommandAction(
             "subagents",

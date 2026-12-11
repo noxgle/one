@@ -20,3 +20,18 @@ start with `one --no-extensions --no-mcp`; project configuration is not a trust
 boundary. `readonly` enforces ONE-mediated restrictions, not OS isolation or
 network blocking. See [presets](../library/presets.md),
 [checkpoints](../library/checkpoints.md), and the [environment reference](../reference/environment.md).
+
+### Tool approval and agent autonomy
+
+These are two separate settings, not one cooperation switch:
+
+- `tools.approval` gates the tools in `tools.approvalTools` behind Approve/Reject.
+- `agent.autonomous` decides whether the model may ask questions with `ask_user`.
+
+The defaults are `tools.approval: false` and `agent.autonomous: true`. Old
+configurations are interpreted on read: when `agent.autonomous` is absent and
+`tools.approval` is true, autonomy is treated as false to preserve the historical
+cooperation behaviour; the file is not rewritten unless you save settings again.
+Explicit `agent.autonomous` always wins. The legacy CLI flag
+`--cooperation` maps to `--confirm-tools --no-autonomous`. See
+[Cooperation and safety](../handbook/cooperation-and-safety.md).

@@ -96,7 +96,8 @@ More copy-and-paste prompts are in [EXAMPLES.md](examples.md).
 | See all slash commands | `/help` or `Ctrl+F1` |
 | Continue previous work | Start with `--continue` or use `/sessions` |
 | Stop a long turn | `Ctrl+C` |
-| Toggle cooperation | `Ctrl+Z` in TUI |
+| Toggle tool approval | `Ctrl+Z` in TUI |
+| Toggle agent autonomy | `Ctrl+Y` in TUI |
 | Change retry behavior | `/retry off`, `/retry on`, or `/retry unlimited` |
 | Force a context summary | `/compact` |
 | Paste an image | `Ctrl+Alt+V` or `/paste-image` |
@@ -105,7 +106,9 @@ More copy-and-paste prompts are in [EXAMPLES.md](examples.md).
 
 ## Safety baseline
 
-Keep cooperation and approval prompts enabled while learning the tool. Treat
+Keep tool approval enabled while learning the tool; leave autonomy on so the
+agent does not pause for questions. Use `/approval` and `/autonomous` in the TUI,
+or `--confirm-tools` / `--no-autonomous`, to choose each axis independently. Treat
 bash commands, file writes, extensions, skills, and MCP servers as privileged
 operations. Only enable or install integrations you understand, and use
 `--no-extensions --no-mcp` when opening an untrusted repository.

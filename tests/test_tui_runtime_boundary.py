@@ -1176,8 +1176,10 @@ async def test_detached_approval_disable_dismisses_waiter_without_resolving_it(o
             if command == "snapshot":
                 return {"result": deepcopy(self.snapshot)}
             assert command == "ui"
-            assert payload == {"operation": "set_cooperation", "payload": {"enabled": False}}
+            # Ctrl+Z toggles only the approval axis; autonomy is untouched.
+            assert payload == {"operation": "set_tool_approval", "payload": {"enabled": False}}
             self.snapshot["sidebar"]["cooperation"] = False
+            self.snapshot["sidebar"]["toolApproval"] = False
             return {"result": deepcopy(self.snapshot)}
 
         def subscribe(self, listener):
