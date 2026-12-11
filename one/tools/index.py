@@ -3,6 +3,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import copy
 from collections.abc import Callable
 from typing import Any
 
@@ -23,21 +24,66 @@ from .write import write_tool
 
 ToolFunc = Callable[..., Any]
 
+#: Advisory provider-schema ceiling for ``progress_summary``.  The runtime
+#: enforces the effective limit from ``workingContext.summaryMaxChars``; this
+#: default keeps the advertised schema and the default validation identical.
+PROGRESS_SUMMARY_MAX_CHARS = 1000
+
+#: Tools that accept the optional ``progress_summary`` orchestration metadata.
+PROGRESS_SUMMARY_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read", "grep", "find", "bash", "edit", "write", "apply_patch"}
+)
+
 
 class ToolDef:
-    def __init__(self, name: str, description: str, fn: ToolFunc, schema: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        name: str,
+        description: str,
+        fn: ToolFunc,
+        schema: dict[str, Any] | None = None,
+        *,
+        supports_progress_summary: bool = False,
+    ) -> None:
         self.name = name
         self.description = description
         self.fn = fn
         self.schema = schema or {"type": "object", "additionalProperties": False}
+        # ``progress_summary`` is orchestration metadata, not a tool argument:
+        # it is advertised here and stripped by AgentSession before execution.
+        self.supports_progress_summary = supports_progress_summary
 
 
-def native_tool_definitions(names: list[str]) -> list[dict[str, Any]]:
+def _with_progress_summary(schema: dict[str, Any], max_chars: int) -> dict[str, Any]:
+    """Return a copy of ``schema`` that advertises ``progress_summary``.
+
+    The stored ``ToolDef.schema`` is never mutated: it is the execution
+    contract shared by validation and documentation.
+    """
+    parameters = copy.deepcopy(schema)
+    properties = parameters.setdefault("properties", {})
+    properties["progress_summary"] = {
+        "type": "string",
+        "maxLength": max(1, int(max_chars)),
+        "description": "Optional factual handoff: confirmed findings, attempts, next objective. No private reasoning.",
+    }
+    return parameters
+
+
+def native_tool_definitions(
+    names: list[str], *, progress_summary_max_chars: int = PROGRESS_SUMMARY_MAX_CHARS
+) -> list[dict[str, Any]]:
     """Return strict provider-neutral JSON Schema definitions for built-ins."""
-    return [
-        {"name": tool.name, "description": tool.description, "parameters": tool.schema}
-        for name in names if (tool := all_tools.get(name)) is not None
-    ]
+    definitions: list[dict[str, Any]] = []
+    for name in names:
+        tool = all_tools.get(name)
+        if tool is None:
+            continue
+        schema = tool.schema
+        if tool.supports_progress_summary:
+            schema = _with_progress_summary(schema, progress_summary_max_chars)
+        definitions.append({"name": tool.name, "description": tool.description, "parameters": schema})
+    return definitions
 
 
 DEFAULT_TOOL_NAMES: list[str] = [
@@ -45,18 +91,18 @@ DEFAULT_TOOL_NAMES: list[str] = [
 ]
 
 all_tools: dict[str, ToolDef] = {
-    "read": ToolDef("read", "Read a text file with original 1-based line numbers. The 'N: ' prefixes are not file content; omit them from edits. Args: 'path' (absolute or workspace-relative); optional 'offset' (1-based starting line) and 'limit' (maximum lines). Output may be bounded or truncated. Use the separate read_image tool instead for image files.", read_tool, {"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":False}),
+    "read": ToolDef("read", "Read a text file with original 1-based line numbers. The 'N: ' prefixes are not file content; omit them from edits. Args: 'path' (absolute or workspace-relative); optional 'offset' (1-based starting line) and 'limit' (maximum lines). Output may be bounded or truncated. Use the separate read_image tool instead for image files.", read_tool, {"type":"object","properties":{"path":{"type":"string"},"offset":{"type":"integer"},"limit":{"type":"integer"}},"required":["path"],"additionalProperties":False}, supports_progress_summary=True),
     "read_image": ToolDef(
         "read_image",
         "Load a local PNG/JPEG/WebP image for vision inspection. Args: 'path' (absolute or workspace-relative). Returns metadata; the image is sent to the vision model on the next step.",
         read_image_tool,
         {"type": "object", "properties": {"path": {"type": "string", "minLength": 1}}, "required": ["path"], "additionalProperties": False},
     ),
-    "bash": ToolDef("bash", "Execute bash commands", bash_tool, {"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":False}),
-    "edit": ToolDef("edit", "Replace a short unique block in an existing file. path is top-level; oldString must be non-empty and unique; newString may be empty to delete. For literal JSON tool calls, escape newlines as JSON newline escapes, quotes as JSON quote escapes and backslashes as JSON backslash escapes. If a long replacement is hard to encode, prefer apply_patch, not write (which overwrites the file).", edit_tool, {"type":"object","properties":{"path":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldString":{"type":"string"},"newString":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"additionalProperties":False,"anyOf":[{"required":["oldString","newString"]},{"required":["oldText","newText"]}]}}},"required":["path","edits"],"additionalProperties":False}),
-    "write": ToolDef("write", "Overwrite one complete file. path and content must be explicit strings; content:'' deliberately empties the file. Never use writeContentOmitted or '[omitted from model context]' history metadata as arguments. Prefer edit or apply_patch for localized changes when available. If bash is available and JSON serialization is difficult, use <<'ONE_EOF' with a delimiter absent as a standalone body line, quote the destination, preserve literal $/backticks/backslashes, and verify the file; the JSON command string must still be valid.", write_tool, {"type":"object","properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":False}),
-    "grep": ToolDef("grep", "Search file contents", grep_tool, {"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"],"additionalProperties":False}),
-    "find": ToolDef("find", "Find files by pattern", find_tool, {"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"additionalProperties":False}),
+    "bash": ToolDef("bash", "Execute bash commands", bash_tool, {"type":"object","properties":{"command":{"type":"string","minLength":1},"timeout":{"type":"integer","minimum":1}},"required":["command"],"additionalProperties":False}, supports_progress_summary=True),
+    "edit": ToolDef("edit", "Replace a short unique block in an existing file. path is top-level; oldString must be non-empty and unique; newString may be empty to delete. For literal JSON tool calls, escape newlines as JSON newline escapes, quotes as JSON quote escapes and backslashes as JSON backslash escapes. If a long replacement is hard to encode, prefer apply_patch, not write (which overwrites the file).", edit_tool, {"type":"object","properties":{"path":{"type":"string","minLength":1},"edits":{"type":"array","minItems":1,"items":{"type":"object","properties":{"oldString":{"type":"string"},"newString":{"type":"string"},"oldText":{"type":"string"},"newText":{"type":"string"}},"additionalProperties":False,"anyOf":[{"required":["oldString","newString"]},{"required":["oldText","newText"]}]}}},"required":["path","edits"],"additionalProperties":False}, supports_progress_summary=True),
+    "write": ToolDef("write", "Overwrite one complete file. path and content must be explicit strings; content:'' deliberately empties the file. Never use writeContentOmitted or '[omitted from model context]' history metadata as arguments. Prefer edit or apply_patch for localized changes when available. If bash is available and JSON serialization is difficult, use <<'ONE_EOF' with a delimiter absent as a standalone body line, quote the destination, preserve literal $/backticks/backslashes, and verify the file; the JSON command string must still be valid.", write_tool, {"type":"object","properties":{"path":{"type":"string","minLength":1},"content":{"type":"string"}},"required":["path","content"],"additionalProperties":False}, supports_progress_summary=True),
+    "grep": ToolDef("grep", "Search file contents", grep_tool, {"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"required":["pattern"],"additionalProperties":False}, supports_progress_summary=True),
+    "find": ToolDef("find", "Find files by pattern", find_tool, {"type":"object","properties":{"pattern":{"type":"string"},"path":{"type":"string"}},"additionalProperties":False}, supports_progress_summary=True),
     "ls": ToolDef("ls", "List directory contents", ls_tool, {"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":False}),
     # Dispatched by AgentSession because evidence is scoped to the active session.
     "evidence_read": ToolDef("evidence_read", "Read a bounded chunk of durable tool evidence by evidenceId; never re-runs the original tool", lambda: {}, {"type":"object","properties":{"evidenceId":{"type":"string"},"offset":{"type":"integer"},"maxChars":{"type":"integer"}},"required":["evidenceId"],"additionalProperties":False}),
@@ -72,7 +118,7 @@ all_tools: dict[str, ToolDef] = {
         "Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {\"task\":\"inspect X\"}; {\"tasks\":[\"inspect X\",\"inspect Y\"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout). Returns the subagent summary, success flag and session id.",
         spawn_subagent_tool, {"type":"object","properties":{"task":{"type":"string","minLength":1},"tasks":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"model":{"type":"string","minLength":1},"tools":{"type":"array","minItems":1,"items":{"type":"string","minLength":1}},"mcp_servers":{"type":"array","items":{"type":"string","minLength":1},"description":"Known MCP server names; omit to inherit, [] denies MCP. Access is intersected with parent restrictions and tool policy."},"preset":{"type":"string","minLength":1},"timeout":{"type":"integer","minimum":0}},"additionalProperties":False,"oneOf":[{"required":["task"]},{"required":["tasks"]}]},
     ),
-    "apply_patch": ToolDef("apply_patch", "Apply an OpenCode patch-format patch, NOT a standard ---/+++ unified diff. patchText must be a non-empty string, for example: *** Begin Patch\n*** Update File: file.txt\n@@\n-old\n+new\n*** End Patch. For updates, prefix unchanged context lines with a space; read the current file first. Matches are exact and ambiguous hunks fail (no fuzzy matching); on mismatch read again and rebuild the patch. Supports Add/Update/Delete/Move; staged, backup/rollback-protected; Add/Move targets must be absent; conflicts and symlinks rejected.", apply_patch_tool, {"type":"object","properties":{"patchText":{"type":"string","minLength":1}},"required":["patchText"],"additionalProperties":False}),
+    "apply_patch": ToolDef("apply_patch", "Apply an OpenCode patch-format patch, NOT a standard ---/+++ unified diff. patchText must be a non-empty string, for example: *** Begin Patch\n*** Update File: file.txt\n@@\n-old\n+new\n*** End Patch. For updates, prefix unchanged context lines with a space; read the current file first. Matches are exact and ambiguous hunks fail (no fuzzy matching); on mismatch read again and rebuild the patch. Supports Add/Update/Delete/Move; staged, backup/rollback-protected; Add/Move targets must be absent; conflicts and symlinks rejected.", apply_patch_tool, {"type":"object","properties":{"patchText":{"type":"string","minLength":1}},"required":["patchText"],"additionalProperties":False}, supports_progress_summary=True),
     "web_connect": ToolDef(
         "web_connect",
         "Fetch one HTTP(S) URL with GET. Args: required 'url'; optional mode 'auto', 'raw', or 'text'.",

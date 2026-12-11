@@ -83,6 +83,14 @@ See [configuration and security](../guides/configuration-security.md).
     "minResultTokens": 2048,
     "marker": "Stale tool output pruned from active context. Re-run the tool if details are required."
   },
+  "workingContext": {
+    "enabled": false,
+    "injectSummary": true,
+    "selectRecentPairs": true,
+    "recentToolPairs": 5,
+    "summaryMaxChars": 1000,
+    "echoSummaryInToolResult": false
+  },
   "evidence": {
     "maxSegments": 32,
     "retentionDays": 30

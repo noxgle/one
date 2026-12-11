@@ -482,6 +482,8 @@ Settings are stored in `settings.json` and include:
 - `mcp.enabled` — enable/disable MCP servers.
 - `extensions` — enable/disable extensions.
 - `toolOutputPruning` — optional provider-context optimization.
+- `workingContext` — opt-in progress handoff and selective request window; see
+  [progress handoff](progress-summary.md).
 - `providerProfiles` — per-provider overrides; `providerProfiles.chatgpt.experimentalStableSessionId`
   (default `true`) controls stable Codex `session-id`/`thread-id` affinity headers.
 - `subagents.timeoutSec` (default: 1800) — subagent task timeout.

@@ -52,6 +52,16 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "minResultTokens": 2048,
         "marker": "Stale tool output pruned from active context. Re-run the tool if details are required.",
     },
+    # Explicit progress handoff and selective working context.  Both are off by
+    # default: they change the provider request, not the stored session.
+    "workingContext": {
+        "enabled": False,
+        "injectSummary": True,
+        "selectRecentPairs": True,
+        "recentToolPairs": 5,
+        "summaryMaxChars": 1000,
+        "echoSummaryInToolResult": False,
+    },
     # T031: segmented evidence sidecar retention.  Only unpinned segments expire.
     "evidence": {
         "maxSegments": 32,
@@ -660,6 +670,38 @@ class SettingsManager:
             "marker", "Stale tool output pruned from active context. Re-run the tool if details are required."
         )
         return str(marker).strip()[:512] or "Stale tool output pruned from active context."
+
+    def get_working_context_settings(self) -> dict[str, Any]:
+        settings = self.merged().get("workingContext", {})
+        return settings if isinstance(settings, dict) else {}
+
+    def get_working_context_enabled(self) -> bool:
+        enabled = self.get_working_context_settings().get("enabled", False)
+        return enabled if isinstance(enabled, bool) else False
+
+    def get_working_context_inject_summary(self) -> bool:
+        enabled = self.get_working_context_settings().get("injectSummary", True)
+        return enabled if isinstance(enabled, bool) else True
+
+    def get_working_context_select_recent_pairs(self) -> bool:
+        enabled = self.get_working_context_settings().get("selectRecentPairs", True)
+        return enabled if isinstance(enabled, bool) else True
+
+    def get_working_context_echo_summary_in_tool_result(self) -> bool:
+        enabled = self.get_working_context_settings().get("echoSummaryInToolResult", False)
+        return enabled if isinstance(enabled, bool) else False
+
+    def get_working_context_recent_tool_pairs(self) -> int:
+        try:
+            return max(0, int(self.get_working_context_settings().get("recentToolPairs", 5)))
+        except (TypeError, ValueError):
+            return 5
+
+    def get_working_context_summary_max_chars(self) -> int:
+        try:
+            return max(1, int(self.get_working_context_settings().get("summaryMaxChars", 1000)))
+        except (TypeError, ValueError):
+            return 1200
 
     def get_tool_settings(self) -> dict[str, Any]:
         settings = self.merged().get("tools", {})

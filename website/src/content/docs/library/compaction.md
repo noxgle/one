@@ -37,6 +37,14 @@ Any new metrics should contain only bounded, non-content metadata.
 
 ## Explicit handoff (not compaction)
 
+Two different handoffs exist. The user-authored `/handoff` command starts a new
+isolated session (described below). The model-authored `progress_summary` is a
+short factual state note attached to a supported tool call; it never replaces
+history and never starts a new session. See
+[Progress handoff and working context](progress-summary.md) for that mechanism,
+its opt-in `workingContext` settings and its relationship to compaction and
+evidence.
+
 TUI and interactive mode support an intentionally user-authored handoff:
 
 ```text

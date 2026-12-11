@@ -43,6 +43,9 @@ EVIDENCE_MAX_EXPIRED_TOMBSTONES = 10_000
 SESSION_NAME_MAX_CHARS = 64
 # T033: compaction snapshot sidecar version.
 SESSION_SNAPSHOT_VERSION = 1
+# Etap 2: append-only progress entries kept per branch.  The newest entry is
+# always the current state; older ones remain an audit trail.
+PROGRESS_STATE_MAX_ENTRIES = 32
 
 COMPACTION_STRATEGIES = frozenset({"local_separate", "local_cache_aware", "extractive", "legacy", "native_openai", "truncate"})
 COMPACTION_DERIVATIVE_TYPES = frozenset({"compaction_constraints", "compaction_plan", "compaction_file_context"})
@@ -703,6 +706,133 @@ class SessionManager:
     def append_preset_state(self, state: dict[str, Any]) -> str:
         """Append a versioned effective preset snapshot to this branch."""
         return self._append({"type": "preset_state", "id": _id(), "parentId": self._leaf_id, "timestamp": _now_iso(), "state": state})
+
+    def append_progress_state(
+        self,
+        summary: str,
+        *,
+        tool: str | None = None,
+        tool_call_id: str | None = None,
+        turn_id: str | None = None,
+        task_id: str | None = None,
+        cleared: bool = False,
+        max_entries: int = PROGRESS_STATE_MAX_ENTRIES,
+    ) -> str:
+        """Append the latest model-authored progress handoff to this branch.
+
+        This is orchestration state, not provider context: it never becomes a
+        ``message`` entry, so ``build_session_context`` supplies it separately
+        and only the newest value is injected into the next request.
+
+        ``cleared=True`` records an explicit task boundary (finish or a new
+        prompt) without discarding the audit trail: the newest entry wins, and
+        a cleared entry reads back as ``None``.  ``turn_id``/``task_id`` let a
+        fork decide whether the state belongs to the same task.
+        """
+        entry = {
+            "type": "progress_state",
+            "version": 1,
+            "id": _id(),
+            "parentId": self._leaf_id,
+            "timestamp": _now_iso(),
+            "summary": "" if cleared else str(summary),
+            "tool": tool,
+            "toolCallId": tool_call_id,
+            "turnId": turn_id,
+            "taskId": task_id,
+        }
+        if cleared:
+            entry["cleared"] = True
+        entry_id = self._append(entry)
+        self._prune_progress_state(max_entries)
+        return entry_id
+
+    def _branch_ancestors(self, leaf_id: str | None) -> set[str]:
+        """Entry ids on the active branch, root -> leaf (no public copies)."""
+        if leaf_id is None:
+            return set()
+        return {entry.get("id") for entry in self._get_branch(leaf_id) if entry.get("id")}
+
+    def _prune_progress_state(self, max_entries: int) -> None:
+        """Bound progress entries on the *active branch* to ``max_entries``.
+
+        Pruning must not delete entries that belong to another branch: a
+        bookkeeping limit on branch B must never silently drop branch A's
+        state.  Only the active branch is examined, and only entries that are
+        NOT on the active branch are left untouched (side branches keep their
+        own bounded history when they are next used).
+        """
+        if max_entries <= 0:
+            return
+        active_ids = self._branch_ancestors(self._leaf_id)
+        progress = [e for e in self._entries if e.get("type") == "progress_state"]
+        on_branch = [e for e in progress if e.get("id") in active_ids]
+        excess = len(on_branch) - max_entries
+        if excess <= 0:
+            return
+        removed = {e["id"]: e for e in on_branch[:excess]}
+        parents = {e.get("id"): e.get("parentId") for e in self._entries}
+
+        def surviving_parent(entry_id: str | None) -> str | None:
+            seen: set[str] = set()
+            while entry_id in removed and entry_id not in seen:
+                seen.add(entry_id)
+                entry_id = parents.get(entry_id)
+            return entry_id
+
+        for entry in self._entries:
+            if entry.get("id") in removed:
+                continue
+            pid = entry.get("parentId")
+            if pid in removed:
+                entry["parentId"] = surviving_parent(pid)
+        self._entries = [e for e in self._entries if e.get("id") not in removed]
+        self._reindex()
+        self._rewrite()
+
+    def _scope_fork_progress_state(
+        self, fork_leaf: str, source_entries: list[dict[str, Any]]
+    ) -> None:
+        """Keep a forked handoff only when the fork point is in the same task.
+
+        The state is model-authored context for one task.  If a task boundary
+        (a cleared entry or a different ``taskId``) exists after the fork point,
+        the inherited summary would describe work the fork did not do, so it is
+        dropped from the new branch.
+        """
+        fork_path_ids = {e.get("id") for e in self._get_branch(fork_leaf)}
+        active = None
+        for entry in self._entries:
+            if entry.get("type") != "progress_state":
+                continue
+            if entry.get("id") in fork_path_ids and not entry.get("cleared"):
+                active = entry
+        if active is None:
+            return
+        task_id = active.get("taskId")
+        later_boundary = any(
+            entry.get("type") == "progress_state"
+            and entry.get("id") not in fork_path_ids
+            and (entry.get("cleared") or (task_id is not None and entry.get("taskId") not in (None, task_id)))
+            for entry in source_entries
+        )
+        if not later_boundary:
+            return
+        self._append(
+            {
+                "type": "progress_state",
+                "version": 1,
+                "id": _id(),
+                "parentId": self._leaf_id,
+                "timestamp": _now_iso(),
+                "summary": "",
+                "tool": None,
+                "toolCallId": None,
+                "turnId": None,
+                "taskId": None,
+                "cleared": True,
+            }
+        )
 
     def append_timing(
         self,
@@ -1680,6 +1810,7 @@ class SessionManager:
         compaction = None
         preset_state = None
         preset_state_present = False
+        progress_state: dict[str, Any] | None = None
 
         for e in path:
             t = e.get("type")
@@ -1704,6 +1835,12 @@ class SessionManager:
             elif t == "preset_state":
                 preset_state_present = True
                 preset_state = e.get("state")
+            elif t == "progress_state":
+                # Latest handoff on this branch wins; the branch order makes
+                # the last entry the current state.  An explicit clear (task
+                # boundary) reads back as no state.  A fork may keep the state
+                # only when the fork point belongs to the same task (§6).
+                progress_state = None if e.get("cleared") else e
 
         def append_entry(ent: dict[str, Any]) -> None:
             t = ent.get("type")
@@ -1766,6 +1903,7 @@ class SessionManager:
             "model": model,
             "presetState": preset_state,
             "presetStatePresent": preset_state_present,
+            "progressState": progress_state,
         }
 
     def create_branched_session(self, leaf_id: str) -> str | None:
@@ -1790,11 +1928,19 @@ class SessionManager:
             header["parentRunId"] = runs[-1]["runId"]
         if "subagentDepth" in self.get_header():
             header["subagentDepth"] = self.get_header()["subagentDepth"]
+        source_entries = self._entries
+        source_file = self._session_file
         self._entries = [header] + path
         self._reindex()
+        # Point at the fork file BEFORE any append: ``_append`` persists to
+        # ``self._session_file``, so scoping the fork state while the source
+        # path is still active would append a ``progress_state`` entry to the
+        # source session and silently clear its handoff.
         if self._persist:
             file_ts = ts.replace(":", "-").replace(".", "-")
             self._session_file = str(Path(self._session_dir) / f"{file_ts}_{sid}.jsonl")
+        self._scope_fork_progress_state(leaf_id, source_entries)
+        if self._persist:
             self._rewrite()
             # Tighten the new branch file.
             try:
@@ -1802,6 +1948,7 @@ class SessionManager:
             except Exception:
                 pass
             return self._session_file
+        self._session_file = source_file
         return None
 
     def export_to_jsonl(self, output_path: str | None = None) -> str:

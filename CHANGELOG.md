@@ -10,6 +10,40 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Progress handoff fixes (code review of the context-injection contract)** — a
+  fork no longer appends a boundary entry to the session it forks from (the
+  fork file is selected before any append, so the source handoff is never
+  cleared); progress pruning is branch-scoped, so activity on one branch cannot
+  delete another branch's state; prompts and `finish` write no `progress_state`
+  entry when the feature was never used; input received while streaming keeps
+  the current handoff and task id; compaction candidate accounting no longer
+  counts the live handoff in requests that deliberately exclude it. Navigation
+  cost also dropped: appending the handoff no longer deep-copies the whole
+  request.
+
+- **Progress handoff (`progress_summary`) and opt-in working context** — seven
+  built-in tools (`read`, `grep`, `find`, `bash`, `edit`, `write`, `apply_patch`)
+  accept an optional `progress_summary`: a short, factual, model-authored state
+  note that is split from the operational arguments before approvals, extension
+  hooks, execution, evidence and `toolResult.args` (file content of `write`
+  still never enters the provider context). The newest handoff is stored as a
+  `progress_state` session entry (`turnId`, `taskId`, `cleared`) and restored on
+  resume; a fork inherits it only inside the same task, `/handoff` never
+  transfers it. `finish` and a new user prompt clear the active state, while
+  steering/follow-up in the same turn keeps it. The new `workingContext`
+  settings block (default `enabled: false`) injects the handoff exactly once as
+  a separate trailing user message — never inside tool-result data — and can
+  keep only the last N complete tool call/result groups (`recentToolPairs`,
+  default 5). Compaction and prewarm requests never carry it; `response`,
+  `nudge` and `repair` do. Bad metadata no longer blocks a correct call: an
+  unsupported tool, a non-string or an empty value is dropped with a
+  content-free `progress_summary_rejected`, and an oversized value is truncated
+  and reported with `progress_summary_truncated` (limit default 1000). Estimate,
+  exact count, context gauge and compaction trigger now share one request
+  builder, so the measured size matches what the provider receives. See
+  [progress handoff](website/src/content/docs/library/progress-summary.md) and
+  `scripts/bench_progress_summary.py`.
+
 - **Generation sampling: `top_p` and `top_k`** — model defaults and capability
   are declared per model in `models.json` (`defaultTopP`, `defaultTopK`,
   `supportedParameters`); the effective values live on the session and are
@@ -96,6 +130,12 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   outcome fields (`result`, `output`, `error`), with credentials, ANSI escapes
   and home paths redacted, and is bounded to 160 characters. Markers written by
   older versions stay readable and re-pruning them remains a no-op.
+- **`bash` timeout contract on platforms that report a positive child exit** —
+  a killed child can report a positive return code (macOS observed 255, Linux
+  usually -9). The nonzero-exit branch converted the timeout into a generic
+  `RuntimeError`, so callers lost `timedOut`/`errorType: "TimeoutError"`. The
+  branch now excludes timed-out calls, keeping the structured result.
+  Regression: `test_timeout_keeps_structured_result_when_child_exits_positive`.
 
 ### Changed
 

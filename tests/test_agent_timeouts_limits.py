@@ -223,3 +223,34 @@ def test_mcp_timeout_compatibility_fallback_when_tools_default_unavailable(tmp_p
     )
     monkeypatch.setattr(agent.settings_manager, "get_tool_timeout_sec", lambda: (_ for _ in ()).throw(ValueError()))
     assert agent._effective_tool_timeout("remote", {}, None) == 120
+
+
+@pytest.mark.asyncio
+async def test_timeout_keeps_structured_result_when_child_exits_positive(monkeypatch: pytest.MonkeyPatch):
+    """macOS reports a positive return code (255) for a killed child.
+
+    The timeout contract must still return ``timedOut``/``TimeoutError``
+    instead of raising a generic RuntimeError for the nonzero exit.
+    """
+    from one.tools import bash as bash_module
+
+    class FakeProcess:
+        pid = 4242
+        returncode = 255
+
+        async def communicate(self) -> tuple[bytes, bytes]:
+            raise TimeoutError()
+
+        def kill(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return self.returncode
+
+    monkeypatch.setattr(bash_module, "_kill_process_group", lambda pid: None)
+    result = await bash_module._communicate_process(FakeProcess(), 0.01)  # type: ignore[arg-type]
+
+    assert result["ok"] is False
+    assert result["timedOut"] is True
+    assert result["errorType"] == "TimeoutError"
+    assert result["exitCode"] == 255
