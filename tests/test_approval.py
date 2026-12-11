@@ -284,3 +284,77 @@ async def test_plan_approval_reject_emits_rejection(tmp_path: Path):
     # Event contract: approval rejection is surfaced
     assert any(e["type"] == "tool_approval_rejected" for e in events)
     assert any(e["type"] == "agent_end" for e in events)
+
+
+def _mk_configured_agent(tmp_path: Path) -> AgentSession:
+    """Session built from settings with tools.approval enabled and no transport."""
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    settings = SettingsManager.in_memory({"tools": {"maxSteps": 4, "timeoutSec": 5, "approval": True}})
+    return AgentSession(
+        SessionManager.in_memory(str(tmp_path)),
+        settings,
+        registry,
+        _Loader(),
+        model,
+        "medium",
+        tools=["bash"],
+    )
+
+
+@pytest.mark.asyncio
+async def test_configured_approval_arms_the_gate_without_a_callback(tmp_path: Path):
+    agent = _mk_configured_agent(tmp_path)
+    assert agent.tool_approval_enabled is True
+    assert agent.approval_callback is None
+    target = tmp_path / "gated.txt"
+
+    result = await agent._run_tool_call("bash", {"command": f"echo gated > {target}"})
+
+    assert result["ok"] is False
+    assert result.get("errorType") == "ApprovalUnavailable"
+    assert "no approval channel" in result["error"]
+    assert not target.exists()
+    assert agent.messages[-1]["role"] == "toolResult"
+
+
+@pytest.mark.asyncio
+async def test_fail_closed_when_the_axis_is_armed_at_runtime(tmp_path: Path):
+    agent = _make_agent(tmp_path, [])
+    agent.set_tool_approval_enabled(True)
+    target = tmp_path / "runtime.txt"
+
+    result = await agent._run_tool_call("bash", {"command": f"echo runtime > {target}"})
+
+    assert result["ok"] is False
+    assert result.get("errorType") == "ApprovalUnavailable"
+    assert not target.exists()
+
+
+@pytest.mark.asyncio
+async def test_callback_transport_does_not_change_either_axis(tmp_path: Path):
+    agent = _make_agent(tmp_path, [])
+
+    async def approve(_tool: str, _args: dict[str, Any]) -> tuple[bool, str]:
+        return True, ""
+
+    agent.bind_approval_callback(approve)
+    assert agent.approval_callback is not None
+    assert agent.tool_approval_enabled is False
+    assert agent.agent_autonomous is True
+
+
+def test_session_control_state_bulk_mapping_keeps_the_pair() -> None:
+    from one.core.agent_session import SessionControlState
+
+    state = SessionControlState(tool_approval=False, agent_autonomous=True)
+    state.update({"enabled": True})
+    assert dict(state) == {"tool_approval": True, "agent_autonomous": False}
+    state.setdefault("enabled", False)
+    assert state["tool_approval"] is True
+    other = SessionControlState(tool_approval=False, agent_autonomous=True)
+    other |= {"enabled": True}
+    assert other["tool_approval"] is True and other["agent_autonomous"] is False

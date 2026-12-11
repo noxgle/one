@@ -130,7 +130,8 @@ Current application shortcuts are:
 | `Ctrl+C` | Abort turn |
 | `Ctrl+L` | Clear stream |
 | `Ctrl+Q` | Quit |
-| `Ctrl+Z` | Toggle cooperation |
+| `Ctrl+Z` | Toggle tool approval |
+| `Ctrl+Y` | Toggle agent autonomy (questions) |
 | `Alt+A` / `Alt+R` | Approve / reject the pending tool approval |
 | `Ctrl+S` | Toggle subagents |
 | `Ctrl+O` | Toggle bash output |
@@ -290,6 +291,8 @@ one --mode json "summarize README.md"
 
 Text and JSON modes consume positional messages; they do not read prompts from
 stdin and do not offer an interactive approval, question, or steering channel.
+They therefore reject `--no-autonomous`, and if tool approval is enabled they
+fail closed on gated calls instead of running them without consent.
 The one-shot JSON shape is `{"messages": [...]}`. It is not the result schema
 of `one run --json` and it is not JSON-RPC. `--mode json` still shows the
 startup banner unless `quietStartup` is configured. A print-mode invocation

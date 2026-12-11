@@ -342,3 +342,223 @@ async def test_print_json_exposes_last_run(tmp_path: Path, capsys):
     data = json.loads(capsys.readouterr().out)
     assert data["run"]["runId"]
     assert data["run"]["nodes"][0]["subtreeUsage"]["unknownCost"] >= 0
+
+
+@pytest.mark.asyncio
+async def test_run_mode_rejects_armed_approval_without_transport(tmp_path: Path, capsys):
+    """An armed gate without a channel must not silently execute gated tools."""
+    host = _mk_host(
+        tmp_path,
+        ['{"tool":"finish","args":{"summary":"done","goal_success":true}}'],
+    )
+    host.session.set_tool_approval_enabled(True)
+    code = await run_run_mode(host, {"task": "go"})
+    assert code == 2
+    assert "no approval channel" in capsys.readouterr().err
+
+
+@pytest.mark.asyncio
+async def test_configured_approval_uses_stdin_transport_in_run_mode(tmp_path: Path):
+    host = _mk_host(
+        tmp_path,
+        ['{"tool":"bash","args":{"command":"echo gated > %s"}}' % (tmp_path / "gated.txt"),
+         '{"tool":"finish","args":{"summary":"done","goal_success":true}}'],
+    )
+    host.session.settings_manager.set_tool_approval(True)
+    host.session.set_tool_approval_enabled(True)
+    host.session.bind_approval_callback(lambda *_: asyncio.sleep(0, result=(False, "denied by test")))
+    code = await run_run_mode(host, {"task": "go"})
+    assert code == 0
+    assert not (tmp_path / "gated.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_print_mode_honours_configured_approval_and_fails_closed(tmp_path: Path, capsys):
+    from one.modes.print_mode import run_print_mode
+
+    host = _mk_host(
+        tmp_path,
+        ['{"tool":"bash","args":{"command":"echo gated > %s"}}' % (tmp_path / "print.txt"),
+         '{"tool":"finish","args":{"summary":"done","goal_success":true}}'],
+    )
+    host.session.settings_manager.set_tool_approval(True)
+    code = await run_print_mode(host, {"mode": "text", "messages": ["go"]})
+    assert code == 0
+    assert not (tmp_path / "print.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_print_mode_rejects_non_autonomous_configuration(tmp_path: Path, capsys):
+    from one.modes.print_mode import run_print_mode
+
+    host = _mk_host(tmp_path, ['{"tool":"finish","args":{"summary":"done","goal_success":true}}'])
+    host.session.set_agent_autonomous(False)
+    code = await run_print_mode(host, {"mode": "text", "messages": ["go"]})
+    assert code == 2
+    assert "no answer channel" in capsys.readouterr().err
+
+
+V2_RUN_QUESTIONS = [
+    {
+        "id": "scope",
+        "question": "Which scope?",
+        "options": [
+            {"id": "full", "label": "Whole repo"},
+            {"id": "module", "label": "One module"},
+            {"id": "docs", "label": "Docs only"},
+        ],
+        "recommended_option": "module",
+        "recommendation_reason": "The change is local.",
+    },
+    {
+        "id": "tests",
+        "question": "Which tests?",
+        "options": [
+            {"id": "unit", "label": "Unit only"},
+            {"id": "integration", "label": "Integration only"},
+            {"id": "both", "label": "Unit and integration"},
+        ],
+        "recommended_option": "both",
+        "recommendation_reason": "The change crosses a boundary.",
+    },
+]
+
+
+@pytest.mark.asyncio
+async def test_run_mode_answer_file_carries_the_full_v2_form(tmp_path: Path):
+    """The question document includes options, ids and the schema version."""
+    from one.modes.run_mode import HeadlessAnswerFile, _question_document
+
+    event = {
+        "type": "ask_user",
+        "id": "req-1",
+        "schemaVersion": 2,
+        "legacy": False,
+        "question": "Agent needs to clarify 2 decisions.",
+        "questions": V2_RUN_QUESTIONS,
+    }
+    document = _question_document(event)
+    assert document["schemaVersion"] == 2
+    assert document["additional_text_allowed"] is True
+    assert [q["id"] for q in document["questions"]] == ["scope", "tests"]
+    assert [len(q["options"]) for q in document["questions"]] == [3, 3]
+    assert document["questions"][0]["recommended_option"] == "module"
+
+    path = tmp_path / "question.json"
+    HeadlessAnswerFile(path).write_question(document)
+    written = json.loads(path.read_text(encoding="utf-8"))
+    assert written["kind"] == "question"
+    assert written["questions"][1]["options"][2] == {"id": "both", "label": "Unit and integration"}
+
+
+@pytest.mark.asyncio
+async def test_run_mode_answer_file_round_trips_a_structured_answer(tmp_path: Path):
+    host = _mk_host(
+        tmp_path,
+        [
+            json.dumps({"tool": "ask_user", "args": {"questions": V2_RUN_QUESTIONS}}),
+            '{"tool":"finish","args":{"summary":"answered","goal_success":true}}',
+            "DONE",
+        ],
+        cooperation=True,
+    )
+    host.session.set_agent_autonomous(False)
+    answer_file = tmp_path / "answers.json"
+    task = asyncio.create_task(run_run_mode(host, {"task": "go", "answer_file": str(answer_file)}))
+    for _ in range(200):
+        if answer_file.exists() and "Which scope?" in answer_file.read_text(encoding="utf-8"):
+            break
+        await asyncio.sleep(0.05)
+    answer_file.write_text(
+        json.dumps(
+            {
+                "answers": [
+                    {"questionId": "scope", "selected_option": "docs"},
+                    {"questionId": "tests", "selected_option": "custom", "answer_text": "Smoke only"},
+                ],
+                "additional_text": "Keep it minimal.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    code = await asyncio.wait_for(task, timeout=10)
+    assert code == 0
+    tool_results = [m for m in host.session.messages if m.get("role") == "toolResult"]
+    payload = None
+    for message in tool_results:
+        content = json.loads(message.get("content", "{}"))
+        if content.get("tool") == "ask_user":
+            payload = json.loads(content["result"])
+    assert payload is not None
+    assert [a["selected_option"] for a in payload["answers"]] == ["docs", "custom"]
+    assert payload["answers"][1]["answer_text"] == "Smoke only"
+    assert payload["additional_text"] == "Keep it minimal."
+
+
+@pytest.mark.asyncio
+async def test_run_mode_no_answer_file_releases_a_form_with_recommendations(tmp_path: Path):
+    host = _mk_host(
+        tmp_path,
+        [
+            json.dumps({"tool": "ask_user", "args": {"questions": V2_RUN_QUESTIONS}}),
+            '{"tool":"finish","args":{"summary":"done","goal_success":true}}',
+            "DONE",
+        ],
+        cooperation=True,
+    )
+    host.session.set_agent_autonomous(False)
+    code = await run_run_mode(host, {"task": "go"})
+    assert code == 0
+    tool_results = [m for m in host.session.messages if m.get("role") == "toolResult"]
+    payload = None
+    for message in tool_results:
+        content = json.loads(message.get("content", "{}"))
+        if content.get("tool") == "ask_user":
+            payload = json.loads(content["result"])
+    assert payload is not None
+    assert payload["cancelled"] is True
+    assert [a["selected_option"] for a in payload["answers"]] == ["module", "both"]
+
+
+@pytest.mark.asyncio
+async def test_run_mode_answer_file_rewrites_an_invalid_answer(tmp_path: Path):
+    """A validation error is reported back instead of silently using the default."""
+    host = _mk_host(
+        tmp_path,
+        [
+            json.dumps({"tool": "ask_user", "args": {"questions": V2_RUN_QUESTIONS[:1]}}),
+            '{"tool":"finish","args":{"summary":"answered","goal_success":true}}',
+            "DONE",
+        ],
+        cooperation=True,
+    )
+    host.session.set_agent_autonomous(False)
+    answer_file = tmp_path / "answers.json"
+    task = asyncio.create_task(run_run_mode(host, {"task": "go", "answer_file": str(answer_file)}))
+    for _ in range(200):
+        if answer_file.exists() and "Which scope?" in answer_file.read_text(encoding="utf-8"):
+            break
+        await asyncio.sleep(0.05)
+    answer_file.write_text(
+        json.dumps({"answers": [{"questionId": "scope", "selected_option": "zzz"}]}), encoding="utf-8"
+    )
+    for _ in range(200):
+        document = json.loads(answer_file.read_text(encoding="utf-8"))
+        if document.get("error"):
+            break
+        await asyncio.sleep(0.05)
+    assert "not one of its options" in json.loads(answer_file.read_text(encoding="utf-8"))["error"]
+    answer_file.write_text(
+        json.dumps({"answers": [{"questionId": "scope", "selected_option": "docs"}]}), encoding="utf-8"
+    )
+    code = await asyncio.wait_for(task, timeout=10)
+    assert code == 0
+    payload = None
+    for message in host.session.messages:
+        if message.get("role") == "toolResult":
+            content = json.loads(message.get("content", "{}"))
+            if content.get("tool") == "ask_user":
+                payload = json.loads(content["result"])
+    assert payload is not None
+    assert payload["answers"][0]["selected_option"] == "docs"
+    assert "cancelled" not in payload

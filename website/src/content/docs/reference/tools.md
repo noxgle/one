@@ -279,7 +279,7 @@ Prompt syntax: `{evidenceId, offset?, maxChars?}  # retrieve a bounded chunk of 
 
 ## finish
 
-End the task with a terminal summary and success flag. When cooperation has an active ask_user tool, do not use finish to ask for missing information or escalate a question.
+End the task with a terminal summary and success flag. When ask_user is available and agent autonomy is off, do not use finish to ask for missing information or escalate a question.
 
 Default list: yes.
 
@@ -332,11 +332,11 @@ Prompt syntax: `{plan: [{step, status}]}  # status is pending|in_progress|comple
 
 ## ask_user
 
-Ask the human one necessary question and wait for their answer, then continue the same task. Use for preferences, materially ambiguous requirements after available context is read, or unapproved destructive, security, account, or authorization decisions; not routine details or approvals handled elsewhere. Args: 'question' (str, required); optional 'timeoutSec' (int).
+Ask the human necessary decisions and wait for their answer, then continue the same task. Use for preferences, materially ambiguous requirements after available context is read, or unapproved destructive, security, account, or authorization decisions; not routine details or approvals handled elsewhere. Args: either the legacy open 'question' (str) with optional 'timeoutSec' (int), or 'questions' (1-8). Each question needs 'id', 'question', exactly 3 distinct 'options' ({id,label}), one 'recommended_option' id and 'recommendation_reason'. Give concrete context-specific choices, never generic Yes/No for design decisions. The runtime adds a fourth 'custom' free-text choice per question and optional shared 'additional_text'.
 
 Default list: yes.
 
-Prompt syntax: `{question, timeoutSec?}  # for necessary preferences, materially ambiguous requirements, or unapproved destructive/security/account decisions; waits for one human answer, then continue the same task`
+Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3, recommended_option, recommendation_reason}], timeoutSec?}  # 1-8 grouped decisions; runtime adds a 'custom' free-text choice per question and shared additional_text; questions never approve tools`
 
 ```json
 {
@@ -347,10 +347,94 @@ Prompt syntax: `{question, timeoutSec?}  # for necessary preferences, materially
     },
     "timeoutSec": {
       "type": "integer"
+    },
+    "questions": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "question": {
+            "type": "string",
+            "minLength": 1
+          },
+          "options": {
+            "type": "array",
+            "minItems": 3,
+            "maxItems": 3,
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "label": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "id",
+                "label"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "recommended_option": {
+            "type": "string",
+            "minLength": 1
+          },
+          "recommendation_reason": {
+            "type": "string",
+            "minLength": 1
+          },
+          "recommendation": {
+            "type": "string",
+            "enum": [
+              "yes",
+              "no"
+            ]
+          }
+        },
+        "required": [
+          "question",
+          "recommendation_reason"
+        ],
+        "anyOf": [
+          {
+            "required": [
+              "id",
+              "options",
+              "recommended_option"
+            ]
+          },
+          {
+            "required": [
+              "recommendation"
+            ]
+          }
+        ],
+        "additionalProperties": false
+      }
     }
   },
-  "required": [
-    "question"
+  "anyOf": [
+    {
+      "required": [
+        "question"
+      ]
+    },
+    {
+      "required": [
+        "questions"
+      ]
+    }
   ],
   "additionalProperties": false
 }

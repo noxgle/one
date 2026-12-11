@@ -106,12 +106,56 @@ all_tools: dict[str, ToolDef] = {
     "ls": ToolDef("ls", "List directory contents", ls_tool, {"type":"object","properties":{"path":{"type":"string"}},"additionalProperties":False}),
     # Dispatched by AgentSession because evidence is scoped to the active session.
     "evidence_read": ToolDef("evidence_read", "Read a bounded chunk of durable tool evidence by evidenceId; never re-runs the original tool", lambda: {}, {"type":"object","properties":{"evidenceId":{"type":"string"},"offset":{"type":"integer"},"maxChars":{"type":"integer"}},"required":["evidenceId"],"additionalProperties":False}),
-    "finish": ToolDef("finish", "End the task with a terminal summary and success flag. When cooperation has an active ask_user tool, do not use finish to ask for missing information or escalate a question.", finish_tool, {"type":"object","properties":{"summary":{"type":"string"},"goal_success":{"type":"boolean"}},"required":["summary","goal_success"],"additionalProperties":False}),
+    "finish": ToolDef("finish", "End the task with a terminal summary and success flag. When ask_user is available and agent autonomy is off, do not use finish to ask for missing information or escalate a question.", finish_tool, {"type":"object","properties":{"summary":{"type":"string"},"goal_success":{"type":"boolean"}},"required":["summary","goal_success"],"additionalProperties":False}),
     "plan": ToolDef("plan", "Store an execution plan for the current task; visible on every step", plan_tool, {"type":"object","properties":{"plan":{"type":"array","items":{"type":"object"}}},"required":["plan"],"additionalProperties":False}),
     "ask_user": ToolDef(
         "ask_user",
-        "Ask the human one necessary question and wait for their answer, then continue the same task. Use for preferences, materially ambiguous requirements after available context is read, or unapproved destructive, security, account, or authorization decisions; not routine details or approvals handled elsewhere. Args: 'question' (str, required); optional 'timeoutSec' (int).",
-        ask_user_tool, {"type":"object","properties":{"question":{"type":"string"},"timeoutSec":{"type":"integer"}},"required":["question"],"additionalProperties":False},
+        "Ask the human necessary decisions and wait for their answer, then continue the same task. Use for preferences, materially ambiguous requirements after available context is read, or unapproved destructive, security, account, or authorization decisions; not routine details or approvals handled elsewhere. Args: either the legacy open 'question' (str) with optional 'timeoutSec' (int), or 'questions' (1-8). Each question needs 'id', 'question', exactly 3 distinct 'options' ({id,label}), one 'recommended_option' id and 'recommendation_reason'. Give concrete context-specific choices, never generic Yes/No for design decisions. The runtime adds a fourth 'custom' free-text choice per question and optional shared 'additional_text'.",
+        ask_user_tool,
+        {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string"},
+                "timeoutSec": {"type": "integer"},
+                "questions": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 8,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "id": {"type": "string", "minLength": 1},
+                            "question": {"type": "string", "minLength": 1},
+                            "options": {
+                                "type": "array",
+                                "minItems": 3,
+                                "maxItems": 3,
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "id": {"type": "string", "minLength": 1},
+                                        "label": {"type": "string", "minLength": 1},
+                                    },
+                                    "required": ["id", "label"],
+                                    "additionalProperties": False,
+                                },
+                            },
+                            "recommended_option": {"type": "string", "minLength": 1},
+                            "recommendation_reason": {"type": "string", "minLength": 1},
+                            "recommendation": {"type": "string", "enum": ["yes", "no"]},
+                        },
+                        "required": ["question", "recommendation_reason"],
+                        "anyOf": [
+                            {"required": ["id", "options", "recommended_option"]},
+                            {"required": ["recommendation"]},
+                        ],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+            "anyOf": [{"required": ["question"]}, {"required": ["questions"]}],
+            "additionalProperties": False,
+        },
     ),
     "spawn_subagent": ToolDef(
         "spawn_subagent",

@@ -664,13 +664,13 @@ async def test_native_cooperation_prompt_and_schemas_follow_runtime_toggle(tmp_p
     agent.answer_question(question_id, "yes")
     await task
 
-    assert "Cooperation is ON. The ask_user tool is active." in provider.requests[0][0]["content"]
+    assert "Agent autonomy is OFF, so you may ask the human to decide." in provider.requests[0][0]["content"]
     assert "ask_user" in {schema["name"] for schema in provider.tool_schemas[0]}
     native_question = next(message for message in provider.requests[1] if message.get("_nativeToolCalls"))
     assert native_question["_nativeToolCalls"][0]["id"] == "ask-guidance"
     question_result = next(message for message in provider.requests[1] if message.get("_nativeToolCallId") == "ask-guidance")
     assert "yes" in question_result["content"]
-    assert "Cooperation is OFF. ask_user is unavailable" in provider.requests[2][0]["content"]
+    assert "Agent autonomy is ON, so ask_user is unavailable" in provider.requests[2][0]["content"]
     assert "ask_user" not in {schema["name"] for schema in provider.tool_schemas[2]}
     assert agent.get_last_finish_result()["goalSuccess"] is True
 

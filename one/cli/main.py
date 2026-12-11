@@ -30,6 +30,36 @@ from one.tools.index import DEFAULT_TOOL_NAMES, all_tools
 from .args import parse_args, print_help
 
 
+def _apply_control_overrides(
+    session: Any,
+    approval: bool | None,
+    autonomous: bool | None,
+    approval_callback: Any = None,
+    *,
+    close_reason: str = "Tool approval disabled",
+) -> None:
+    """Apply per-run axis overrides without persisting them.
+
+    ``None`` keeps configuration-derived state.  The approval transport is only
+    bound when approval is on, and removing it never flips the autonomy axis.
+    """
+    if approval is not None:
+        session.set_tool_approval_enabled(bool(approval), reason=close_reason)
+    # Bind only when the effective gate is armed; ``None`` follows the
+    # settings-derived axis already applied at construction.
+    effective_approval = bool(getattr(session, "tool_approval_enabled", False))
+    if effective_approval and approval_callback is not None:
+        bind = getattr(session, "bind_approval_callback", None)
+        if callable(bind):
+            bind(approval_callback)
+    elif not effective_approval:
+        bind = getattr(session, "bind_approval_callback", None)
+        if callable(bind):
+            bind(None)
+    if autonomous is not None:
+        session.set_agent_autonomous(bool(autonomous))
+
+
 def _parse_params(raw: list[str]) -> tuple[dict[str, str], list[str]]:
     """Parse --param name=value pairs into a dict; returns (params, errors)."""
     params: dict[str, str] = {}
@@ -235,6 +265,8 @@ async def _run(argv: list[str]) -> int:
             no_subagents=parsed.no_subagents,
             no_bash_output=parsed.no_bash_output,
             cooperation=parsed.cooperation,
+            tool_approval=parsed.confirm_tools,
+            agent_autonomous=parsed.autonomous,
             continue_session=parsed.continue_session,
             resume=parsed.resume,
             fork=parsed.fork,
@@ -624,8 +656,9 @@ async def _run(argv: list[str]) -> int:
             print(f"one v{VERSION}", flush=True)
 
         if parsed.command == "run":
-            if parsed.cooperation:
-                host.session.approval_callback = _headless_approval_prompt
+            _apply_control_overrides(
+                host.session, parsed.confirm_tools, parsed.autonomous, _headless_approval_prompt
+            )
             return await run_run_mode(
                 host,
                 {
@@ -636,10 +669,16 @@ async def _run(argv: list[str]) -> int:
                     "steer_file": parsed.steer_file,
                     "agentDir": agent_dir,
                     "images": image_refs,
+                    "autonomous": parsed.autonomous,
                 },
             )
 
         if parsed.print_mode or parsed.mode in {"text", "json"}:
+            # These modes have no interactive answer or approval channel.
+            # Approval is fail-closed (see run_print_mode) and never silently
+            # granted; per-run axes are applied here, but validation already
+            # rejected --no-autonomous for this mode.
+            _apply_control_overrides(host.session, parsed.confirm_tools, parsed.autonomous)
             code = await run_print_mode(
                 host,
                 {
@@ -652,6 +691,9 @@ async def _run(argv: list[str]) -> int:
             return code
 
         if parsed.mode == "rpc":
+            _apply_control_overrides(
+                host.session, parsed.confirm_tools, parsed.autonomous
+            )
             await run_rpc_mode(host, initial_images=image_refs)
             return 0
 
@@ -662,12 +704,25 @@ async def _run(argv: list[str]) -> int:
                     "verbose": parsed.verbose,
                     "theme": settings.get_theme(),
                     "cooperation": parsed.cooperation,
+                    "tool_approval": parsed.confirm_tools,
+                    "agent_autonomous": parsed.autonomous,
                 },
             )
             await tui.run()
             return 0
 
-        interactive = InteractiveMode(host, {"verbose": parsed.verbose, "cooperation": parsed.cooperation})
+        _apply_control_overrides(
+            host.session, parsed.confirm_tools, parsed.autonomous, None
+        )
+        interactive = InteractiveMode(
+            host,
+            {
+                "verbose": parsed.verbose,
+                "cooperation": parsed.cooperation,
+                "tool_approval": parsed.confirm_tools,
+                "agent_autonomous": parsed.autonomous,
+            },
+        )
         await interactive.run()
         return 0
     finally:
@@ -689,9 +744,17 @@ async def _headless_approval_prompt(tool_name: str, args: dict[str, Any]) -> tup
     """Cooperation gate for headless runs: ask on stdin, default deny on EOF."""
     import sys
 
-    print(f"\n[cooperation] Approve {tool_name}? args={json.dumps(args, ensure_ascii=False)[:300]}")
-    print("[cooperation] y = approve, n = reject (optionally add a reason, e.g. 'n: reason')")
-    sys.stdout.flush()
+    # The approval channel must never corrupt a machine-readable stdout
+    # contract (`one run --json`, pipelines).  Prompts go to stderr.
+    print(
+        f"\n[approval] Approve {tool_name}? args={json.dumps(args, ensure_ascii=False)[:300]}",
+        file=sys.stderr,
+    )
+    print(
+        "[approval] y = approve, n = reject (optionally add a reason, e.g. 'n: reason')",
+        file=sys.stderr,
+    )
+    sys.stderr.flush()
     try:
         line = (await asyncio.to_thread(sys.stdin.readline)).strip()
     except Exception:

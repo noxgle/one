@@ -103,6 +103,9 @@ class _DummySettings:
     def set_tool_approval(self, enabled: bool, persist: bool = True) -> None:  # noqa: ARG002
         self._global.setdefault("tools", {})["approval"] = bool(enabled)
 
+    def set_agent_autonomous(self, enabled: bool, persist: bool = True) -> None:  # noqa: ARG002
+        self._global.setdefault("agent", {})["autonomous"] = bool(enabled)
+
     def set_bash_show_output(self, enabled: bool) -> None:
         self._global.setdefault("bash", {})["showOutput"] = bool(enabled)
 
@@ -907,11 +910,11 @@ async def test_interactive_ctrl_a_toggles_cooperation(monkeypatch, capsys):
     await mode.run()
     out = capsys.readouterr().out
     # First Ctrl+A enables, second disables, third enables again.
-    assert "[Cooperation] enabled: mutating tools" in out
-    assert "[Cooperation] disabled: all tools run freely" in out
-    assert out.index("[Cooperation] enabled: mutating tools") < out.index("[Cooperation] disabled: all tools run freely")
+    assert "[Approval] enabled: gated tools ask first" in out
+    assert "[Approval] disabled: tools run freely" in out
+    assert out.index("[Approval] enabled: gated tools ask first") < out.index("[Approval] disabled: tools run freely")
     # Status line reflects the current state.
-    assert "coop:on" in out
+    assert "approval:on" in out
     # Ctrl+A must never be forwarded to session.prompt.
     assert session.prompt_calls == []
     # Final state: enabled.
@@ -929,6 +932,25 @@ async def test_interactive_cooperation_commands_persist_setting(monkeypatch, cap
     assert "[Cooperation] enabled" in capsys.readouterr().out
     assert session.approval_callback is None
     assert session.settings_manager.get_tool_approval() is False
+
+
+@pytest.mark.asyncio
+async def test_interactive_approval_and_autonomy_commands_are_independent(monkeypatch, capsys):
+    session = _DummySession()
+    mode = InteractiveMode(_DummyHost(session))
+    monkeypatch.setattr(
+        "builtins.input", _mk_input(["/approval on", "/autonomous off", "/autonomous", "/exit"])
+    )
+    await mode.run()
+    out = capsys.readouterr().out
+
+    assert "[Approval] enabled" in out
+    assert "[Autonomy] disabled: the agent may ask questions" in out
+    assert '"enabled": false' in out
+    assert session.settings_manager.get_tool_approval() is True
+    # /approval must not have changed autonomy; it runs before the explicit
+    # /autonomous off command, so the end state is off but only by that command.
+    assert session.settings_manager._global.get("agent", {}).get("autonomous") is False
 
 
 class _EventSession(_DummySession):
@@ -1209,3 +1231,71 @@ async def test_interactive_handoff_validation_and_switch(monkeypatch, capsys):
     assert "Original session unchanged" in out
     assert seen == [("goal", "brief")]
     assert host.session is replacement
+
+
+V2_QUESTION = {
+    "id": "scope",
+    "question": "Which scope?",
+    "options": [
+        {"id": "full", "label": "Whole repo"},
+        {"id": "module", "label": "One module"},
+        {"id": "docs", "label": "Docs only"},
+    ],
+    "recommended_option": "module",
+    "recommendation_reason": "The change is local.",
+}
+
+
+def test_interactive_question_options_are_numbered_with_recommendation() -> None:
+    from one.modes.interactive_mode import _format_question_options
+
+    assert _format_question_options(V2_QUESTION) == [
+        "  1. Whole repo",
+        "  2. One module (recommended)",
+        "  3. Docs only",
+        "  c. Custom answer",
+    ]
+
+
+@pytest.mark.parametrize(
+    "answers,expected",
+    [
+        # Empty Enter keeps the recommendation.
+        ([""], {"questionId": "scope", "selected_option": "module"}),
+        # A listed number selects that option.
+        (["1"], {"questionId": "scope", "selected_option": "full"}),
+        (["3"], {"questionId": "scope", "selected_option": "docs"}),
+        # Custom requires text and carries it.
+        (["c", "Global and project"], {
+            "questionId": "scope", "selected_option": "custom", "answer_text": "Global and project",
+        }),
+        # Empty custom text falls back to the recommendation.
+        (["c", "   "], {"questionId": "scope", "selected_option": "module"}),
+        # Unknown input falls back to the recommendation.
+        (["zzz"], {"questionId": "scope", "selected_option": "module"}),
+        (["9"], {"questionId": "scope", "selected_option": "module"}),
+    ],
+)
+def test_interactive_choose_question_answer(answers: list[str], expected: dict[str, Any]) -> None:
+    from one.modes.interactive_mode import _choose_question_answer
+
+    queue = iter(answers + [""] * 4)
+    result = _choose_question_answer(V2_QUESTION, lambda _prompt: next(queue))
+    assert result == expected
+
+
+def test_interactive_question_text_is_sanitized() -> None:
+    from one.modes.interactive_mode import _format_question_options
+
+    question = {
+        "id": "scope",
+        "question": "Which?",
+        "options": [
+            {"id": "a", "label": "\x1b[31mRED\x1b[0m"},
+            {"id": "b", "label": "B"},
+            {"id": "c", "label": "C"},
+        ],
+        "recommended_option": "b",
+        "recommendation_reason": "x",
+    }
+    assert _format_question_options(question)[0] == "  1. RED"

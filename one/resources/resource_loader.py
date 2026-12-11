@@ -228,7 +228,7 @@ TOOL_ARG_SCHEMAS: dict[str, str] = {
     "finish": "{summary, goal_success}  # terminal task result with full summary or answer; do not use summary to ask for missing information when ask_user is available",
     "plan": "{plan: [{step, status}]}  # status is pending|in_progress|completed|blocked; send the complete plan on every update",
     "spawn_subagent": "{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {\"task\":\"inspect X\"}; {\"tasks\":[\"inspect X\",\"inspect Y\"]}. Optional mcp_servers is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout; numeric temperature overrides temperatureMode, otherwise inherits parent",
-    "ask_user": "{question, timeoutSec?}  # for necessary preferences, materially ambiguous requirements, or unapproved destructive/security/account decisions; waits for one human answer, then continue the same task",
+    "ask_user": "{question} or {questions:[{id, question, options:[{id,label}]x3, recommended_option, recommendation_reason}], timeoutSec?}  # 1-8 grouped decisions; runtime adds a 'custom' free-text choice per question and shared additional_text; questions never approve tools",
     "apply_patch": "{patchText, progress_summary?}  # non-empty string in OpenCode patch format, NOT ---/+++ unified diff. Exact Update example: *** Begin Patch\n*** Update File: file.txt\n@@\n-old\n+new\n*** End Patch. For updates, prefix unchanged context lines with a space; read the current file first. Matches are exact; ambiguous hunks fail and there is no fuzzy matching. On mismatch re-read and rebuild the patch. Supports Add/Update/Delete/Move; Add/Move targets must be absent; conflicts and symlinks rejected; staged backup/rollback-protected",
     "read_image": "{path}  # read an image file and return its content as a base64-encoded blob with metadata",
     "web_connect": "{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text",
@@ -267,7 +267,7 @@ PLANNING RULES
 - If a plan exists: continue execution within the existing plan; adapt inside the plan instead of creating a new one.
 
 - Do not assume every request is read-only planning. The active read-only Plan Mode reminder applies only when Plan Mode is explicitly activated or required by task policy.
-- When Plan Mode is active and cooperation mode is enabled, the existing cooperation approval callback handles the pause after successful plan creation; do not add another approval gate. Without cooperation mode, continue according to the original execution request.
+- When Plan Mode is active and the tool approval gate is enabled, the existing approval callback handles the pause after successful plan creation; do not add another approval gate. Without that gate, continue according to the original execution request.
 
 After creating a plan, do not call finish immediately. Execute the planned steps and verify the result first. A plan is not task completion.
 
@@ -308,7 +308,7 @@ RESOURCE CONTROL
 CONSTRAINTS
 - Each command runs in an isolated shell (no persistent cd).
 - No interactive tools (nano, vim, top, etc.).
-- Follow the current runtime cooperation instructions for whether human questions are available.
+- Follow the current runtime autonomy instructions for whether human questions are available.
 
 CONTEXT OPTIMIZATION
 - If input data is large, use read/grep to distill it BEFORE further steps.

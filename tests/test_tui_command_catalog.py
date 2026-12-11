@@ -22,7 +22,7 @@ def test_catalog_contains_ordered_actions_and_categories() -> None:
 
     assert [action.id for action in actions] == [
         "sessions", "new", "handoff", "stats", "history", "model", "models", "preset", "thinking", "temperature", "agents",
-        "cooperation", "subagents", "details", "mcp", "theme", "layout", "sidebar", "shortcuts", "help",
+        "approval", "autonomous", "subagents", "details", "mcp", "theme", "layout", "sidebar", "shortcuts", "help",
         "clear", "quit",
     ]
     assert [action.category for action in actions] == sorted(
@@ -31,14 +31,15 @@ def test_catalog_contains_ordered_actions_and_categories() -> None:
     )
     assert {action.category for action in actions} == {"Session", "Model & agent", "Tools & access", "Appearance", "Help"}
     assert {action.command for action in actions if action.command} == {
-        "/sessions", "/new", "/handoff", "/stats", "/history", "/model", "/thinking", "/temperature", "/cooperation", "/mcp", "/layout", "/sidebar", "/help",
+        "/sessions", "/new", "/handoff", "/stats", "/history", "/model", "/thinking", "/temperature", "/approval", "/autonomous", "/mcp", "/layout", "/sidebar", "/help",
     }
 
 
 def test_catalog_state_controls_disabled_and_toggle_actions() -> None:
     actions = {action.id: action for action in command_actions({
         "streaming": True,
-        "cooperation": True,
+        "tool_approval": True,
+        "agent_autonomous": False,
         "subagents": True,
         "subagents_hard_disabled": True,
         "details": True,
@@ -52,9 +53,20 @@ def test_catalog_state_controls_disabled_and_toggle_actions() -> None:
     assert actions["sessions"].disabled_reason == "Sessions are unavailable in this mode."
     assert actions["subagents"].enabled is False
     assert "--no-subagents" in actions["subagents"].disabled_reason
-    assert (actions["cooperation"].title, actions["cooperation"].shortcut) == ("Disable cooperation", "ON")
+    assert (actions["approval"].title, actions["approval"].shortcut) == ("Disable tool approval", "Ctrl+Z")
+    assert (actions["autonomous"].title, actions["autonomous"].shortcut) == ("Enable agent autonomy", "Ctrl+Y")
     assert (actions["subagents"].title, actions["subagents"].shortcut) == ("Disable subagents", "ON")
     assert (actions["details"].title, actions["details"].shortcut) == ("Disable details", "ON")
+
+
+def test_catalog_axes_are_independent() -> None:
+    approval_only = {a.id: a for a in command_actions({"tool_approval": True, "agent_autonomous": True})}
+    autonomy_only = {a.id: a for a in command_actions({"tool_approval": False, "agent_autonomous": False})}
+
+    assert approval_only["approval"].title == "Disable tool approval"
+    assert approval_only["autonomous"].title == "Disable agent autonomy"
+    assert autonomy_only["approval"].title == "Enable tool approval"
+    assert autonomy_only["autonomous"].title == "Enable agent autonomy"
 
 
 def test_search_preserves_catalog_for_blank_query_and_matches_polish_aliases() -> None:

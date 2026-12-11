@@ -33,3 +33,40 @@ and prompt events by `requestId` where present; do not assume every event has
 an ID. Keep reading stdout while writing commands. For command-specific fields,
 error cases and events consult `one/modes/rpc_mode.py` and
 `tests/test_rpc_mode.py`; this guide does not claim a complete protocol schema.
+
+## Human interaction in RPC
+
+`ask_user` availability follows `agent.autonomous`, not tool approval. Two
+independent channels exist; do not conflate them.
+
+### Questions
+
+- Server events: a line with `type: "ask_user"`, an `id`, `question`,
+  `schemaVersion` and, for a form, `questions[]`. Each question carries its
+  model-authored `id`, exactly three `options` (`{"id","label"}`),
+  `recommended_option` and `recommendation_reason`. The runtime adds the fourth
+  `custom` choice. `schemaVersion: 1` marks the adapted two-option form.
+- `get_pending_questions` returns the same form (plus `schemaVersion`), so a
+  reconnecting client can recover without replaying events.
+- `answer_question` accepts the legacy `{"questionId":"…","answer":"text"}` for
+  an open question, or a structured
+  `{"questionId":"…","answers":[{"questionId":"…","selected_option":"migration"},
+  {"questionId":"…","selected_option":"custom","answer_text":"Global then project"}],
+  "additional_text":"…"}`. Sending plain text for a multi-question form is
+  rejected with an error instead of dropping answers. Add
+  `"cancelled":true,"reason":"…"` to release a form with the recommendations.
+  The whole form is one answer, and `answer_question` never resolves approval.
+
+### Tool approval
+
+- Server event: `{"type":"tool_approval_request","approvalId":"…","tool":"…","origin":"main","displayArgs":"…","epoch":N}`.
+  A `tui_approval_request` is also emitted for legacy TUI consumers.
+- `get_pending_approvals` returns the currently active request (if any).
+- Resolve with `{"type":"approval_resolve","approvalId":"…","approved":false,"reason":"why","epoch":N}`.
+  A stale ID or epoch is rejected. `answer_question` never resolves an approval.
+- Axis control: `get_tool_approval` (now includes `agentAutonomous`),
+  `get_agent_autonomy`, `set_tool_approval`, and `set_agent_autonomy`, each with
+  a boolean `enabled`. Setting one axis never changes the other.
+
+Approval requires a client that can answer; if none is attached the request
+fails closed. Keep stdout protocol-only in every case.

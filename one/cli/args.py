@@ -57,6 +57,8 @@ class ParsedArgs:
     offline: bool = False
     verbose: bool = False
     cooperation: bool = False
+    confirm_tools: bool | None = None
+    autonomous: bool | None = None
     no_subagents: bool = False
     no_bash_output: bool = False
     run_task: str | None = None
@@ -165,7 +167,34 @@ def parse_args(argv: list[str]) -> ParsedArgs:
         "--cooperation",
         action="store_true",
         help="Cooperation mode: ask the user before running mutating tools (bash/write/edit/plan/apply_patch); "
-        "rejections require a reason that is fed back to the model.",
+        "rejections require a reason that is fed back to the model. Legacy alias for "
+        "--confirm-tools --no-autonomous; explicit flags win per axis.",
+    )
+    parser.add_argument(
+        "--confirm-tools",
+        dest="confirm_tools",
+        action="store_true",
+        default=None,
+        help="Require Approve/Reject before tools listed in tools.approvalTools (per-run override).",
+    )
+    parser.add_argument(
+        "--no-confirm-tools",
+        dest="confirm_tools",
+        action="store_false",
+        help="Disable the tool approval gate for this run without persisting it.",
+    )
+    parser.add_argument(
+        "--autonomous",
+        dest="autonomous",
+        action="store_true",
+        default=None,
+        help="Work without asking the user questions (per-run override).",
+    )
+    parser.add_argument(
+        "--no-autonomous",
+        dest="autonomous",
+        action="store_false",
+        help="Allow ask_user when the selected mode has a real answer channel (per-run override).",
     )
     parser.add_argument("--no-subagents", action="store_true", help="Disable subagents: the spawn_subagent tool is not registered.")
     parser.add_argument("--no-bash-output", action="store_true", help="Do not print bash command output; show only the exit code.")
@@ -221,6 +250,40 @@ def parse_args(argv: list[str]) -> ParsedArgs:
     if ns.fork and (ns.session or ns.continue_session or ns.resume):
         errors.append("--fork cannot be combined with --session/--continue/--resume")
 
+    # Independent control axes.  ``--cooperation`` is the documented legacy
+    # alias for approval on + autonomy off.  Explicit per-axis flags win, but a
+    # direct contradiction is rejected instead of being silently reinterpreted.
+    confirm_tools = ns.confirm_tools
+    autonomous = ns.autonomous
+    if ns.cooperation:
+        if confirm_tools is False:
+            errors.append("--cooperation conflicts with --no-confirm-tools; choose one approval setting")
+        if autonomous is True:
+            errors.append("--cooperation conflicts with --autonomous; choose one autonomy setting")
+        if confirm_tools is None:
+            confirm_tools = True
+        if autonomous is None:
+            autonomous = False
+
+    # Modes without an interactive answer channel cannot honour questions.
+    # ``--cooperation`` also implies autonomy off, so it is covered here as
+    # well: text/JSON cannot supply the answers and the prompt would hang.
+    no_question_channel = bool(ns.print_mode) or mode in {"text", "json"}
+    if no_question_channel and autonomous is False:
+        target = "--mode json" if mode == "json" else "--print/--mode text"
+        errors.append(
+            f"--no-autonomous is not supported in {target}: there is no answer channel; "
+            "use the TUI, RPC, or `one run --answer-file`"
+        )
+    if no_question_channel and ns.cooperation:
+        target = "--mode json" if mode == "json" else "--print/--mode text"
+        errors.append(
+            f"--cooperation (approval on, questions allowed) is not supported in {target}: "
+            "there is no answer channel; use --confirm-tools instead"
+        )
+    if command == "run" and autonomous is False and not ns.answer_file:
+        errors.append("one run --no-autonomous requires --answer-file: without it there is no way to answer")
+
     if command == "run" and not run_task and not ns.resume:
         errors.append("Usage: one run <task>")
 
@@ -267,6 +330,8 @@ def parse_args(argv: list[str]) -> ParsedArgs:
         offline=ns.offline,
         verbose=ns.verbose,
         cooperation=ns.cooperation,
+        confirm_tools=confirm_tools,
+        autonomous=autonomous,
         no_subagents=ns.no_subagents,
         no_bash_output=ns.no_bash_output,
         run_task=run_task,
@@ -326,6 +391,8 @@ Options:
   --offline
   --verbose
   --cooperation
+  --confirm-tools / --no-confirm-tools
+  --autonomous / --no-autonomous
   --no-subagents
   --no-bash-output
   --json

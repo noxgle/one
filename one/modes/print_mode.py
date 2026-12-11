@@ -3,6 +3,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import sys
 from typing import Any
 
 from one.core.sdk import run_tree_page
@@ -10,6 +11,39 @@ from one.core.sdk import run_tree_page
 
 async def run_print_mode(runtime_host: Any, options: dict[str, Any]) -> int:
     session = runtime_host.session
+    approval_armed = bool(getattr(session, "tool_approval_enabled", False))
+    if not approval_armed:
+        getter = getattr(getattr(session, "settings_manager", None), "get_tool_approval", None)
+        if callable(getter) and bool(getter()):
+            # Honour configured approval even when the session was built before
+            # the axis was derived: arm it explicitly, then install the
+            # fail-closed transport below.
+            setter = getattr(session, "set_tool_approval_enabled", None)
+            if callable(setter):
+                setter(True, reason="Tool approval disabled")
+            approval_armed = bool(getattr(session, "tool_approval_enabled", False))
+    # Text/JSON have no interactive approval channel.  Fail closed: if the
+    # approval axis is enabled, every gated call is rejected with an
+    # actionable message instead of silently executing.  This transport is
+    # separate from agent autonomy and never answers ask_user.
+    if approval_armed:
+        async def deny(tool_name: str, _args: dict[str, Any]) -> tuple[bool, str]:
+            return (
+                False,
+                f"Tool approval is enabled but {options.get('mode', 'text')!r} mode has no approval "
+                "channel; rerun in the TUI, RPC, or `one run` with terminal stdin",
+            )
+
+        session.bind_approval_callback(deny)
+    # Text/JSON have no answer channel either.  A non-autonomous session must
+    # not advertise ask_user and then block forever; fail before prompting.
+    if not bool(getattr(session, "agent_autonomous", True)):
+        print(
+            "Questions are enabled (agent.autonomous=false) but print/JSON mode has no answer "
+            "channel; use the TUI, RPC, or `one run --answer-file`.",
+            file=sys.stderr,
+        )
+        return 2
     images = options.get("images")
     initial = options.get("initialMessage")
     first = True

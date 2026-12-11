@@ -10,6 +10,55 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **`ask_user` decision form: three concrete options plus a written answer** —
+  each question in a multi-question form now needs a model-authored `id`,
+  exactly three distinct `options` (`{"id","label"}`), one `recommended_option`
+  and a `recommendation_reason`. Up to 8 questions are accepted (5 preferred by
+  the prompt). The runtime adds a fourth **Custom answer** choice with its own
+  text field per question and one optional shared `additional_text`, and it
+  rejects malformed forms (fewer/more than three options, duplicate ids or
+  labels, a recommendation outside the option list, empty labels) instead of
+  repairing them silently. The typed answer keeps `selected_option`,
+  `selected_label`, `answer_text` and the original `recommended_option`.
+  The TUI renders one radio group per question with the recommendation marked
+  and pre-selected, a per-question custom input and a **Cancel** button that
+  releases the form with the recommendations; the interactive CLI prints
+  numbered options plus `c` for a custom answer; RPC and `one run --answer-file`
+  exchange the same structure. `schemaVersion` is carried on the event and in
+  every question snapshot. The legacy `{"question": "..."}` open question and
+  the v1 `recommendation: "yes" | "no"` shortcut still work (v1 is adapted to
+  two options); plain text for a multi-question form is rejected with a clear
+  error rather than dropping answers.
+
+- **Independent tool approval and agent autonomy** — the former `cooperation`
+  switch is now two orthogonal controls. `tools.approval` gates the tools in
+  `tools.approvalTools`; `agent.autonomous` controls whether `ask_user` is
+  available and whether the model may pause for questions. Defaults keep the
+  old behaviour for users who never opted in (`approval: false`,
+  `autonomous: true`); configurations without the new key and with
+  `tools.approval: true` are read as non-autonomous for compatibility, without
+  rewriting the file. `--cooperation` remains a legacy alias for
+  `--confirm-tools --no-autonomous`; new per-run flags `--confirm-tools` /
+  `--no-confirm-tools` and `--autonomous` / `--no-autonomous` never persist.
+  TUI `Ctrl+Z` toggles approval, `Ctrl+Y` toggles autonomy, `/approval` and
+  `/autonomous` manage each axis, and `/cooperation` keeps the historical pair.
+  Text/JSON rejects `--no-autonomous` and fails closed on gated tools; `one run`
+  requires `--answer-file` for `--no-autonomous` and sends approval prompts to
+  stderr under `--json`. RPC gains independent axis commands plus a correlated
+  `tool_approval_request` / `approval_resolve` protocol that is separate from
+  `answer_question`. Subagents inherit both axes.
+
+- **Multi-question `ask_user` form** — `ask_user` accepts either the legacy
+  single `question` or `questions[]` with 1–5 closed questions, each carrying a
+  `recommendation` (`yes`/`no`) and `recommendation_reason`. The runtime assigns
+  question IDs and adds a final free-text field; the TUI shows one form with
+  pre-selected recommendations that the user may change before a single send.
+  The interactive CLI asks each question with a `y/n` fallback and then a final
+  text prompt. RPC returns `questions[]` and accepts a structured answer set;
+  `one run --answer-file` writes a JSON question document and accepts either a
+  legacy text answer or a structured `answers[]` + `additional_text` object.
+  Answering a question never approves a tool call.
+
 - **Progress handoff fixes (code review of the context-injection contract)** — a
   fork no longer appends a boundary entry to the session it forks from (the
   fork file is selected before any append, so the source handoff is never
@@ -85,6 +134,35 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   back after saving.
 
 ### Fixed
+
+- **`ask_user` form hardening after review** — model-authored question and
+  option ids are no longer used as Textual widget ids (a dot, space or leading
+  digit made the form fail to render and left the session waiting forever);
+  widget ids are positional and the model id survives only in the payload. A
+  render failure now releases the question with the recommendations instead of
+  hanging. The option id `custom` is reserved for the runtime, so a model option
+  with that id is rejected at validation time instead of colliding with the
+  fourth choice. `answer_question` rejects plain text for a multi-question form
+  (previously it silently handed the model an uncorrelated string), a
+  `cancelled` payload no longer needs hand-built answers (the recommendations
+  are filled in), a failed TUI submit keeps the form open for correction, the
+  TUI header names the actual recommended option instead of a hard-coded
+  `Recommendation: YES`, `schemaVersion` is projected for open questions too,
+  and the interactive CLI sanitizes question text and option labels. `one run
+  --answer-file` now rewrites the question with the validation error so the
+  client can correct it, instead of silently substituting the recommendation.
+  Esc closes an open question form without stealing the key from the command
+  palette, session browser or pickers.
+
+- **`ask_user` form follows the theme and shows its button label** — the
+  multi-question overlay now paints itself with the active palette instead of
+  inheriting Textual's default surface, and its header, footer, input, radio
+  labels and confirmation button are all themed. The button's text colour is
+  chosen from the palette by WCAG contrast, so a theme whose accent is close to
+  its `user` background (Solarized was ~3.4:1) still gets a legible label. The
+  form body now owns the only flexible row (`height: 1fr`), so a long set of
+  questions scrolls instead of pushing the actions row past the overlay's
+  `max-height` and clipping "Send answers" down to its top border.
 
 - **Explore preset description no longer tells the worker to delegate** — the
   packaged `explore` description said "Delegate broad searches and extraction",

@@ -101,7 +101,7 @@ is rejected explicitly and reported as a discovery diagnostic; the packaged
 definition is retained and is never silently shadowed. Default retains the normal
 dynamic prompt, project guidance, skills, and current model settings. Readonly
 allows inspection, HTTP(S) GET via `web_connect`, evidence reads, completion,
-and cooperation-gated questions; it denies shell and editing tools at dispatch
+and approval-gated operations; it denies shell and editing tools at dispatch
 time, including refreshed MCP tools. This is app-enforced read-only behavior,
 not a network restriction: `web_connect` can access localhost and private
 services reachable to the process, and GET requests may have side effects.

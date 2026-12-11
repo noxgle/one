@@ -359,6 +359,61 @@ class ModelCycleResult:
     isScoped: bool
 
 
+class SessionControlState(dict[str, bool]):
+    """Two independent control axes shared by a session and its children.
+
+    ``tool_approval`` gates mutating tool calls through the approval callback.
+    ``agent_autonomous`` decides whether the model may ask a human question.
+    Neither axis may be derived from the other at runtime.
+
+    The dict is also the legacy ``cooperation_state``: a plain
+    ``state["enabled"]`` write is an explicit compatibility request meaning
+    the historical cooperation pair (approval on, autonomous off), so old
+    embedders and tests keep their meaning without silently coupling the axes
+    in normal operation.
+    """
+
+    def __init__(
+        self,
+        *,
+        tool_approval: bool = False,
+        agent_autonomous: bool = True,
+    ) -> None:
+        super().__init__(tool_approval=bool(tool_approval), agent_autonomous=bool(agent_autonomous))
+
+    def __setitem__(self, key: str, value: bool) -> None:
+        if key == "enabled":
+            super().__setitem__("tool_approval", bool(value))
+            super().__setitem__("agent_autonomous", not bool(value))
+            return
+        super().__setitem__(key, bool(value))
+
+    def __getitem__(self, key: str) -> bool:
+        if key == "enabled":
+            return dict.__getitem__(self, "tool_approval")
+        return dict.__getitem__(self, key)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key == "enabled":
+            return dict.get(self, "tool_approval", default)
+        return dict.get(self, key, default)
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        """Route bulk writes through ``__setitem__`` so ``enabled`` maps the pair."""
+        items: dict[str, Any] = dict(*args, **kwargs)
+        for key, value in items.items():
+            self[key] = value
+
+    def setdefault(self, key: str, default: bool = False) -> bool:
+        if key == "enabled":
+            return dict.setdefault(self, "tool_approval", bool(default))
+        return dict.setdefault(self, key, bool(default))
+
+    def __ior__(self, other: Any) -> SessionControlState:
+        self.update(other)
+        return self
+
+
 class _CheckpointLifecycle(Protocol):
     def begin_task(self, task_id: str) -> None: ...
 
@@ -588,9 +643,41 @@ class AgentSession:
         self._exact_context_tokens: int | None = None
         self._exact_context_signature: str | None = None
         # Children share this state so a parent toggle applies to already
-        # running child sessions as well.
-        self._cooperation_state = cooperation_state or {"enabled": approval_callback is not None}
+        # running child sessions as well.  Direct construction without an
+        # explicit state derives both axes from the configuration: a supplied
+        # callback still means the legacy pair (approval on, questions
+        # allowed), while a configured ``tools.approval`` must arm the gate on
+        # its own.  The approval axis without a transport stays armed and the
+        # dispatch fails closed instead of silently executing gated calls.
+        approval_from_settings = False
+        if approval_callback is None:
+            approval_getter = getattr(settings_manager, "get_tool_approval", None)
+            if callable(approval_getter):
+                approval_from_settings = bool(approval_getter())
+        if cooperation_state is None:
+            if approval_callback is not None:
+                self._cooperation_state = SessionControlState(tool_approval=True, agent_autonomous=False)
+            else:
+                autonomous = True
+                getter = getattr(settings_manager, "get_agent_autonomous", None)
+                if callable(getter):
+                    autonomous = bool(getter())
+                self._cooperation_state = SessionControlState(
+                    tool_approval=approval_from_settings, agent_autonomous=autonomous
+                )
+        elif isinstance(cooperation_state, SessionControlState):
+            self._cooperation_state = cooperation_state
+        else:
+            legacy_enabled = bool(cooperation_state.get("enabled", False))
+            self._cooperation_state = SessionControlState(
+                tool_approval=bool(cooperation_state.get("tool_approval", legacy_enabled)),
+                agent_autonomous=bool(cooperation_state.get("agent_autonomous", not legacy_enabled)),
+            )
         self._approval_callback = approval_callback
+        # A detached transport (TUI host, RPC) attaches a closer here so that
+        # disabling approval releases queued human waits without the session
+        # needing to know about that transport.
+        self.pending_approval_closer: Callable[[str], None] | None = None
         self._approval_tools = set(settings_manager.get_tool_approval_tools())
 
         # A branch containing only configuration entries has no provider-visible
@@ -757,30 +844,63 @@ class AgentSession:
 
         prompt += self._preset_transition_reminder()
 
-        if self.cooperation_enabled and "ask_user" in visible_tools:
+        if not self.agent_autonomous and "ask_user" in visible_tools:
             prompt += (
-                "\n\n# Runtime Cooperation\n"
-                "Cooperation is ON. The ask_user tool is active. Use it only after useful, non-blocking "
-                "inspection when you need necessary preferences or requirements, materially ambiguous instructions, "
-                "or an implementation choice after reading available context; also use it for a destructive, "
-                "irreversible, security, account, or authorization decision that lacks user authorization. Do not ask "
-                "for routine obvious details or approvals already handled by the approval callback. Honor an explicit "
-                "user request not to ask questions. Ask one targeted question with a recommended default, then pause "
-                "for the reply and continue the same task. Do not force a question when the task can proceed safely.\n"
+                "\n\n# Agent Autonomy and Questions\n"
+                "Agent autonomy is OFF, so you may ask the human to decide. The ask_user tool is active. Use it only "
+                "after useful, non-blocking inspection when you need necessary preferences or requirements, "
+                "materially ambiguous instructions, or an implementation choice after reading available context; "
+                "also use it for a destructive, irreversible, security, account, or authorization decision that "
+                "lacks user authorization. Do not ask for routine obvious details or approvals already handled by "
+                "the tool approval gate. Honor an explicit user request not to ask questions.\n"
+                "When several related decisions are needed, group 1-8 questions (prefer at most 5) in one ask_user "
+                "call as questions[]. For each question give an id, the question, EXACTLY three concrete and "
+                "mutually distinct options ({id,label}), one recommended_option id and a short "
+                "recommendation_reason. Never use generic Yes/No choices for a design, scope, path, or strategy "
+                "decision; propose the real alternatives you would accept. Do not ask for facts already available "
+                "in the repository or prompt.\n"
+                "The UI adds a fourth 'custom' free-text choice per question and one optional shared additional_text; "
+                "the user may pick any option, so treat their answer as the decision and continue this task. Use the "
+                "legacy single 'question' only for an open answer such as a path, name, or value.\n"
+                "Never use ask_user as tool approval: answering a question does not authorize a later tool call.\n"
                 "ask_user pauses for a human reply and then continues this task. finish is terminal: use it only for "
                 "the final answer, task success, or an actual failure. Never put a request for missing information in "
                 "finish.summary and then terminate.\n"
-                "Example: {\"tool\":\"ask_user\",\"args\":{\"question\":\"Which directory should I use? I recommend the current workspace.\"}}"
+                "Example: {\"tool\":\"ask_user\",\"args\":{\"questions\":[{\"id\":\"scope\",\"question\":\"Which scope?\","
+                "\"options\":[{\"id\":\"full\",\"label\":\"Whole repo\"},{\"id\":\"module\",\"label\":\"One module\"},"
+                "{\"id\":\"docs\",\"label\":\"Docs only\"}],\"recommended_option\":\"module\","
+                "\"recommendation_reason\":\"The change is local to one module.\"}]}}"
             )
-        elif self.cooperation_enabled:
+        elif not self.agent_autonomous:
             prompt += (
-                "\n\n# Runtime Cooperation\n"
-                "Cooperation is ON, but ask_user is unavailable because it is not configured in the active tools. Do not call a nonexistent human-question tool. Existing approval handling remains in effect. Proceed with safe, reasonable defaults; if genuinely blocked, finish with goal_success false and a truthful explanation."
+                "\n\n# Agent Autonomy and Questions\n"
+                "Agent autonomy is OFF, but ask_user is unavailable because it is not configured in the active "
+                "tools. Do not call a nonexistent human-question tool. Tool approval, if enabled, remains in "
+                "effect. Proceed with safe, reasonable defaults; if genuinely blocked, finish with goal_success "
+                "false and a truthful explanation."
             )
         else:
             prompt += (
-                "\n\n# Runtime Cooperation\n"
-                "Cooperation is OFF. ask_user is unavailable. Operate autonomously and do not ask a human question. Continue with reasonable safe defaults, but never guess credentials or authorization. If an actual blocker remains, finish with goal_success false and a truthful explanation."
+                "\n\n# Agent Autonomy and Questions\n"
+                "Agent autonomy is ON, so ask_user is unavailable. Operate autonomously and do not ask a human "
+                "question: choose reasonable, safe defaults and continue. Never guess credentials or "
+                "authorization. If an actual blocker remains, finish with goal_success false and a truthful "
+                "explanation."
+            )
+
+        if self.tool_approval_enabled and self._approval_tools:
+            prompt += (
+                "\n\n# Tool Approval\n"
+                "Tool approval is ON. Calls to "
+                f"{', '.join(sorted(self._approval_tools))} are gated by the human: approve, reject with a reason, "
+                "or the request fails closed. This is independent of agent autonomy; do not treat an ask_user answer "
+                "as approval for a later tool call."
+            )
+        else:
+            prompt += (
+                "\n\n# Tool Approval\n"
+                "Tool approval is OFF. Mutating calls run without a human approval gate; you remain responsible for "
+                "safe, reversible actions and for stopping instead of guessing authorization."
             )
 
         if "spawn_subagent" in visible_tools:
@@ -898,7 +1018,7 @@ class AgentSession:
         visible = [name for name in self._active_tools if self._tool_policy.permits(name) and self._mcp_server_permits(name)]
         if self._subagents_hard_disabled or not self.settings_manager.get_subagents_enabled():
             visible = [tool for tool in visible if tool != "spawn_subagent"]
-        if not self.cooperation_enabled:
+        if self.agent_autonomous:
             visible = [tool for tool in visible if tool != "ask_user"]
         return visible
 
@@ -1464,8 +1584,24 @@ class AgentSession:
         return not self._subagents_hard_disabled and self.settings_manager.get_subagents_enabled()
 
     @property
+    def tool_approval_enabled(self) -> bool:
+        """Whether approvals gate calls to ``tools.approvalTools``."""
+        return bool(self._cooperation_state.get("tool_approval", False))
+
+    @property
+    def agent_autonomous(self) -> bool:
+        """Whether the model must work without asking a human question."""
+        return bool(self._cooperation_state.get("agent_autonomous", True))
+
+    @property
     def cooperation_enabled(self) -> bool:
-        return bool(self._cooperation_state.get("enabled"))
+        """Compatibility view: the legacy switch was the approval axis."""
+        return self.tool_approval_enabled
+
+    @cooperation_enabled.setter
+    def cooperation_enabled(self, enabled: bool) -> None:
+        """Legacy pair: approval follows ``enabled``, autonomy is its inverse."""
+        self._cooperation_state["enabled"] = bool(enabled)
 
     @property
     def approval_callback(self) -> Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]] | None:
@@ -1473,22 +1609,92 @@ class AgentSession:
 
     @approval_callback.setter
     def approval_callback(self, callback: Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]] | None) -> None:
-        was_enabled = self.cooperation_enabled
+        """Legacy assignment: bind the callback and apply the old pair.
+
+        Historically ``agent.approval_callback = fn`` was the way to turn
+        cooperation on, and ``None`` turned it off.  That pair (approval on +
+        autonomy off) is preserved here for embedders and old tests.
+
+        Interfaces that manage the two axes independently must call
+        :meth:`bind_approval_callback`, which never changes either axis.
+        """
+        self.bind_approval_callback(callback)
+        if callback is not None:
+            self.set_agent_autonomous(False)
+            self.set_tool_approval_enabled(True)
+        else:
+            self.set_tool_approval_enabled(False, reason="Cooperation disabled")
+            self.set_agent_autonomous(True)
+
+    def bind_approval_callback(self, callback: Callable[[str, dict[str, Any]], Awaitable[tuple[bool, str]]] | None) -> None:
+        """Bind the approval transport without touching either policy axis."""
         self._approval_callback = callback
-        self._cooperation_state["enabled"] = callback is not None
-        if callback is None:
+
+    def set_tool_approval_enabled(self, enabled: bool, *, reason: str = "approval changed") -> None:
+        """Set only the approval axis and release waiters when it turns off."""
+        was_enabled = self.tool_approval_enabled
+        if bool(enabled) == was_enabled:
+            return
+        self._cooperation_state["tool_approval"] = bool(enabled)
+        if not enabled:
+            self._close_pending_approvals(reason)
+        self._emit({"type": "tool_approval_changed", "enabled": bool(enabled)})
+        # Compatibility aggregate for older consumers.
+        self._emit({"type": "cooperation_changed", "enabled": bool(enabled)})
+
+    def set_agent_autonomous(self, enabled: bool) -> None:
+        """Set only the autonomy axis and release waiting questions when on."""
+        was_enabled = self.agent_autonomous
+        if bool(enabled) == was_enabled:
+            return
+        self._cooperation_state["agent_autonomous"] = bool(enabled)
+        if enabled:
             self._release_pending_questions()
-        if was_enabled != self.cooperation_enabled:
-            self._emit({"type": "cooperation_changed", "enabled": self.cooperation_enabled})
+        self._emit({"type": "agent_autonomy_changed", "enabled": bool(enabled)})
+
+    def _close_pending_approvals(self, reason: str) -> None:
+        """Let transports drop queued approval waits without human input."""
+        closer = getattr(self, "pending_approval_closer", None)
+        if callable(closer):
+            try:
+                closer(reason)
+            except Exception:
+                pass
 
     def _release_pending_questions(self) -> None:
         """Release model questions without producing a human-input event."""
         pending = list(self._pending_questions.items())
         for _qid, entry in pending:
-            entry["answer"] = "Cooperation is disabled; proceed with best judgment without asking the user."
+            release = {
+                "cancelled": True,
+                "reason": "released",
+                "answers": [
+                    {
+                        "question_id": item["id"],
+                        "question": item["question"],
+                        "selected_option": item["recommended_option"],
+                        "selected_label": next(
+                            (
+                                option["label"]
+                                for option in item.get("options") or []
+                                if option["id"] == item["recommended_option"]
+                            ),
+                            "",
+                        ),
+                        "answer_text": None,
+                        "recommended_option": item["recommended_option"],
+                    }
+                    for item in entry.get("questions") or []
+                ],
+                "additional_text": "",
+            }
+            if entry.get("questions"):
+                entry["answer"] = release
+            else:
+                entry["answer"] = AgentSession._ask_user_disabled_result()["output"]
             entry["event"].set()
         if pending:
-            self._emit({"type": "ask_user_released", "reason": "cooperation disabled"})
+            self._emit({"type": "ask_user_released", "reason": "agent autonomy enabled"})
 
     def _try_parse_tool_call(self, text: str, provider_tool_call_id: str | None = None) -> dict[str, Any] | None:
         # Flat arguments are accepted only for the small, explicit set below.
@@ -2310,8 +2516,8 @@ class AgentSession:
         checkpoint = self._get_checkpoint_manager() if tool_name in {"write", "edit", "apply_patch"} else None
         effective_timeout = self._effective_tool_timeout(tool_name, args, timeout_sec)
         # Stale prompt context and direct callers must not be able to create a
-        # human-input wait after cooperation has been disabled.
-        if tool_name == "ask_user" and not self.cooperation_enabled:
+        # human-input wait once agent autonomy is enabled.
+        if tool_name == "ask_user" and self.agent_autonomous:
             return self._ask_user_disabled_result()
         if tool_name == "finish" and self._plan_just_created:
             return {
@@ -2719,31 +2925,39 @@ class AgentSession:
             getattr(self, "_tool_policy", ToolPolicy()).permits(tool_name)
             and tool_name in self._active_tools
             and
-            self.cooperation_enabled
-            and self.approval_callback is not None
+            self.tool_approval_enabled
             and tool_name != "finish"
             and tool_name in self._approval_tools
         )
         if requires_approval:
-            # Cooperation mode: ask the user before executing a mutating tool.
-            origin_token = approval_callback_origin.set(self)
-            try:
-                decision = self.approval_callback(tool_name, args)
-                if inspect.isawaitable(decision):
-                    decision = await decision
-            finally:
-                approval_callback_origin.reset(origin_token)
-            approved, reason = decision
+            # Tool approval: ask the user before executing a gated tool.  The
+            # gate fails closed when the axis is on but no transport exists;
+            # an armed policy must never silently execute the call.
+            callback = self.approval_callback
+            approval_unavailable = callback is None
+            if callback is None:
+                approved, reason = False, "Tool approval is enabled but no approval channel is available; the tool was not executed."
+            else:
+                origin_token = approval_callback_origin.set(self)
+                try:
+                    decision = callback(tool_name, args)
+                    if inspect.isawaitable(decision):
+                        decision = await decision
+                finally:
+                    approval_callback_origin.reset(origin_token)
+                approved, reason = decision
             if not approved:
                 reason = (reason or "").strip() or "No reason given"
                 payload: dict[str, Any] = {
                     "ok": False,
                     "tool": tool_name,
                     "args": args,
-                    "error": f"User rejected the command: {reason}",
+                    "error": reason if approval_unavailable else f"User rejected the command: {reason}",
                     "rejected": True,
                     "reason": reason,
                 }
+                if approval_unavailable:
+                    payload["errorType"] = "ApprovalUnavailable"
                 evidence_id, evidence_error = self._store_tool_evidence(payload)
                 if evidence_id:
                     payload["evidenceId"] = evidence_id
@@ -3672,21 +3886,196 @@ class AgentSession:
         except (TypeError, ValueError):
             return 0
 
+    @staticmethod
+    def _normalize_ask_user_options(
+        index: int, raw_options: Any, recommended: str, reason: str
+    ) -> tuple[list[dict[str, str]], str]:
+        """Validate the v2 ``options[]`` contract for one question."""
+        if not isinstance(raw_options, list):
+            raise RuntimeError(f"ask_user question #{index} 'options' must be a list")
+        if len(raw_options) != 3:
+            raise RuntimeError(
+                f"ask_user question #{index} requires exactly 3 options (got {len(raw_options)})"
+            )
+        options: list[dict[str, str]] = []
+        seen_ids: set[str] = set()
+        seen_labels: set[str] = set()
+        for raw_index, item in enumerate(raw_options, 1):
+            if not isinstance(item, dict):
+                raise RuntimeError(f"ask_user question #{index} option #{raw_index} must be an object")
+            option_id = str(item.get("id") or "").strip()
+            label = str(item.get("label") or "").strip()
+            if not option_id:
+                raise RuntimeError(f"ask_user question #{index} option #{raw_index} requires non-empty 'id'")
+            if option_id == "custom":
+                # ``custom`` is the runtime-owned fourth choice; a model option
+                # with the same id would be unanswerable and would collide with
+                # the UI widget id.
+                raise RuntimeError(
+                    f"ask_user question #{index} option id 'custom' is reserved for the runtime"
+                )
+            if option_id in seen_ids:
+                raise RuntimeError(f"ask_user question #{index} has duplicate option id {option_id!r}")
+            if not label:
+                raise RuntimeError(f"ask_user question #{index} option #{raw_index} requires non-empty 'label'")
+            normalized_label = " ".join(label.split()).casefold()
+            if normalized_label in seen_labels:
+                raise RuntimeError(f"ask_user question #{index} has duplicate option label {label!r}")
+            seen_ids.add(option_id)
+            seen_labels.add(normalized_label)
+            options.append({"id": option_id, "label": label})
+        recommended_option = recommended.strip()
+        if recommended_option not in seen_ids:
+            raise RuntimeError(
+                f"ask_user question #{index} 'recommended_option' must reference one of its options"
+            )
+        if not reason:
+            raise RuntimeError(f"ask_user question #{index} requires 'recommendation_reason'")
+        return options, recommended_option
+
+    @classmethod
+    def _normalize_ask_user_questions(cls, args: dict[str, Any]) -> tuple[str, list[dict[str, Any]], bool, int]:
+        """Validate ``question``/``questions`` and return (summary, questions, legacy, schema).
+
+        Three input shapes share one pending request and one answer channel:
+
+        * legacy: ``question`` — a single open question answered with free text.
+        * v1: ``questions[]`` with a ``yes``/``no`` ``recommendation``. Adapted
+          to two synthetic options so every UI can use the same form component.
+        * v2: ``questions[]`` with exactly three ``options`` and a
+          ``recommended_option`` id. Option/question labels and ids are
+          model-owned; the runtime only validates and correlates by the
+          request id.
+
+        Mixing v1 and v2 questions in one call is rejected rather than silently
+        coerced, because a form must have one answer contract.
+        """
+        raw_questions = args.get("questions")
+        if raw_questions is None:
+            question = str(args.get("question") or "").strip()
+            if not question:
+                raise RuntimeError("ask_user requires a non-empty 'question' or non-empty 'questions'")
+            return question, [], True, 1
+        if not isinstance(raw_questions, list) or not raw_questions:
+            raise RuntimeError("ask_user 'questions' must be a non-empty list")
+        if len(raw_questions) > 8:
+            raise RuntimeError("ask_user supports at most 8 questions per call")
+        v2_items = [item for item in raw_questions if isinstance(item, dict) and item.get("options") is not None]
+        v1_items = [
+            item
+            for item in raw_questions
+            if isinstance(item, dict)
+            and item.get("options") is None
+            and item.get("recommendation") is not None
+        ]
+        if v2_items and v1_items:
+            raise RuntimeError("ask_user 'questions' must not mix options[] and the v1 recommendation shortcut")
+        schema_version = 2 if v2_items else 1
+        questions: list[dict[str, Any]] = []
+        seen_text: set[str] = set()
+        seen_ids: set[str] = set()
+        for index, item in enumerate(raw_questions, 1):
+            if not isinstance(item, dict):
+                raise RuntimeError(f"ask_user question #{index} must be an object")
+            text = str(item.get("question") or "").strip()
+            if not text:
+                raise RuntimeError(f"ask_user question #{index} requires non-empty 'question'")
+            if text in seen_text:
+                raise RuntimeError("ask_user questions must not repeat the same text")
+            seen_text.add(text)
+            question_id = str(item.get("id") or "").strip()
+            if question_id:
+                if question_id in seen_ids:
+                    raise RuntimeError(f"ask_user question #{index} has duplicate id {question_id!r}")
+                seen_ids.add(question_id)
+            elif schema_version == 2:
+                raise RuntimeError(f"ask_user question #{index} requires a non-empty 'id'")
+            reason = str(item.get("recommendation_reason") or "").strip()
+            if not reason:
+                raise RuntimeError(f"ask_user question #{index} requires 'recommendation_reason'")
+            if schema_version == 2:
+                options, recommended_option = cls._normalize_ask_user_options(
+                    index, item.get("options"), str(item.get("recommended_option") or ""), reason
+                )
+                questions.append(
+                    {
+                        "id": question_id,
+                        "question": text,
+                        "options": options,
+                        "recommended_option": recommended_option,
+                        "recommendation_reason": reason,
+                    }
+                )
+                continue
+            recommendation = str(item.get("recommendation") or "").strip().lower()
+            if recommendation not in {"yes", "no"}:
+                raise RuntimeError(f"ask_user question #{index} requires 'recommendation' yes or no")
+            questions.append(
+                {
+                    "id": question_id,
+                    "question": text,
+                    "options": [
+                        {"id": "yes", "label": "Yes"},
+                        {"id": "no", "label": "No"},
+                    ],
+                    "recommended_option": recommendation,
+                    "recommendation_reason": reason,
+                    "recommendation": recommendation,
+                }
+            )
+        summary = (
+            questions[0]["question"]
+            if len(questions) == 1
+            else f"Agent needs to clarify {len(questions)} decisions."
+        )
+        return summary, questions, False, schema_version
+
     async def _ask_user(self, args: dict[str, Any]) -> dict[str, Any]:
         """Escalation tool: pause the session and ask the human a question.
 
         Emits an `ask_user` event; the UI channel answers via `answer_question`.
         Returns the answer as the tool result so it lands in the model context.
         """
-        if not self.cooperation_enabled:
+        if self.agent_autonomous:
             return self._ask_user_disabled_result()
-        question = str(args.get("question") or "").strip()
-        if not question:
-            raise RuntimeError("ask_user requires a non-empty 'question'")
+        question, questions, legacy, schema_version = self._normalize_ask_user_questions(args)
         qid = uuid.uuid4().hex[:12]
-        entry: dict[str, Any] = {"question": question, "event": asyncio.Event(), "answer": None}
+        event_questions: list[dict[str, Any]] = []
+        for index, item in enumerate(questions, 1):
+            # v2 questions carry their own model-authored id (validated unique);
+            # legacy and v1 questions get a runtime id tied to this request.
+            event_questions.append({**item, "id": item.get("id") or f"{qid}-{index}"})
+        entry: dict[str, Any] = {
+            "question": question,
+            "questions": [
+                {
+                    "id": item["id"],
+                    "question": item["question"],
+                    "options": [dict(option) for option in item.get("options") or []],
+                    "recommended_option": item["recommended_option"],
+                    "recommendation_reason": item["recommendation_reason"],
+                    **({"recommendation": item["recommendation"]} if item.get("recommendation") else {}),
+                }
+                for item in event_questions
+            ],
+            "legacy": legacy,
+            "schemaVersion": schema_version,
+            "event": asyncio.Event(),
+            "answer": None,
+        }
         self._pending_questions[qid] = entry
-        self._emit({"type": "ask_user", "id": qid, "question": question})
+        event: dict[str, Any] = {
+            "type": "ask_user",
+            "id": qid,
+            "question": question,
+            "legacy": legacy,
+            "schemaVersion": schema_version,
+        }
+        if event_questions:
+            # IDs are either model-owned (v2) or runtime-owned (legacy/v1); the
+            # UI and subsequent RPC/TUI responses correlate by these ids.
+            event["questions"] = event_questions
+        self._emit(event)
         timeout = self._ask_user_timeout_sec(args)
         # Check abort before waiting (in case abort was called already).
         if self._abort_requested:
@@ -3706,28 +4095,178 @@ class AgentSession:
         if self._abort_requested:
             raise _AbortSignal()
         answer = entry["answer"] or ""
-        return {"output": answer, "content": [{"type": "text", "text": answer}]}
+        if isinstance(answer, (dict, list)):
+            normalized = self._normalize_ask_user_answer(entry, answer)
+            # Structured form answers are returned as unambiguous JSON rather
+            # than a Python repr; the recommendation is preserved so the model
+            # can distinguish an accepted default from another choice.
+            text = json.dumps(normalized, ensure_ascii=False, sort_keys=True)
+        else:
+            text = str(answer)
+        return {"output": text, "content": [{"type": "text", "text": text}]}
+
+    @staticmethod
+    def _normalize_ask_user_answer(entry: dict[str, Any], answer: Any) -> dict[str, Any]:
+        """Validate and normalize a structured form answer.
+
+        Accepted shape: ``{"answers": [{"questionId|question_id",
+        "selected_option", "answer_text"}], "additional_text": str}``.
+        v1 answers (``answer``/``recommended_answer``) are adapted to the v2
+        fields so the model sees exactly one contract.
+        """
+        if isinstance(answer, list):
+            answer = {"answers": answer}
+        if not isinstance(answer, dict):
+            raise ValueError("structured ask_user answers must be an object or list")
+        # A released/cancelled form (agent autonomy enabled while it was
+        # pending) carries the recommendation as the safe fallback and says so.
+        cancellation: dict[str, Any] = {}
+        if answer.get("cancelled") is True:
+            cancellation = {"cancelled": True, "reason": str(answer.get("reason") or "released")}
+        questions = entry.get("questions") or []
+        if not questions:
+            # A structured payload for an open question is a protocol error.
+            raise ValueError("structured answers require a multi-question form")
+        raw_answers = answer.get("answers")
+        if cancellation and raw_answers is None:
+            # A client may cancel with only ``cancelled``/``reason``; the
+            # recommendations are the documented safe fallback, so fill them
+            # here instead of forcing every channel to duplicate the rule.
+            raw_answers = [
+                {
+                    "questionId": question["id"],
+                    "selected_option": question["recommended_option"],
+                }
+                for question in questions
+            ]
+        if not isinstance(raw_answers, list):
+            raise ValueError("form answers must be a list")
+        if len(raw_answers) != len(questions):
+            answered = {
+                str(raw.get("questionId") or raw.get("question_id") or "").strip()
+                for raw in raw_answers
+                if isinstance(raw, dict)
+            }
+            missing = [question["id"] for question in questions if question["id"] not in answered]
+            detail = f"; missing: {', '.join(missing)}" if missing else ""
+            raise ValueError(
+                f"form answers must cover exactly {len(questions)} question(s){detail}"
+            )
+        by_id: dict[str, dict[str, Any]] = {}
+        for raw in raw_answers:
+            if not isinstance(raw, dict):
+                raise ValueError("each form answer must be an object")
+            qid = str(raw.get("questionId") or raw.get("question_id") or "").strip()
+            if not qid:
+                raise ValueError("each form answer requires 'questionId'")
+            if qid in by_id:
+                raise ValueError(f"duplicate answer for question {qid!r}")
+            by_id[qid] = raw
+        additional = answer.get("additional_text")
+        additional_text = str(additional).strip() if isinstance(additional, str) else ""
+        normalized_answers: list[dict[str, Any]] = []
+        for question in questions:
+            qid = question["id"]
+            raw = by_id.pop(qid, None)
+            if raw is None:
+                raise ValueError(f"missing answer for question {qid!r}")
+            option_ids = [option["id"] for option in question.get("options") or []]
+            selected = str(raw.get("selected_option") or raw.get("answer") or "").strip()
+            if not selected:
+                raise ValueError(f"question {qid!r} requires 'selected_option'")
+            # ``custom`` is the runtime-owned fourth choice; it never appears
+            # in the model-authored options list.
+            if selected != "custom" and selected not in option_ids:
+                raise ValueError(f"question {qid!r} selected_option {selected!r} is not one of its options")
+            if selected == "custom" and "custom" in option_ids:
+                raise ValueError(f"question {qid!r} must not define its own 'custom' option")
+            answer_text = raw.get("answer_text")
+            if answer_text is None and selected == "custom":
+                # v1 clients wrote the custom text into ``answer``; accept it.
+                answer_text = raw.get("answer") if raw.get("answer") not in ("yes", "no") else None
+            normalized_text = str(answer_text).strip() if isinstance(answer_text, str) else ""
+            if selected == "custom" and not normalized_text:
+                raise ValueError(f"question {qid!r} requires 'answer_text' for the custom option")
+            if selected != "custom" and normalized_text:
+                raise ValueError(f"question {qid!r} must not carry 'answer_text' for a fixed option")
+            normalized_answers.append(
+                {
+                    "question_id": qid,
+                    "question": question["question"],
+                    "selected_option": selected,
+                    "selected_label": (
+                        "Custom answer"
+                        if selected == "custom"
+                        else next(
+                            (
+                                option["label"]
+                                for option in question.get("options") or []
+                                if option["id"] == selected
+                            ),
+                            "",
+                        )
+                    ),
+                    "answer_text": normalized_text or None,
+                    "recommended_option": question["recommended_option"],
+                }
+            )
+        return {**cancellation, "answers": normalized_answers, "additional_text": additional_text}
 
     @staticmethod
     def _ask_user_disabled_result() -> dict[str, Any]:
-        message = "Cooperation is disabled; proceed with best judgment without asking the user."
+        message = (
+            "Agent autonomy is enabled, so ask_user is unavailable; proceed with best judgment "
+            "using safe, reasonable defaults and never guess credentials or authorization."
+        )
         return {"output": message, "content": [{"type": "text", "text": message}]}
 
-    def answer_question(self, question_id: str, answer: str) -> None:
-        """Answer a pending ask_user question (called by UI channels)."""
+    def answer_question(self, question_id: str, answer: Any) -> None:
+        """Answer a pending ask_user question (called by UI channels).
+
+        ``answer`` may be the legacy free-text string or a structured
+        ``{"answers": [...], "additional_text": str}`` form.  Structured
+        answers are validated eagerly so a malformed form fails at the channel
+        instead of silently producing a partial tool result.
+        """
         entry = self._pending_questions.get(question_id)
         if entry is None:
             raise ValueError(f"No pending question with id {question_id}")
-        # A cooperation toggle may have released this question, or another UI
-        # answer may have won the race. Preserve the first answer and event.
+        # A toggle may have released this question, or another UI answer may
+        # have won the race. Preserve the first answer and event.
         if entry["answer"] is not None:
             return
-        entry["answer"] = str(answer)
+        if entry.get("questions") and not isinstance(answer, (dict, list)):
+            # A form must be answered as one structured payload; accepting a
+            # bare string would hand the model an untyped answer with no
+            # question correlation.
+            raise ValueError(
+                "this question is a multi-question form; send structured 'answers' instead of plain text"
+            )
+        if isinstance(answer, (dict, list)):
+            self._normalize_ask_user_answer(entry, answer)
+        entry["answer"] = answer if isinstance(answer, (dict, list)) else str(answer)
         entry["event"].set()
-        self._emit({"type": "ask_user_answered", "id": question_id, "answer": str(answer)})
+        display = (
+            json.dumps(answer, ensure_ascii=False, sort_keys=True)
+            if isinstance(answer, (dict, list))
+            else str(answer)
+        )
+        self._emit({"type": "ask_user_answered", "id": question_id, "answer": display})
 
     def get_pending_questions(self) -> list[dict[str, Any]]:
-        return [{"id": qid, "question": e["question"]} for qid, e in self._pending_questions.items()]
+        return [
+            {
+                "id": qid,
+                "question": e["question"],
+                "legacy": bool(e.get("legacy", True)),
+                "schemaVersion": int(e.get("schemaVersion") or 1),
+                "questions": [
+                    {**item, "id": item.get("id") or f"{qid}-{index}"}
+                    for index, item in enumerate(e.get("questions") or [], 1)
+                ],
+            }
+            for qid, e in self._pending_questions.items()
+        ]
 
     def subscribe(self, listener: Callable[[dict[str, Any]], None]) -> Callable[[], None]:
         self._listeners.append(listener)
@@ -5954,7 +6493,10 @@ class AgentSession:
                                     # support image input, fail immediately (no provider call).
                                     images = self._all_images()
                                     if images and self.model and not self.model.input_image:
-                                        if self.approval_callback is not None:
+                                        # A human-visible error path belongs to the
+                                        # cooperation transport; autonomy alone must
+                                        # not suppress it.
+                                        if self.tool_approval_enabled:
                                             raise _CapabilityErrorCooperative(
                                                 f"Model '{self.model.id}' does not support image input"
                                             )
@@ -6326,8 +6868,8 @@ class AgentSession:
                                     "willRetry": False,
                                 }
                             )
-                            if self.approval_callback is not None:
-                                # Cooperation mode: do NOT cache an assistant error message.
+                            if self.tool_approval_enabled:
+                                # Cooperative transport: do NOT cache an assistant error message.
                                 # The caller (TUI / RPC / CLI) renders the error and offers
                                 # the user a way to switch models.
                                 # Reset streaming state and clear transient image refs so
@@ -8328,7 +8870,7 @@ class AgentSession:
             "baseDir": base_dir,
             "trustWarning": (
                 "Skill instructions are loaded as user input. "
-                "Review the skill before granting cooperation approval for file operations."
+                "Review the skill before granting tool approval for file operations."
             ),
         }
         # Include skill metadata when available.

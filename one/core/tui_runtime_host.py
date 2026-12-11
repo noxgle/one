@@ -248,7 +248,11 @@ class TuiBootstrap:
     no_mcp: bool = False
     no_subagents: bool = False
     no_bash_output: bool = False
+    # Legacy alias: True means approval on + autonomy off (historical cooperation).
     cooperation: bool = False
+    # Independent per-run overrides; ``None`` follows stored configuration.
+    tool_approval: bool | None = None
+    agent_autonomous: bool | None = None
     continue_session: bool = False
     resume: bool = False
     fork: str | None = None
@@ -281,10 +285,17 @@ class TuiRuntimeHost:
         host: AgentSessionRuntimeHost,
         mcp: McpManager | None,
         startup: dict[str, Any] | None = None,
+        *,
+        run_tool_approval: bool | None = None,
+        run_agent_autonomous: bool | None = None,
     ) -> None:
         self._host = host
         self._mcp = mcp
         self._startup = startup or {"mcpErrors": [], "resourceDiagnostics": {}}
+        # Per-run CLI overrides.  ``None`` follows stored configuration and is
+        # never persisted by the host.
+        self._run_tool_approval = run_tool_approval
+        self._run_agent_autonomous = run_agent_autonomous
         self._epoch = 0
         self._approvals: deque[dict[str, Any]] = deque()
         self._approval_active: dict[str, Any] | None = None
@@ -342,6 +353,10 @@ class TuiRuntimeHost:
         if not callable(subscribe):
             return
         source_session_id = str(getattr(session, "session_id", "") or "")
+        # The session must be able to close transport waiters when the approval
+        # axis is disabled; and the transport must exist before approval is on.
+        session.pending_approval_closer = self._close_waits
+        self._apply_control_state(session)
 
         def forwarded(event: dict[str, Any]) -> None:
             if self._epoch != epoch or self._session() is not session:
@@ -359,7 +374,8 @@ class TuiRuntimeHost:
                     stamped["completedSource"] = source_session_id
             if stamped.get("type") in {
                 "agent_end", "turn_end", "error", "compaction_end", "compaction_failed", "temperature_change",
-                "cooperation_changed", "provider_request_end", "tool_call_end",
+                "cooperation_changed", "tool_approval_changed", "agent_autonomy_changed",
+                "provider_request_end", "tool_call_end",
             }:
                 self._schedule_sidebar_refresh(epoch)
             elif stamped.get("type") == "model_change":
@@ -383,6 +399,35 @@ class TuiRuntimeHost:
                 if self._session() is session and self._epoch == epoch:
                     session._emit({"type": "mcp_availability", **notice})
             set_availability(mcp_availability)
+
+    def _apply_control_state(self, session: Any) -> None:
+        """Apply stored settings and per-run overrides to a session's axes.
+
+        The approval transport is bound (or removed) alongside the axis so the
+        gate can never be active without a way to answer it.  Neither axis is
+        derived from the other.
+        """
+        approval = self._run_tool_approval
+        if approval is None:
+            settings = getattr(session, "settings_manager", None)
+            getter = getattr(settings, "get_tool_approval", None)
+            approval = bool(getter()) if callable(getter) else False
+        autonomous = self._run_agent_autonomous
+        if autonomous is None:
+            autonomous = bool(getattr(session, "agent_autonomous", True))
+
+        bind = getattr(session, "bind_approval_callback", None)
+        if callable(bind):
+            if approval and getattr(session, "approval_callback", None) is None:
+                bind(self._approval_callback)
+            elif not approval and getattr(session, "approval_callback", None) is not None:
+                bind(None)
+        set_approval = getattr(session, "set_tool_approval_enabled", None)
+        if callable(set_approval):
+            set_approval(bool(approval), reason="Tool approval disabled")
+        set_autonomy = getattr(session, "set_agent_autonomous", None)
+        if callable(set_autonomy):
+            set_autonomy(bool(autonomous))
 
     def _schedule_sidebar_refresh(self, epoch: int) -> None:
         """Coalesce owner-loop context/stat refreshes during a busy turn.
@@ -670,8 +715,12 @@ class TuiRuntimeHost:
             "toolMaxSteps": getattr(session.settings_manager, "get_tool_max_steps", lambda: 100)(),
             "theme": str(session.settings_manager.get_theme()),
             "infoPanel": str(getattr(session.settings_manager, "get_tui_info_panel", lambda: "top")()),
-            "cooperation": bool(session.approval_callback is not None),
-            "coop": "on" if session.approval_callback is not None else "off",
+            # ``cooperation``/``coop`` remain the compatibility view of the
+            # approval axis; the two axes are exposed explicitly alongside.
+            "cooperation": bool(getattr(session, "tool_approval_enabled", False)),
+            "coop": "on" if getattr(session, "tool_approval_enabled", False) else "off",
+            "toolApproval": bool(getattr(session, "tool_approval_enabled", False)),
+            "agentAutonomous": bool(getattr(session, "agent_autonomous", True)),
             "temperatureMode": str(getattr(session, "temperature_mode", "balanced")),
             "retry": str(getattr(session.settings_manager, "get_retry_mode", lambda: "on")()),
             "subagentsHardDisabled": bool(getattr(session, "subagents_hard_disabled", False)),
@@ -931,11 +980,43 @@ class TuiRuntimeHost:
         registry = getattr(self._session(), "model_registry", None)
         model_count = len(registry.get_available()) if registry is not None else 0
         monitor_snapshot = self._monitor_projection()
-        questions = [
-            {"id": str(item.get("id", ""))[:256], "question": _bounded_snapshot_text(item.get("question"))[:1024], "epoch": self._epoch}
-            for item in getattr(self._session(), "get_pending_questions", lambda: [])()[:16]
-            if isinstance(item, dict) and item.get("id")
-        ]
+        questions = []
+        for item in getattr(self._session(), "get_pending_questions", lambda: [])()[:16]:
+            if not isinstance(item, dict) or not item.get("id"):
+                continue
+            row: dict[str, Any] = {
+                "id": str(item.get("id"))[:256],
+                "question": _bounded_snapshot_text(item.get("question"))[:1024],
+                "epoch": self._epoch,
+                "legacy": bool(item.get("legacy", True)),
+                "schemaVersion": int(item.get("schemaVersion") or 1),
+            }
+            # Reconnecting clients must be able to rebuild the structured form,
+            # including the model-authored option ids and recommendation.
+            raw_questions = item.get("questions")
+            if isinstance(raw_questions, list):
+                row["questions"] = [
+                    {
+                        "id": str(question.get("id", ""))[:256],
+                        "question": _bounded_snapshot_text(question.get("question"))[:1024],
+                        "options": [
+                            {
+                                "id": str(option.get("id", ""))[:256],
+                                "label": _bounded_snapshot_text(option.get("label"))[:512],
+                            }
+                            for option in (question.get("options") or [])[:3]
+                            if isinstance(option, dict) and option.get("id")
+                        ],
+                        "recommended_option": str(question.get("recommended_option", ""))[:256],
+                        "recommendation": str(question.get("recommendation", ""))[:8],
+                        "recommendation_reason": _bounded_snapshot_text(
+                            question.get("recommendation_reason")
+                        )[:1024],
+                    }
+                    for question in raw_questions[:8]
+                    if isinstance(question, dict) and question.get("id")
+                ]
+            questions.append(row)
         approval = {
             key: (_bounded_snapshot_text(value)[:_SNAPSHOT_ENTRY_MAX_BYTES] if isinstance(value, str) else value)
             for key, value in (getattr(self, "_approval_active", None) or {}).items()
@@ -1340,8 +1421,10 @@ class TuiRuntimeHost:
                            "nextOffset": offset + len(page) if offset + len(page) < total else None,
                            "totalRows": total, "width": width}, maximum=_EVIDENCE_PAGE_BYTES)
 
-    async def answer_question(self, question_id: str, answer: str, epoch: int) -> dict[str, Any]:
-        if epoch != self._epoch or not question_id or not isinstance(answer, str):
+    async def answer_question(self, question_id: str, answer: Any, epoch: int) -> dict[str, Any]:
+        # Structured form answers (``answers[]`` + ``additional_text``) and the
+        # legacy free-text answer are both valid; only exotic types are stale.
+        if epoch != self._epoch or not question_id or not isinstance(answer, (str, dict, list)):
             raise ValueError("stale or invalid question response")
         self._session().answer_question(question_id, answer)
         snapshot = self._snapshot()
@@ -1528,6 +1611,8 @@ class TuiRuntimeHost:
             "local_provider_models": {"provider", "url", "epoch"},
             "local_provider_save": {"provider", "url", "model", "epoch"},
             "set_cooperation": {"enabled"},
+            "set_tool_approval": {"enabled"},
+            "set_agent_autonomy": {"enabled"},
             "cycle_model": set(),
             "steer": {"text"},
             "follow": {"text"},
@@ -1566,6 +1651,8 @@ class TuiRuntimeHost:
             "config_set": {"key", "value"},
             "toggle_tool_limit": set(),
             "cooperation_status": set(),
+            "tool_approval_status": set(),
+            "agent_autonomy_status": set(),
             "preset_list": set(),
             "set_preset": {"id"},
         }
@@ -1589,13 +1676,18 @@ class TuiRuntimeHost:
         if operation in string_fields:
             if not all(isinstance(payload[field], str) for field in string_fields[operation]):
                 raise ValueError(f"invalid TUI operation payload: {operation}")
-        if operation in {"set_subagents", "set_bash_output", "set_cooperation", "set_model", "navigate"} and any(
+        if operation in {
+            "set_subagents", "set_bash_output", "set_cooperation", "set_tool_approval",
+            "set_agent_autonomy", "set_model", "navigate",
+        } and any(
             not isinstance(payload[key], bool)
             for key in (
                 {
                     "set_subagents": {"enabled"},
                     "set_bash_output": {"enabled"},
                     "set_cooperation": {"enabled"},
+                    "set_tool_approval": {"enabled"},
+                    "set_agent_autonomy": {"enabled"},
                     "set_model": {"save_default"} if "save_default" in payload else set(),
                     "navigate": {"summarize"},
                 }.get(operation, set())
@@ -1758,9 +1850,17 @@ class TuiRuntimeHost:
             return result
         if operation == "cooperation_status":
             return {
-                "enabled": session.approval_callback is not None,
+                "enabled": bool(getattr(session, "tool_approval_enabled", False)),
+                "tools": sorted(getattr(session, "_approval_tools", [])),
+                "agentAutonomous": bool(getattr(session, "agent_autonomous", True)),
+            }
+        if operation == "tool_approval_status":
+            return {
+                "enabled": bool(getattr(session, "tool_approval_enabled", False)),
                 "tools": sorted(getattr(session, "_approval_tools", [])),
             }
+        if operation == "agent_autonomy_status":
+            return {"enabled": bool(getattr(session, "agent_autonomous", True))}
         if operation == "set_theme":
             session.settings_manager.set_theme(str(payload["theme"]))
         elif operation == "set_thinking":
@@ -1799,12 +1899,29 @@ class TuiRuntimeHost:
             if getattr(session, "subagents_hard_disabled", False):
                 raise ValueError("Subagents are unavailable for this session because it was started with --no-subagents.")
             session.settings_manager.set_subagents_enabled(bool(payload["enabled"]))
-        elif operation == "set_cooperation":
+        elif operation == "set_tool_approval":
             enabled = bool(payload["enabled"])
             session.settings_manager.set_tool_approval(enabled)
-            session.approval_callback = self._approval_callback if enabled else None
-            if not enabled:
-                self._close_waits("Cooperation disabled")
+            if enabled:
+                session.bind_approval_callback(self._approval_callback)
+            else:
+                session.bind_approval_callback(None)
+            session.set_tool_approval_enabled(enabled, reason="Tool approval disabled")
+        elif operation == "set_agent_autonomy":
+            enabled = bool(payload["enabled"])
+            session.settings_manager.set_agent_autonomous(enabled)
+            session.set_agent_autonomous(enabled)
+        elif operation == "set_cooperation":
+            # Legacy pair: approval follows ``enabled``, autonomy is the inverse.
+            enabled = bool(payload["enabled"])
+            session.settings_manager.set_tool_approval(enabled)
+            session.settings_manager.set_agent_autonomous(not enabled)
+            if enabled:
+                session.bind_approval_callback(self._approval_callback)
+            else:
+                session.bind_approval_callback(None)
+            session.set_tool_approval_enabled(enabled, reason="Cooperation disabled")
+            session.set_agent_autonomous(not enabled)
         elif operation == "set_bash_output":
             session.settings_manager.set_bash_show_output(bool(payload["enabled"]))
         elif operation == "set_model":
@@ -2026,11 +2143,30 @@ class TuiRuntimeHost:
             self._publish_next_approval()
         return await future
 
+    def _emit_approval_request(self, pending: dict[str, Any]) -> None:
+        """Emit the neutral approval event while keeping TUI compatibility.
+
+        ``tool_approval_request`` is the additive protocol event; the legacy
+        ``tui_approval_request`` remains for existing TUI consumers.
+        """
+        payload = {
+            "approvalId": pending["id"],
+            "tool": pending.get("tool", "tool"),
+            "origin": pending.get("origin", "main"),
+            "displayArgs": pending.get("displayArgs", ""),
+            "epoch": self._epoch,
+        }
+        self._session()._emit({"type": "tool_approval_request", **payload})
+
     def _publish_next_approval(self) -> None:
         if self._approval_active is not None or not self._approvals:
             return
         self._approval_active = self._approvals.popleft()
         pending = self._approval_active
+        # The neutral protocol event describes the request the human can answer
+        # *now*; queued requests are announced when they become active.  This
+        # keeps ``approval_resolve`` correlated with exactly one approvalId.
+        self._emit_approval_request(pending)
         self._session()._emit(
             {
                 "type": "tui_approval_request",
@@ -2057,6 +2193,10 @@ class TuiRuntimeHost:
             self._sidebar_refresh_task.cancel()
             self._sidebar_refresh_task = None
         self._close_waits("TUI closed")
+        try:
+            self._session().pending_approval_closer = None
+        except Exception:
+            pass
         if callable(self._off_session):
             self._off_session()
             self._off_session = None
@@ -2247,10 +2387,22 @@ async def create_tui_runtime(bootstrap: TuiBootstrap) -> TuiRuntimeHost:
         # Keep the full worker bootstrap for every /new, /sessions switch and
         # fork.  Replacing it with {} silently dropped MCP, auth, tools and
         # extension configuration after the first session.
-        host = TuiRuntimeHost(AgentSessionRuntimeHost(runtime_bootstrap, runtime), mcp, _safe_startup_data(mcp, loader))
+        tool_approval_override = bootstrap.tool_approval
+        autonomy_override = bootstrap.agent_autonomous
+        if bootstrap.cooperation:
+            # Legacy --cooperation: approval on, questions allowed.
+            if tool_approval_override is None:
+                tool_approval_override = True
+            if autonomy_override is None:
+                autonomy_override = False
+        host = TuiRuntimeHost(
+            AgentSessionRuntimeHost(runtime_bootstrap, runtime),
+            mcp,
+            _safe_startup_data(mcp, loader),
+            run_tool_approval=tool_approval_override,
+            run_agent_autonomous=autonomy_override,
+        )
         host._initial_image_paths = tuple(bootstrap.initial_image_paths)
-        if bootstrap.cooperation or settings.get_tool_approval():
-            runtime.session.approval_callback = host._approval_callback
         return host
     except BaseException:
         # Do not let a failed disposer mask construction failure or prevent later

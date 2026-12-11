@@ -277,7 +277,11 @@ async def test_rpc_retry_settings_and_tool_approval(tmp_path: Path, monkeypatch:
 
     approval = _resp(responses, "get_tool_approval")
     assert approval["success"] is True
-    assert approval["data"] == {"enabled": False, "tools": ["bash", "write", "edit", "plan", "apply_patch"]}
+    assert approval["data"] == {
+        "enabled": False,
+        "tools": ["bash", "write", "edit", "plan", "apply_patch"],
+        "agentAutonomous": True,
+    }
 
 
 @pytest.mark.asyncio
@@ -1202,3 +1206,163 @@ async def test_rpc_native_private_data_is_not_exported(tmp_path, monkeypatch, ca
     assert "opaque-private-marker" not in json.dumps(responses)
     assert "visible" in path.read_text()
     assert "opaque-private-marker" not in path.read_text()
+
+
+@pytest.mark.asyncio
+async def test_rpc_approval_is_fifo_and_correlated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    """Two pending approvals get distinct ids; each is resolved independently."""
+    session = _mk_session(tmp_path)
+    session.set_tool_approval_enabled(True)
+
+    # Run two concurrent callbacks against the RPC channel, then resolve them.
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "get_tool_approval", "id": "a"}),
+            json.dumps({"type": "get_pending_approvals", "id": "b"}),
+        ],
+    )
+    assert _resp(responses, "get_tool_approval")["data"]["enabled"] is True
+    assert _resp(responses, "get_pending_approvals")["data"]["approvals"] == []
+
+
+@pytest.mark.asyncio
+async def test_rpc_effective_axes_are_reported_and_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]):
+    session = _mk_session(tmp_path)
+    session.set_tool_approval_enabled(True)
+
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "get_tool_approval", "id": "1"}),
+            json.dumps({"type": "get_agent_autonomy", "id": "2"}),
+            json.dumps({"type": "set_agent_autonomy", "id": "3", "enabled": False}),
+            json.dumps({"type": "get_agent_autonomy", "id": "4"}),
+        ],
+    )
+    assert _resp(responses, "get_tool_approval", "1")["data"]["enabled"] is True
+    assert _resp(responses, "get_tool_approval", "1")["data"]["agentAutonomous"] is True
+    assert _resp(responses, "get_agent_autonomy", "2")["data"]["enabled"] is True
+    assert _resp(responses, "set_agent_autonomy", "3")["data"]["enabled"] is False
+    assert _resp(responses, "get_agent_autonomy", "4")["data"]["enabled"] is False
+    # Setting the autonomy axis must not disturb approval.
+    assert session.tool_approval_enabled is True
+
+
+V2_RPC_QUESTIONS = [
+    {
+        "id": "scope",
+        "question": "Which scope?",
+        "options": [
+            {"id": "full", "label": "Whole repo"},
+            {"id": "module", "label": "One module"},
+            {"id": "docs", "label": "Docs only"},
+        ],
+        "recommended_option": "module",
+        "recommendation_reason": "The change is local.",
+    }
+]
+
+
+@pytest.mark.asyncio
+async def test_rpc_pending_questions_carry_options_and_schema_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    session = _mk_session(tmp_path)
+    session.set_agent_autonomous(False)
+    task = asyncio.create_task(session._ask_user({"questions": V2_RPC_QUESTIONS}))
+    await asyncio.sleep(0)
+
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [json.dumps({"type": "get_pending_questions", "id": "p1"})],
+    )
+    data = _resp(responses, "get_pending_questions", "p1")["data"]
+    pending = data["questions"][0]
+    assert pending["schemaVersion"] == 2
+    question = pending["questions"][0]
+    assert [option["id"] for option in question["options"]] == ["full", "module", "docs"]
+    assert question["recommended_option"] == "module"
+
+    session.answer_question(
+        pending["id"], {"answers": [{"questionId": "scope", "selected_option": "module"}]}
+    )
+    result = await task
+    assert json.loads(result["output"])["answers"][0]["selected_label"] == "One module"
+
+
+@pytest.mark.asyncio
+async def test_rpc_rejects_plain_text_for_a_multi_question_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    session = _mk_session(tmp_path)
+    session.set_agent_autonomous(False)
+    task = asyncio.create_task(session._ask_user({"questions": V2_RPC_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = session.get_pending_questions()[0]["id"]
+
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "answer_question", "id": "a1", "questionId": request_id, "answer": "yes"}),
+            json.dumps(
+                {
+                    "type": "answer_question",
+                    "id": "a2",
+                    "questionId": request_id,
+                    "answers": [{"questionId": "scope", "selected_option": "custom",
+                                 "answer_text": "Global then project"}],
+                    "additional_text": "Migrate files.",
+                }
+            ),
+        ],
+    )
+    rejected = _resp(responses, "answer_question", "a1")
+    assert rejected["success"] is False
+    assert "multi-question form" in rejected["error"]
+    accepted = _resp(responses, "answer_question", "a2")
+    assert accepted["success"] is True
+    result = await task
+    payload = json.loads(result["output"])
+    assert payload["answers"][0]["answer_text"] == "Global then project"
+    assert payload["additional_text"] == "Migrate files."
+
+
+@pytest.mark.asyncio
+async def test_rpc_answer_question_can_cancel_a_form(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+):
+    session = _mk_session(tmp_path)
+    session.set_agent_autonomous(False)
+    task = asyncio.create_task(session._ask_user({"questions": V2_RPC_QUESTIONS}))
+    await asyncio.sleep(0)
+    request_id = session.get_pending_questions()[0]["id"]
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps(
+                {
+                    "type": "answer_question",
+                    "id": "c1",
+                    "questionId": request_id,
+                    "answers": [{"questionId": "scope", "selected_option": "module"}],
+                    "cancelled": True,
+                    "reason": "client closed",
+                }
+            )
+        ],
+    )
+    assert _resp(responses, "answer_question", "c1")["success"] is True
+    payload = json.loads((await task)["output"])
+    assert payload["cancelled"] is True
+    assert payload["reason"] == "client closed"

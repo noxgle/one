@@ -320,6 +320,79 @@ def test_tool_approval_persists_and_preserves_approval_tools(tmp_path) -> None:
     assert SettingsManager(str(project_dir), str(agent_dir)).get_tool_approval() is False
 
 
+def test_default_agent_autonomous_is_true() -> None:
+    from one.core.settings_manager import DEFAULT_SETTINGS
+
+    assert DEFAULT_SETTINGS["agent"]["autonomous"] is True
+    settings = SettingsManager.in_memory()
+    assert settings.get_agent_autonomous() is True
+    assert settings.has_explicit_agent_autonomous() is False
+
+
+def test_approval_without_explicit_autonomy_derives_non_autonomous_read_only() -> None:
+    """Historical cooperation configs (approval on, no agent key) stay non-autonomous."""
+    settings = SettingsManager.in_memory({"tools": {"approval": True}})
+
+    assert settings.get_agent_autonomous() is False
+    assert settings.has_explicit_agent_autonomous() is False
+    # The compatibility rule is a read-time projection, not a persisted write.
+    assert "autonomous" not in settings.get_agent_settings() or settings.get_agent_settings()["autonomous"] is True
+
+
+def test_explicit_agent_autonomous_wins_over_approval_migration() -> None:
+    settings = SettingsManager.in_memory({"tools": {"approval": True}, "agent": {"autonomous": True}})
+    assert settings.has_explicit_agent_autonomous() is True
+    assert settings.get_agent_autonomous() is True
+
+    explicit_off = SettingsManager.in_memory({"tools": {"approval": False}, "agent": {"autonomous": False}})
+    assert explicit_off.get_agent_autonomous() is False
+
+
+def test_set_agent_autonomous_is_independent_and_persists(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    project_dir = tmp_path / "project"
+    agent_dir.mkdir()
+    project_dir.mkdir()
+    settings = SettingsManager(str(project_dir), str(agent_dir))
+
+    settings.set_agent_autonomous(False)
+    assert settings.get_agent_autonomous() is False
+    assert settings.get_tool_approval() is False
+    assert json.loads((agent_dir / "settings.json").read_text(encoding="utf-8")) == {
+        "agent": {"autonomous": False}
+    }
+
+    reloaded = SettingsManager(str(project_dir), str(agent_dir))
+    assert reloaded.get_agent_autonomous() is False
+    assert reloaded.get_tool_approval() is False
+
+    # Switching approval must not move the autonomy axis.
+    reloaded.set_tool_approval(True)
+    assert reloaded.get_tool_approval() is True
+    assert reloaded.get_agent_autonomous() is False
+
+
+def test_set_agent_autonomous_respects_explicit_project_scope(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    project_dir = tmp_path / "project"
+    agent_dir.mkdir()
+    project_dir.mkdir()
+    global_settings = agent_dir / "settings.json"
+    global_settings.write_text('{"agent": {"autonomous": true}}', encoding="utf-8")
+    project_settings_dir = project_dir / ".one"
+    project_settings_dir.mkdir()
+    project_settings = project_settings_dir / "settings.json"
+    project_settings.write_text('{"agent": {"autonomous": false}}', encoding="utf-8")
+
+    settings = SettingsManager(str(project_dir), str(agent_dir))
+    settings.set_agent_autonomous(True)
+
+    assert settings.get_agent_autonomous() is True
+    assert json.loads(project_settings.read_text(encoding="utf-8")) == {"agent": {"autonomous": True}}
+    # Global scope is untouched when the project pins the value.
+    assert json.loads(global_settings.read_text(encoding="utf-8")) == {"agent": {"autonomous": True}}
+
+
 def test_set_subagents_enabled_persists_to_explicit_project_scope(tmp_path) -> None:
     agent_dir = tmp_path / "agent"
     project_dir = tmp_path / "project"
@@ -801,3 +874,12 @@ def test_temperature_default_layer_semantics() -> None:
     assert SettingsManager.in_memory({"defaultTemperature": 0.74}).get_temperature_default() == 0.7
     # Invalid values keep the historical fallback rather than crashing.
     assert SettingsManager.in_memory({"defaultTemperature": 9}).get_temperature_default() == 0.5
+
+
+def test_autonomy_override_survives_in_memory_setter_without_mutating_raw_map() -> None:
+    settings = SettingsManager.in_memory({"tools": {"approval": True}})
+    assert settings.get_agent_autonomous() is False
+    settings.set_agent_autonomous(True)
+    assert settings.get_agent_autonomous() is True
+    # The derived value must not masquerade as an explicit raw key.
+    assert settings._initial == {"tools": {"approval": True}}

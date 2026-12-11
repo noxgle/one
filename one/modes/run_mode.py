@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,32 +27,149 @@ def _ask_user_queue(session: Any) -> asyncio.Queue:
     return queue
 
 
-async def _poll_answer_file(path: Path, question: str) -> str:
-    """Write the question to the file, then poll until the content changes."""
-    path.write_text(question, encoding="utf-8")
+async def _poll_answer_file(path: Path, written: str) -> str:
+    """Poll until the file content differs from what the runner wrote."""
     while True:
         try:
             content = path.read_text(encoding="utf-8").strip()
         except OSError:
             content = ""
-        if content and content != question:
+        if content and content != written:
             return content
         await asyncio.sleep(0.5)
+
+
+@dataclass(frozen=True, slots=True)
+class HeadlessAnswerFile:
+    """The ``--answer-file`` write channel.
+
+    Questions are written as a JSON object with ``kind: "question"`` so an
+    automation client can tell them apart from the final ``--json`` result.
+    The answer may be plain text (legacy single question) or a JSON object
+    with ``answers`` and ``additional_text``.
+    """
+
+    path: Path
+
+    def write_question(self, payload: dict[str, Any]) -> None:
+        """Write one question request: legacy open text or a v2 form.
+
+        The document is separate from ``one run --json`` (the final task
+        result); ``kind`` keeps the two apart for a polling client.
+        """
+        document = {"kind": "question", **payload}
+        self.path.write_text(json.dumps(document, ensure_ascii=False), encoding="utf-8")
+
+    def read_answer(self) -> Any:
+        """Return parsed JSON when the file holds JSON, else raw text."""
+        raw = self.path.read_text(encoding="utf-8").strip()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            return raw
+
+
+def _apply_structured_answer(session: Any, question_id: str, payload: Any) -> None:
+    """Answer a question with either a legacy string or a structured form.
+
+    A structured payload is passed through as a mapping so the session can
+    validate it against the pending form; serializing it to text would skip
+    that validation and hand the model an untyped string.
+    """
+    if isinstance(payload, dict):
+        session.answer_question(question_id, payload)
+    else:
+        session.answer_question(question_id, str(payload))
+
+
+def _question_document(event: dict[str, Any]) -> dict[str, Any]:
+    """Project an ``ask_user`` event into the answer-file question document."""
+    questions = [
+        {
+            "id": str(item.get("id") or ""),
+            "question": str(item.get("question") or ""),
+            "options": [
+                {"id": str(option.get("id") or ""), "label": str(option.get("label") or "")}
+                for option in (item.get("options") or [])
+                if isinstance(option, dict)
+            ],
+            "recommended_option": str(item.get("recommended_option") or ""),
+            "recommendation_reason": str(item.get("recommendation_reason") or ""),
+        }
+        for item in (event.get("questions") or [])
+        if isinstance(item, dict)
+    ]
+    return {
+        "id": str(event.get("id") or ""),
+        "schemaVersion": int(event.get("schemaVersion") or 1),
+        "question": str(event.get("question") or ""),
+        "legacy": bool(event.get("legacy", not questions)),
+        "questions": questions,
+        "additional_text_allowed": bool(questions),
+    }
+
+
+def _release_payload(event: dict[str, Any], reason: str) -> dict[str, Any] | str:
+    """A deterministic fallback answer when no human channel can reply.
+
+    Forms are released with their recommendations (marked ``cancelled``) so
+    the tool result still validates; an open question keeps the legacy text.
+    """
+    questions = [item for item in (event.get("questions") or []) if isinstance(item, dict)]
+    if not questions:
+        return (
+            "No answer channel configured (use --answer-file); proceed with best judgment "
+            f"({reason})."
+        )
+    return {
+        "cancelled": True,
+        "reason": reason,
+        "answers": [
+            {
+                "questionId": str(item.get("id") or ""),
+                "selected_option": str(item.get("recommended_option") or ""),
+            }
+            for item in questions
+        ],
+        "additional_text": "",
+    }
 
 
 async def _answer_loop(session: Any, answer_file: str) -> None:
     """Headless answer channel: question -> file, answer <- file (polled)."""
     path = Path(answer_file)
+    channel = HeadlessAnswerFile(path)
     queue = _ask_user_queue(session)
     while True:
         event = await queue.get()
         qid = str(event.get("id") or "")
         try:
-            answer = await _poll_answer_file(path, str(event.get("question") or ""))
-            session.answer_question(qid, answer)
-        except Exception:
+            channel.write_question(_question_document(event))
+            await _poll_answer_file(path, path.read_text(encoding="utf-8").strip())
+            _apply_structured_answer(session, qid, channel.read_answer())
+        except ValueError as exc:
+            # The answer was readable but invalid (unknown option, missing
+            # question, ...). Rewrite the question with the error so the client
+            # can correct it instead of silently accepting the recommendation.
+            document = _question_document(event)
+            document["error"] = str(exc)
             try:
-                session.answer_question(qid, "(answer channel error)")
+                channel.write_question(document)
+            except OSError:
+                pass
+            try:
+                await _poll_answer_file(path, path.read_text(encoding="utf-8").strip())
+                _apply_structured_answer(session, qid, channel.read_answer())
+            except Exception as retry_exc:
+                try:
+                    session.answer_question(qid, _release_payload(event, f"answer channel error: {retry_exc}"))
+                except Exception:
+                    pass
+        except Exception as exc:
+            # I/O failure: the channel cannot deliver an answer at all, so
+            # release the question with the recommendations and say why.
+            try:
+                session.answer_question(qid, _release_payload(event, f"answer channel error: {exc}"))
             except Exception:
                 pass
 
@@ -64,7 +183,7 @@ async def _canned_answer_loop(session: Any) -> None:
         try:
             session.answer_question(
                 str(event.get("id") or ""),
-                "No answer channel configured (use --answer-file); proceed with best judgment.",
+                _release_payload(event, "no answer channel configured"),
             )
         except Exception:
             pass
@@ -112,6 +231,17 @@ async def run_run_mode(runtime_host: Any, options: dict[str, Any]) -> int:
             return 1
     if not task:
         print("Usage: one run <task>")
+        return 2
+
+    # Headless approvals are independent of questions.  When the effective gate
+    # is armed (by settings or flags), stdin is the approval channel; EOF
+    # rejects (fail closed).  A transport-less armed gate is refused up front.
+    if bool(getattr(session, "tool_approval_enabled", False)) and session.approval_callback is None:
+        print(
+            "Tool approval is enabled but no approval channel is available. "
+            "Bind one, or disable tools.approval for this run.",
+            file=sys.stderr,
+        )
         return 2
 
     steer_task = asyncio.create_task(_steer_loop(session, steer_file)) if steer_file else None

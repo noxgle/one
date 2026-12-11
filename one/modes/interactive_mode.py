@@ -17,6 +17,7 @@ from one.core.oauth import OAuthError, oauth_login_hint
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
 from one.core.types import ModelInfo
+from one.tools.common import sanitize_display_text
 
 try:
     import readline  # type: ignore
@@ -271,6 +272,50 @@ def _raw_readline(prompt: str, on_ctrl_a: Callable[[], None]) -> str:
     return line
 
 
+def _format_question_options(question: dict[str, Any]) -> list[str]:
+    """Render the numbered options plus the custom row for one question."""
+    options = [option for option in question.get("options") or [] if isinstance(option, dict)]
+    recommended = str(question.get("recommended_option") or "")
+    lines = []
+    for index, option in enumerate(options, 1):
+        marker = " (recommended)" if str(option.get("id", "")) == recommended else ""
+        label = sanitize_display_text(str(option.get("label", "")))
+        lines.append(f"  {index}. {label}{marker}")
+    lines.append("  c. Custom answer")
+    return lines
+
+
+def _choose_question_answer(
+    question: dict[str, Any], ask: Callable[[str], str]
+) -> dict[str, Any]:
+    """Collect one answer using numbers, ``c`` for custom, or the default.
+
+    ``ask`` is injected so the prompt/answer flow is unit-testable without a
+    terminal. An invalid choice or an empty custom text falls back to the
+    recommendation; the form is never submitted partially.
+    """
+    options = [option for option in question.get("options") or [] if isinstance(option, dict)]
+    recommended = str(question.get("recommended_option") or "")
+    choice = ask(f"  Choose 1-{len(options)} or c (empty = recommendation): ").strip().lower()
+    answer_text = ""
+    if choice == "":
+        selected = recommended
+    elif choice in {"c", "custom"}:
+        selected = "custom"
+        answer_text = ask("  Your answer: ").strip()
+        if not answer_text:
+            selected = recommended
+    elif choice.isdigit() and 1 <= int(choice) <= len(options):
+        selected = str(options[int(choice) - 1].get("id", ""))
+    else:
+        selected = recommended
+    return {
+        "questionId": str(question.get("id") or ""),
+        "selected_option": selected,
+        **({"answer_text": answer_text} if answer_text else {}),
+    }
+
+
 class InteractiveMode:
     _THINKING_LEVELS = ["off", "on", "minimal", "low", "medium", "high", "xhigh"]
 
@@ -319,34 +364,108 @@ class InteractiveMode:
     async def run(self) -> None:
         self._setup_readline()
         session = self.runtime_host.session
-        if (
-            bool(self.options.get("cooperation"))
-            or getattr(session.settings_manager, "get_tool_approval", lambda: False)()
-        ):
-            session.approval_callback = self._prompt_approval
-            print("[Cooperation] tool approval enabled (mutating tools ask before running)", flush=True)
+        # ``--cooperation`` is the legacy pair (approval on, questions allowed).
+        approval_override = self.options.get("tool_approval")
+        autonomous_override = self.options.get("agent_autonomous")
+        if bool(self.options.get("cooperation")):
+            if approval_override is None:
+                approval_override = True
+            if autonomous_override is None:
+                autonomous_override = False
+        def _approval_on() -> bool:
+            return bool(getattr(session, "tool_approval_enabled", session.approval_callback is not None))
+
+        def _autonomy_on() -> bool:
+            if hasattr(session, "agent_autonomous"):
+                return bool(session.agent_autonomous)
+            settings = session.settings_manager
+            getter = getattr(settings, "get_agent_autonomous", None)
+            if callable(getter):
+                return bool(getter())
+            raw = getattr(settings, "_global", None)
+            if isinstance(raw, dict):
+                agent = raw.get("agent")
+                if isinstance(agent, dict) and "autonomous" in agent:
+                    return bool(agent["autonomous"])
+            return True
+
+        def _set_approval(value: bool, reason: str = "Tool approval disabled") -> None:
+            setter = getattr(session, "set_tool_approval_enabled", None)
+            if callable(setter):
+                setter(value, reason=reason)
+
+        def _set_autonomy(value: bool) -> None:
+            setter = getattr(session, "set_agent_autonomous", None)
+            if callable(setter):
+                setter(value)
+
+        if approval_override is not None:
+            _set_approval(bool(approval_override))
+        if autonomous_override is not None:
+            _set_autonomy(bool(autonomous_override))
+        if _approval_on():
+            binder = getattr(session, "bind_approval_callback", None)
+            if callable(binder):
+                binder(self._prompt_approval)
+            else:
+                session.approval_callback = self._prompt_approval
+            print("[Approval] tool approval enabled (gated tools ask before running)", flush=True)
+        else:
+            binder = getattr(session, "bind_approval_callback", None)
+            if callable(binder):
+                binder(None)
+            elif session.approval_callback is not None:
+                session.approval_callback = None
         assistant_streamed = False
         retry_state = "idle"
         printed_banner = False
-        cooperation_state = "on" if session.approval_callback is not None else "off"
+        approval_state = "on" if _approval_on() else "off"
+        autonomy_state = "on" if _autonomy_on() else "off"
         command_history: list[str] = []
 
-        def _toggle_cooperation() -> None:
-            nonlocal cooperation_state
-            enabled = session.approval_callback is None
+        def _toggle_approval() -> None:
+            nonlocal approval_state
+            enabled = not _approval_on()
             try:
                 session.settings_manager.set_tool_approval(enabled)
             except Exception as e:
-                print(f"[Error] Unable to persist cooperation setting: {e}", flush=True)
+                print(f"[Error] Unable to persist tool approval setting: {e}", flush=True)
                 return
             if enabled:
-                session.approval_callback = self._prompt_approval
-                cooperation_state = "on"
-                print("[Cooperation] enabled: mutating tools (bash/write/edit) ask first", flush=True)
+                binder = getattr(session, "bind_approval_callback", None)
+                if callable(binder):
+                    binder(self._prompt_approval)
+                else:
+                    session.approval_callback = self._prompt_approval
+                _set_approval(True)
+                approval_state = "on"
+                print("[Approval] enabled: gated tools ask first", flush=True)
             else:
-                session.approval_callback = None
-                cooperation_state = "off"
-                print("[Cooperation] disabled: all tools run freely", flush=True)
+                # Clear the transport, then the axis (release is transport-side).
+                binder = getattr(session, "bind_approval_callback", None)
+                if callable(binder):
+                    binder(None)
+                elif session.approval_callback is not None:
+                    session.approval_callback = None
+                _set_approval(False)
+                approval_state = "off"
+                print("[Approval] disabled: tools run freely", flush=True)
+
+        def _toggle_autonomy() -> None:
+            nonlocal autonomy_state
+            enabled = not _autonomy_on()
+            try:
+                session.settings_manager.set_agent_autonomous(enabled)
+            except Exception as e:
+                print(f"[Error] Unable to persist autonomy setting: {e}", flush=True)
+                return
+            _set_autonomy(enabled)
+            autonomy_state = "on" if enabled else "off"
+            print(
+                "[Autonomy] enabled: the agent will proceed without questions" if enabled
+                else "[Autonomy] disabled: the agent may ask questions",
+                flush=True,
+            )
 
         def on_event(event: dict) -> None:
             nonlocal assistant_streamed, retry_state
@@ -406,6 +525,36 @@ class InteractiveMode:
                     if out:
                         print(out, flush=True)
             if et == "ask_user":
+                questions = event.get("questions") or []
+                if questions:
+                    print(f"\n[Agent asks] {len(questions)} decision(s)", flush=True)
+                    def _ask(prompt: str) -> str:
+                        try:
+                            return input(prompt)
+                        except (EOFError, KeyboardInterrupt):
+                            return ""
+
+                    form_answers: list[dict[str, Any]] = []
+                    for question in questions:
+                        print(f"- {sanitize_display_text(str(question.get('question', '')))}", flush=True)
+                        for line in _format_question_options(question):
+                            print(line, flush=True)
+                        reason = str(question.get("recommendation_reason") or "")
+                        if reason:
+                            print(f"  Reason: {sanitize_display_text(reason)}", flush=True)
+                        form_answers.append(_choose_question_answer(question, _ask))
+                    try:
+                        additional = input("Additional information (optional): ").strip()
+                    except (EOFError, KeyboardInterrupt):
+                        additional = ""
+                    try:
+                        session.answer_question(
+                            str(event.get("id") or ""),
+                            {"answers": form_answers, "additional_text": additional},
+                        )
+                    except ValueError:
+                        pass
+                    return
                 print(f"\n[Agent asks] {event.get('question')}", flush=True)
                 try:
                     answer = input("Answer: ").strip()
@@ -478,14 +627,14 @@ class InteractiveMode:
             queues = session.get_pending_queues()
             cwd_label = session.session_manager.cwd
             print(
-                f"[{model_label} | thinking:{session.thinking_level}{usage_text} | tokens:{tokens_total} | retry:{retry_state} | coop:{cooperation_state} | cwd:{cwd_label} | queue:s{len(queues['steering'])}/f{len(queues['followUp'])}]"
+                f"[{model_label} | thinking:{session.thinking_level}{usage_text} | tokens:{tokens_total} | retry:{retry_state} | approval:{approval_state} | autonomy:{autonomy_state} | cwd:{cwd_label} | queue:s{len(queues['steering'])}/f{len(queues['followUp'])}]"
             )
             print(
                 "[/help | /status | /queue [clear] | /model [provider/model] | /thinking [level] | /preset [id] | /theme [name] | /abort | /exit]"
             )
-            print("Ctrl+A toggles cooperation mode (ask before running mutating tools: bash/write/edit).")
+            print("Ctrl+A toggles tool approval (gated tools ask first); /autonomous toggles questions.")
             try:
-                line = _read_input_line("\n> ", _toggle_cooperation)
+                line = _read_input_line("\n> ", _toggle_approval)
             except EOFError:
                 print("")
                 break
@@ -498,7 +647,7 @@ class InteractiveMode:
                 break
             if line == "\x01":
                 # Fallback path (non-tty stdin): Ctrl+A arrives as a raw byte.
-                _toggle_cooperation()
+                _toggle_approval()
                 continue
             if not line.strip():
                 continue
@@ -553,9 +702,9 @@ class InteractiveMode:
                     "/preset [id] (list or apply an idle-time named preset)\n"
                     "/steer <text> | /follow <text> | /compact [instructions] | /handoff <goal> | <brief> | /tree | /navigate <id> [--summary <text>] | /fork <id> | /login [status|refresh <provider>|provider [apiKey] [model] [subscription]] | /logout <provider>\n"
                     "/retry <on|off|unlimited> | /retry-cycle | /config [key] [value] | /extui <list|request|respond|cancel|clear>\n"
-                    "/cooperation [on|off] | /subagents [on|off] | /details-show [on|off] | /history [n] | /mcp [list|enable|disable] | /bash <command>\n"
+                    "/cooperation [on|off] | /approval [on|off] | /autonomous [on|off] | /subagents [on|off] | /details-show [on|off] | /history [n] | /mcp [list|enable|disable] | /bash <command>\n"
                     "/inspect-timeout | /reload | /skill:<name> [args] (list with /skill: alone)\n"
-                    "Ctrl+A toggles cooperation mode (bash/write/edit ask first)"
+                    "Ctrl+A toggles tool approval; /autonomous toggles questions"
                 )
                 continue
             if line.strip() == "/stats":
@@ -1349,7 +1498,7 @@ class InteractiveMode:
                     body_length = result.get("bodyLength", 0)
                     print(f"Skill '{skill_name}' loaded ({body_length} chars).")
                     print("⚠ Trust warning: skill instructions are loaded as user input. "
-                          "Review the skill before granting cooperation approval for file operations.")
+                          "Review the skill before granting tool approval for file operations.")
                 else:
                     err_type = result.get("errorType", "SkillError")
                     err_msg = result.get("error", "unknown")
@@ -1359,10 +1508,13 @@ class InteractiveMode:
                         print(f"Skill error: {err_msg}")
                 continue
             if line.strip() == "/cooperation":
-                enabled = session.approval_callback is not None
                 print(
                     json.dumps(
-                        {"enabled": enabled, "tools": sorted(session._approval_tools)},
+                        {
+                            "enabled": _approval_on(),
+                            "tools": sorted(getattr(session, "_approval_tools", [])),
+                            "agentAutonomous": _autonomy_on(),
+                        },
                         ensure_ascii=False,
                         indent=2,
                     )
@@ -1379,17 +1531,57 @@ class InteractiveMode:
                     continue
                 try:
                     session.settings_manager.set_tool_approval(enabled)
+                    session.settings_manager.set_agent_autonomous(not enabled)
                 except Exception as e:
                     print(f"[Error] Unable to persist cooperation setting: {e}", flush=True)
                     continue
                 if enabled:
-                    session.approval_callback = self._prompt_approval
-                    cooperation_state = "on"
-                    print("[Cooperation] enabled: mutating tools (bash/write/edit) ask first", flush=True)
+                    binder = getattr(session, "bind_approval_callback", None)
+                    if callable(binder):
+                        binder(self._prompt_approval)
+                    else:
+                        session.approval_callback = self._prompt_approval
                 else:
-                    session.approval_callback = None
-                    cooperation_state = "off"
-                    print("[Cooperation] disabled: all tools run freely", flush=True)
+                    binder = getattr(session, "bind_approval_callback", None)
+                    if callable(binder):
+                        binder(None)
+                    elif session.approval_callback is not None:
+                        session.approval_callback = None
+                _set_approval(enabled, reason="Cooperation disabled")
+                _set_autonomy(not enabled)
+                approval_state = "on" if enabled else "off"
+                autonomy_state = "off" if enabled else "on"
+                print(f"[Cooperation] {'enabled' if enabled else 'disabled'}", flush=True)
+                continue
+            if line.strip() == "/approval":
+                print(
+                    json.dumps(
+                        {"enabled": _approval_on(), "tools": sorted(getattr(session, "_approval_tools", []))},
+                        ensure_ascii=False,
+                        indent=2,
+                    )
+                )
+                continue
+            if line.startswith("/approval "):
+                mode = line[len("/approval ") :].strip().lower()
+                if mode in {"on", "enable", "yes", "1", "true"}:
+                    _toggle_approval() if not _approval_on() else None
+                elif mode in {"off", "disable", "no", "0", "false"}:
+                    _toggle_approval() if _approval_on() else None
+                else:
+                    print("Usage: /approval [on|off]")
+                continue
+            if line.strip() == "/autonomous":
+                print(json.dumps({"enabled": _autonomy_on()}, ensure_ascii=False, indent=2))
+                continue
+            if line.startswith("/autonomous "):
+                mode = line[len("/autonomous ") :].strip().lower()
+                if mode in {"on", "enable", "yes", "1", "true"}:
+                    _toggle_autonomy() if not _autonomy_on() else None
+                elif mode in {"off", "disable", "no", "0", "false"}:
+                    _toggle_autonomy() if _autonomy_on() else None
+                else:
+                    print("Usage: /autonomous [on|off]")
                 continue
             if line.startswith("/"):
                 print(f"Unknown command: {line.strip()}. Use /help.")

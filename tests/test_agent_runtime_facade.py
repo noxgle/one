@@ -684,3 +684,101 @@ def test_compaction_end_projection_keeps_tier_and_sizes():
     assert result["tier"] == "L2" and result["tokensAfter"] == 40000
     assert result["elapsedMs"] == 100 and result["countSource"] == "estimate"
     assert result["minOutputTokens"] == 4096
+
+
+def test_ask_user_projection_keeps_bounded_structured_questions() -> None:
+    event = {
+        "type": "ask_user",
+        "id": "q1",
+        "question": "Pick",
+        "legacy": False,
+        "epoch": 7,
+        "questions": [
+            {"id": "q1-1", "question": "A?", "recommendation": "yes", "recommendation_reason": "Reason."},
+            {"id": "q1-2", "question": "B?", "recommendation": "no", "recommendation_reason": "Other."},
+        ],
+        "raw": {"secret": "must-not-cross"},
+    }
+    projected = _event_projection(event)
+
+    assert projected["questions"] == [
+        {"id": "q1-1", "question": "A?", "recommendation": "yes", "recommendation_reason": "Reason."},
+        {"id": "q1-2", "question": "B?", "recommendation": "no", "recommendation_reason": "Other."},
+    ]
+    assert projected["legacy"] is False and projected["epoch"] == 7
+    assert "raw" not in projected
+
+
+def test_ask_user_projection_bounds_question_count_and_display_text() -> None:
+    event = {
+        "type": "ask_user",
+        "id": "q1",
+        "question": "Pick",
+        "questions": [
+            {"id": f"q1-{i}", "question": "Q" * 40000, "recommendation": "yes", "recommendation_reason": "R" * 40000}
+            for i in range(1, 9)
+        ],
+    }
+    projected = _event_projection(event)
+    # The v2 contract allows up to 8 questions; every field stays bounded.
+    assert len(projected["questions"]) == 8
+    assert len(projected["questions"][0]["question"]) < 40000
+    assert len(projected["questions"][0]["recommendation_reason"]) < 40000
+
+
+def test_ask_user_projection_keeps_options_and_schema_version() -> None:
+    event = {
+        "type": "ask_user",
+        "id": "q1",
+        "question": "Pick",
+        "schemaVersion": 2,
+        "questions": [
+            {
+                "id": "scope",
+                "question": "Which scope?",
+                "options": [
+                    {"id": "full", "label": "Whole repo"},
+                    {"id": "module", "label": "One module"},
+                    {"id": "docs", "label": "Docs only"},
+                    {"id": "ignored", "label": "not projected (cap is 3)"},
+                ],
+                "recommended_option": "module",
+                "recommendation_reason": "Local change.",
+            }
+        ],
+    }
+    projected = _event_projection(event)
+    assert projected["schemaVersion"] == 2
+    question = projected["questions"][0]
+    assert [option["id"] for option in question["options"]] == ["full", "module", "docs"]
+    assert question["options"][1]["label"] == "One module"
+    assert question["recommended_option"] == "module"
+
+
+def test_tool_approval_request_projection_keeps_correlation_fields() -> None:
+    projected = _event_projection({
+        "type": "tool_approval_request",
+        "approvalId": "a-1",
+        "tool": "bash",
+        "origin": "main",
+        "displayArgs": "{}",
+        "epoch": 4,
+        "future": object(),
+    })
+    assert projected == {
+        "type": "tool_approval_request",
+        "approvalId": "a-1",
+        "tool": "bash",
+        "origin": "main",
+        "displayArgs": "{}",
+        "epoch": 4,
+    }
+
+
+def test_ask_user_projection_keeps_schema_version_for_open_questions() -> None:
+    projected = _event_projection(
+        {"type": "ask_user", "id": "q1", "question": "open?", "legacy": True, "schemaVersion": 1}
+    )
+    assert projected["schemaVersion"] == 1
+    assert projected["legacy"] is True
+    assert "questions" not in projected

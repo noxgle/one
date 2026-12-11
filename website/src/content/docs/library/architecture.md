@@ -373,7 +373,7 @@ There are 14 registered tools:
   `web_connect` is available in Default and Readonly, but network access is not
   sandboxed: localhost/private services may be reachable and GET may have side
   effects. Readonly is not a network sandbox.
-- **Mutating tools:** subject to cooperation approval when enabled.
+- **Mutating tools:** subject to tool approval (`tools.approval`) when enabled.
 
 ### 5.2 Evidence storage
 
@@ -478,7 +478,9 @@ Settings are stored in `settings.json` and include:
   to opt out). Optional bounded
   file rehydration defaults off. Native production capability is disabled. See
   [compaction](compaction.md) for compatibility and recovery.
-- `cooperation` — enable/disable approval gates.
+- `toolApproval` — the independent tool-approval gate (`tools.approval`).
+- `agentAutonomous` — independent autonomy: whether `ask_user` is available.
+- `cooperation` — legacy compatibility alias of `toolApproval`.
 - `mcp.enabled` — enable/disable MCP servers.
 - `extensions` — enable/disable extensions.
 - `toolOutputPruning` — optional provider-context optimization.
@@ -515,7 +517,7 @@ The TUI is built on Textual `>=0.74.0` and provides:
 - Slash commands: `/help`, `/agents`, `/steer`, `/follow`, `/abort`, `/login`, `/mcp`, `/skill`, `/compact`, `/reload`.
 - Keyboard shortcuts (Ctrl+P, Ctrl+C, Ctrl+L, Ctrl+Q, Ctrl+Z, Ctrl+R, etc.).
 - Image input via `--image`, paste, or `read_image` tool.
-- Cooperation approval prompts (Ctrl+Z to toggle).
+- Tool-approval prompts (Ctrl+Z) and autonomy (Ctrl+Y) are independent.
 - `/agents` is a read-only monitor for direct children of the current session.
    It provides a bounded response and tool lifecycle/result preview for the
    selected child, subject to the existing details toggle; generated **Inspect
@@ -631,7 +633,7 @@ Compaction maintains a rolling summary plus recent messages:
 
 | File | Focus |
 | --- | --- |
-| `tests/test_tui_*.py` | TUI input, streaming, rendering, commands, cooperation, retry, navigation |
+| `tests/test_tui_*.py` | TUI input, streaming, rendering, commands, approval/autonomy, retry, navigation |
 | `tests/test_tui_snapshots.py` | Golden-rendering regression tests |
 | `tests/test_agent_*.py` | Tool calls, retry/abort, timeouts, steering, parsing |
 | `tests/test_event_snapshots.py` | Event sequence and payload verification |
