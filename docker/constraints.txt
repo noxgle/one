@@ -8,7 +8,7 @@ certifi==2026.11.20
 h11==0.16.0
 httpcore==1.0.9
 httpx==0.29.0
-idna==3.20
+idna==3.21
 linkify-it-py==2.2.0
 lxml==6.2.1
 markdown-it-py==4.3.0
