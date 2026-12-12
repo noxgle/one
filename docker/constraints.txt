@@ -15,7 +15,7 @@ markdown-it-py==4.3.0
 markdownify==1.2.4
 mdit-py-plugins==0.7.0
 mdurl==0.1.2
-platformdirs==4.14.8
+platformdirs==4.14.10
 pydantic==2.14.4
 pydantic_core==2.50.5
 Pygments==2.21.0
