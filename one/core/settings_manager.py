@@ -123,6 +123,40 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 THINKING_LEVELS = ("off", "on", "minimal", "low", "medium", "high", "xhigh")
 
+# Guard band for a single subagent timeout in seconds.  Values above the ceiling
+# are treated as invalid (fallback default) because they are never a real
+# operator intent, and a non-finite value such as JSON ``Infinity`` must never
+# silently disarm a lifecycle watchdog.
+SUBAGENT_TIMEOUT_CEILING_SEC = 86_400
+
+
+def _bounded_subagent_timeout_seconds(raw: Any, *, default: int) -> int:
+    """Coerce one raw timeout value to a safe non-negative int.
+
+    Only a plain finite integer in ``[0, SUBAGENT_TIMEOUT_CEILING_SEC]`` (or a
+    float with no fractional part, which JSON settings can produce) is honored.
+    ``Infinity``/``NaN``, booleans and out-of-range values fall back to
+    ``default`` so a malformed setting can never disable a lifecycle watchdog or
+    turn into an effectively infinite deadline.
+    """
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, float):
+        if not math.isfinite(raw) or not raw.is_integer():
+            return default
+        seconds = int(raw)
+    elif isinstance(raw, int):
+        seconds = raw
+    else:
+        try:
+            seconds = int(raw)
+        except (TypeError, ValueError):
+            return default
+    if seconds < 0 or seconds > SUBAGENT_TIMEOUT_CEILING_SEC:
+        return default
+    return seconds
+
+
 
 def _deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
     out = deepcopy(a)
@@ -391,32 +425,64 @@ class SettingsManager:
     def get_subagents_idle_timeout_sec(self) -> int:
         """Return idle timeout; zero explicitly disables the idle watchdog.
 
-        The legacy ``timeoutSec`` is used only when ``idleTimeoutSec`` is absent.
-        Invalid and negative values fall back to the safe 1800-second default.
+        The legacy ``timeoutSec`` is used only when ``idleTimeoutSec`` is absent
+        from the highest-priority layer that configures either key.  Invalid and
+        negative values fall back to the safe 1800-second default.
         """
         try:
             # Inspect raw layers because merged defaults otherwise hide whether
             # the new key was absent and prevent the legacy alias taking effect.
-            if self._initial is not None:
-                raw_subagents = self._initial.get("subagents", {})
-            else:
-                raw_subagents = _deep_merge(
-                    self._global.get("subagents", {}) if isinstance(self._global.get("subagents"), dict) else {},
-                    self._project.get("subagents", {}) if isinstance(self._project.get("subagents"), dict) else {},
-                )
-            if not isinstance(raw_subagents, dict):
-                raw_subagents = {}
-            raw = raw_subagents.get("idleTimeoutSec", raw_subagents.get("timeoutSec", 1800))
-            value = int(raw) if raw is not None else 1800
-            return value if value >= 0 else 1800
+            selected = self._select_subagents_timeout_setting()
+            raw = selected[1] if selected is not None else None
+            return _bounded_subagent_timeout_seconds(raw, default=1800)
         except (TypeError, ValueError):
             return 1800
+
+    def _raw_subagents_layers(self) -> list[tuple[dict[str, Any], str]]:
+        """Raw ``subagents`` layers in ascending priority order (never merged).
+
+        Timeout keys must be resolved per raw layer: merging the ``subagents``
+        object first would let a stale ``idleTimeoutSec`` in one layer silently
+        shadow a deliberate ``timeoutSec`` written by ``one config`` in another
+        layer.  A non-object layer counts as unset so one malformed layer cannot
+        break a valid one.
+        """
+        if self._initial is not None:
+            raw_layers: list[tuple[Any, str]] = [(self._initial.get("subagents", {}), "initial")]
+        else:
+            raw_layers = [
+                (self._global.get("subagents", {}), "global"),
+                (self._project.get("subagents", {}), "project"),
+            ]
+        return [(layer if isinstance(layer, dict) else {}, scope) for layer, scope in raw_layers]
+
+    def _select_subagents_timeout_setting(self) -> tuple[str, Any, str] | None:
+        """Resolve the effective raw timeout setting as ``(key, raw_value, scope)``.
+
+        The new name is resolved across the raw layers first, then the legacy
+        alias, and the highest-priority layer that configures a key wins.  A
+        raw ``idleTimeoutSec`` therefore still outranks a project-level
+        ``timeoutSec`` (unchanged getter contract); the Doctor reports that
+        shadowing as ``settings.timeout_idle_effective`` plus
+        ``settings.timeout_legacy_ignored`` instead of hiding it, and
+        ``set_config_value`` writes both names into the same layer so a value
+        the user just wrote cannot be shadowed by a stale key elsewhere.
+        """
+        for key in ("idleTimeoutSec", "timeoutSec"):
+            for subagents, scope in reversed(self._raw_subagents_layers()):
+                if key in subagents:
+                    return key, subagents[key], scope
+        return None
 
     def get_subagents_max_duration_sec(self) -> int:
         """Return hard subagent duration; zero disables only this absolute cap."""
         try:
-            value = int((self.merged().get("subagents") or {}).get("maxDurationSec", 0) or 0)
-            return value if value >= 0 else 0
+            max_duration = None
+            for subagents, _scope in reversed(self._raw_subagents_layers()):
+                if "maxDurationSec" in subagents:
+                    max_duration = subagents["maxDurationSec"]
+                    break
+            return _bounded_subagent_timeout_seconds(max_duration, default=0)
         except (TypeError, ValueError):
             return 0
 
@@ -1141,20 +1207,36 @@ class SettingsManager:
         for part in parts:
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part):
                 raise ValueError(f"Invalid config key segment: {part}")
-        cur: dict[str, Any] = self._global
+        self._write_config_path(self._global, parts, value)
+        if self._initial is not None:
+            self._write_config_path(self._initial, parts, deepcopy(value))
+        alias_parts = self._settings_write_alias(key)
+        if alias_parts is not None:
+            # ``subagents.timeoutSec`` is the legacy name of the child idle
+            # timeout. Persisting only the legacy name let a newer
+            # ``idleTimeoutSec`` in another layer silently shadow the value the
+            # user just wrote, so both names are written into the same layer
+            # (the same normalization the Doctor v0->1 migration performs).
+            self._write_config_path(self._global, alias_parts, value)
+            if self._initial is not None:
+                self._write_config_path(self._initial, alias_parts, deepcopy(value))
+        self._save_global()
+
+    @staticmethod
+    def _write_config_path(root: dict[str, Any], parts: list[str], value: Any) -> None:
+        cur = root
         for part in parts[:-1]:
-            if part not in cur or not isinstance(cur[part], dict):
+            if not isinstance(cur.get(part), dict):
                 cur[part] = {}
             cur = cur[part]
         cur[parts[-1]] = value
-        if self._initial is not None:
-            cur = self._initial
-            for part in parts[:-1]:
-                if not isinstance(cur.get(part), dict):
-                    cur[part] = {}
-                cur = cur[part]
-            cur[parts[-1]] = deepcopy(value)
-        self._save_global()
+
+    @staticmethod
+    def _settings_write_alias(key: str) -> list[str] | None:
+        """Return the dotted alias key that must accompany a settings write."""
+        if key == "subagents.timeoutSec":
+            return ["subagents", "idleTimeoutSec"]
+        return None
 
     @classmethod
     def create(cls, cwd: str | None = None, agent_dir: str | None = None) -> SettingsManager:

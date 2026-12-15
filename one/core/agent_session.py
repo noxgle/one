@@ -58,7 +58,7 @@ from one.core.run_context import NodeState, RunContext
 from one.core.run_usage import extract_usage_counts, normalize_usage
 from one.core.sampling import normalize_top_k, normalize_top_p, optional_top_k, optional_top_p
 from one.core.session_manager import COMPACTION_DERIVATIVE_TYPES, SessionManager, compaction_failure_metadata
-from one.core.settings_manager import THINKING_LEVELS, SettingsManager
+from one.core.settings_manager import SUBAGENT_TIMEOUT_CEILING_SEC, THINKING_LEVELS, SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.temperature import (
     DEFAULT_TEMPERATURE,
@@ -92,6 +92,30 @@ approval_callback_origin: ContextVar[AgentSession | None] = ContextVar("approval
 # Grace period added to the effective tool timeout for the outer asyncio.wait_for backstop.
 _TOOL_TIMEOUT_GRACE_SEC = 5
 _RUN_CLEANUP_TIMEOUT_SEC = 1.0
+
+
+def _coerce_subagent_idle_timeout(value: Any, configured: int) -> int:
+    """Coerce one child idle-timeout override to a safe non-negative int.
+
+    A model-supplied ``spawn_subagent`` timeout is not schema-validated before
+    it reaches the child lifecycle watchdog, so a float such as ``0.5`` would
+    otherwise truncate to ``0`` (no idle limit) and a negative or absurd value
+    could disarm the watchdog entirely.  Anything invalid falls back to the
+    configured idle timeout; only an explicit configured ``0`` disables the
+    idle watchdog.
+    """
+    try:
+        if value is None or isinstance(value, bool):
+            raise ValueError
+        if isinstance(value, float) and (not math.isfinite(value) or not value.is_integer()):
+            raise ValueError
+        seconds = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return max(0, configured)
+    if seconds < 0 or seconds > SUBAGENT_TIMEOUT_CEILING_SEC:
+        return max(0, configured)
+    return seconds
+
 
 # Fallback is an internal estimate only: API/TUI metadata continues to say
 # unknown.  The reserve prevents an unknown-output model from consuming all of
@@ -2765,13 +2789,18 @@ class AgentSession:
         ``tools.timeoutSec`` when available; its historic 120-second timeout
         is only the compatibility fallback when that setting is missing or
         cannot be read.
+
+        For ``spawn_subagent`` a ``timeout`` of ``0`` selects the configured
+        ``subagents.idleTimeoutSec`` instead of disabling the child watchdog.
+        Only an explicit ``subagents.idleTimeoutSec: 0`` disables it.
+        Non-integer, negative, or above-ceiling overrides are invalid and fall
+        back to the configured value rather than truncating to ``0``.
         """
         if tool_name == "ask_user":
             return None
         if tool_name == "spawn_subagent":
-            default: int | float | None = timeout_sec
-            if default is None:
-                default = self.settings_manager.get_subagents_timeout_sec()
+            configured = self.settings_manager.get_subagents_timeout_sec()
+            default = _coerce_subagent_idle_timeout(timeout_sec, configured) if timeout_sec is not None else configured
         else:
             default = timeout_sec
             if default is None:
@@ -2779,7 +2808,19 @@ class AgentSession:
                     default = self.settings_manager.get_tool_timeout_sec()
                 except (AttributeError, TypeError, ValueError):
                     default = None
-        value = args.get("timeout") if args.get("timeout") is not None else default
+        requested = args.get("timeout")
+        if tool_name == "spawn_subagent" and requested is not None and requested == 0:
+            # ``0`` is not an opt-out for a single call; it means "use the
+            # configured idle timeout" so one argument can never disarm the
+            # child lifecycle watchdog.
+            requested = None
+        if tool_name == "spawn_subagent" and requested is not None:
+            # The model-supplied override is normalized here so the integer
+            # conversion in ``_execute_tool_by_name`` cannot truncate a float
+            # into a disabled watchdog.
+            value = _coerce_subagent_idle_timeout(requested, default)
+        else:
+            value = requested if requested is not None else default
         mcp_manager = getattr(self, "_mcp_manager", None)
         if value is None and mcp_manager is not None and mcp_manager.has_tool(tool_name):
             return 120
@@ -3531,7 +3572,13 @@ class AgentSession:
         header["affinityId"] = self.codex_affinity_id
         manager._rewrite()  # noqa: SLF001
         watchdog = ActivityWatchdog(
-            timeout_sec if timeout_sec is not None else self.settings_manager.get_subagents_idle_timeout_sec(),
+            _coerce_subagent_idle_timeout(
+                # ``None`` means "no override" and ``0`` is not a per-call
+                # opt-out either; only a configured idle timeout of 0 disables
+                # the idle watchdog, so both fall back to the configured value.
+                None if timeout_sec is None or timeout_sec == 0 else timeout_sec,
+                self.settings_manager.get_subagents_idle_timeout_sec(),
+            ),
             self.settings_manager.get_subagents_max_duration_sec(),
         )
 

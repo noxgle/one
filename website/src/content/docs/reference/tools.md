@@ -442,11 +442,11 @@ Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3,
 
 ## spawn_subagent
 
-Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout). Returns the subagent summary, success flag and session id.
+Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout; 0 selects the configured idle timeout rather than disabling it). Returns the subagent summary, success flag and session id.
 
 Default list: yes.
 
-Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional mcp_servers is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout; numeric temperature overrides temperatureMode, otherwise inherits parent`
+Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional mcp_servers is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout (0 selects the configured idle timeout, never disables it); numeric temperature overrides temperatureMode, otherwise inherits parent`
 
 ```json
 {
@@ -490,7 +490,8 @@ Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperatur
     },
     "timeout": {
       "type": "integer",
-      "minimum": 0
+      "minimum": 0,
+      "description": "Child idle timeout in seconds; 0 selects the configured subagents.idleTimeoutSec"
     }
   },
   "additionalProperties": false,

@@ -235,7 +235,19 @@ meaningful provider text/reasoning or tool activity. Set it to `0` only to
 disable the idle watchdog. `subagents.maxDurationSec` defaults to `0`, which
 disables the separate hard wall-clock cap; a positive value stops even an active
 stream at that limit. Existing `subagents.timeoutSec` remains an idle-timeout
-alias only when `idleTimeoutSec` is absent.
+alias only when `idleTimeoutSec` is absent, and `one config subagents.timeoutSec
+<value>` writes both names into the same settings layer so a newer
+`idleTimeoutSec` in another layer cannot silently shadow the new value.
+
+An active tool call suspends the idle clock only for at most `idleTimeoutSec`.
+A child that blocks inside one tool whose own timeout is longer than the idle
+budget is still stopped by the idle watchdog. A child that keeps reporting text,
+reasoning or tool activity and never stays quiet for `idleTimeoutSec` is not an
+idle child: bound it with a positive `subagents.maxDurationSec` or with
+`tools.maxSteps`. The `spawn_subagent` `timeout`
+argument overrides the child idle timeout; `timeout: 0` selects the configured
+`subagents.idleTimeoutSec` rather than disabling the watchdog. Only an explicit
+`subagents.idleTimeoutSec: 0` disables it.
 
 An idle or maximum-duration timeout returns a failed, incomplete child result
 with its session ID and bounded partial diagnostics. It does not claim external
