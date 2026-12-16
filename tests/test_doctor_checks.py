@@ -49,6 +49,10 @@ def test_timeout_source_matches_getter(
          ("settings.timeout_idle_effective", "project"), ("settings.timeout_idle_shadowed", "global")),
         ({"timeoutSec": 0}, {"timeoutSec": -1}, 1800,
          ("settings.timeout_legacy_effective", "project"), ("settings.timeout_fallback", "project")),
+        # Above the guard band the getter silently falls back to 1800, so the
+        # Doctor must report the fallback instead of the written value.
+        ({"idleTimeoutSec": 10**14}, {}, 1800,
+         ("settings.timeout_idle_effective", "global"), ("settings.timeout_fallback", "global")),
         ({}, {}, 1800, ("settings.timeout_default", "global"), ("settings.timeout_default", "global")),
     ],
 )
@@ -210,6 +214,9 @@ def test_extensible_maps_merge_like_consumers(tmp_path, monkeypatch):
     ({"subagents": {"maxDurationSec": "-1"}}, True),
     ({"subagents": {"maxDurationSec": None}}, False),
     ({"subagents": {"maxDurationSec": "0"}}, False),
+    # Above the guard band the getter silently falls back to the default, so the
+    # Doctor must not present the written value as effective.
+    ({"subagents": {"maxDurationSec": 10**14}}, True),
     ({"defaultTemperature": None}, False),
     ({"defaultTemperature": 1.3}, True),
 ])

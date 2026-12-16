@@ -883,3 +883,67 @@ def test_autonomy_override_survives_in_memory_setter_without_mutating_raw_map() 
     assert settings.get_agent_autonomous() is True
     # The derived value must not masquerade as an explicit raw key.
     assert settings._initial == {"tools": {"approval": True}}
+
+
+def test_subagents_timeout_sec_write_persists_idle_timeout_in_the_same_layer(tmp_path) -> None:
+    """Writing the legacy name must not leave a newer key in another layer shadowing it."""
+    agent_dir = tmp_path / "agent"
+    project_dir = tmp_path / "project"
+    agent_dir.mkdir()
+    project_dir.mkdir()
+    (agent_dir / "settings.json").write_text(json.dumps({"subagents": {"idleTimeoutSec": 60}}), encoding="utf-8")
+    (project_dir / ".one").mkdir(parents=True)
+    (project_dir / ".one" / "settings.json").write_text(json.dumps({"subagents": {"timeoutSec": 30}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project_dir), str(agent_dir))
+    settings.set_config_value("subagents.timeoutSec", 900)
+
+    global_data = json.loads((agent_dir / "settings.json").read_text(encoding="utf-8"))
+    assert global_data["subagents"]["timeoutSec"] == 900
+    assert global_data["subagents"]["idleTimeoutSec"] == 900
+
+    # A fresh manager sees the written value; the project legacy key no longer
+    # shadows the global idle key the user just wrote.
+    reloaded = SettingsManager(str(project_dir), str(agent_dir))
+    assert reloaded.get_subagents_idle_timeout_sec() == 900
+    assert reloaded.get_subagents_timeout_sec() == 900
+
+
+def test_in_memory_subagents_timeout_sec_write_updates_the_raw_initial_map() -> None:
+    settings = SettingsManager.in_memory({"subagents": {"idleTimeoutSec": 60}})
+    settings.set_config_value("subagents.timeoutSec", 900)
+    assert settings._initial["subagents"] == {"idleTimeoutSec": 900, "timeoutSec": 900}
+    assert settings.get_subagents_idle_timeout_sec() == 900
+
+
+def test_idle_timeout_write_does_not_reintroduce_the_legacy_key() -> None:
+    settings = SettingsManager.in_memory({})
+    settings.set_config_value("subagents.idleTimeoutSec", 120)
+    assert settings._initial["subagents"] == {"idleTimeoutSec": 120}
+    assert settings.get_subagents_idle_timeout_sec() == 120
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (1e18, 1800),  # absurd: no operator means it, and it would disarm the watchdog
+        (float("inf"), 1800),
+        (float("nan"), 1800),
+        (True, 1800),
+        (-5, 1800),
+        ("120", 120),
+        (300.0, 300),
+        (300.5, 1800),
+        (86400, 86400),
+        (86401, 1800),
+    ],
+)
+def test_subagents_idle_timeout_guard_band_falls_back_to_default(raw, expected) -> None:
+    settings = SettingsManager.in_memory({"subagents": {"idleTimeoutSec": raw}})
+    assert settings.get_subagents_idle_timeout_sec() == expected
+    assert isinstance(settings.get_subagents_idle_timeout_sec(), int)
+
+
+def test_subagents_max_duration_above_ceiling_falls_back_to_default() -> None:
+    settings = SettingsManager.in_memory({"subagents": {"maxDurationSec": 1e18}})
+    assert settings.get_subagents_max_duration_sec() == 0

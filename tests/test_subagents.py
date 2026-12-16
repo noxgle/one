@@ -892,6 +892,65 @@ class _StreamingSubagentProvider:
         )
 
 
+class _BlockingToolSubagentProvider:
+    """Child provider that starts one long blocking tool call and never resumes."""
+
+    def __init__(self, command: str = "sleep 30", timeout: int = 30) -> None:
+        self.command = command
+        self.timeout = timeout
+        self.calls = 0
+
+    async def chat(self, **kwargs: Any) -> Any:  # noqa: ARG002
+        from one.providers.base import ChatResult
+
+        self.calls += 1
+        return ChatResult(
+            text=json.dumps({"tool": "bash", "args": {"command": self.command, "timeout": self.timeout}}),
+            raw={},
+            usage={},
+            stop_reason="stop",
+        )
+
+
+@pytest.mark.asyncio
+async def test_subagent_blocked_in_one_long_tool_hits_the_idle_timeout(tmp_path: Path) -> None:
+    """An active operation may suspend the idle clock only for the idle budget.
+
+    The child sits inside a single ``bash sleep 30`` whose own timeout is longer
+    than ``subagents.idleTimeoutSec``.  With no hard cap configured the child
+    must still be interrupted by the idle watchdog instead of running forever.
+    """
+    parent = _mk_agent(
+        tmp_path,
+        tools=["finish"],
+        settings_override={
+            "tools": {"maxSteps": 4, "timeoutSec": 30},
+            "subagents": {"idleTimeoutSec": 1, "maxDurationSec": 0},
+            "providers": {"timeoutSec": 10},
+        },
+    )
+    parent.providers = {"openai": _BlockingToolSubagentProvider()}  # type: ignore[assignment]
+    events: list[dict[str, Any]] = []
+    parent.subscribe(events.append)
+
+    import time
+
+    start = time.monotonic()
+    result = await asyncio.wait_for(parent._run_subagent("block", parent.model, ["bash"], 0), timeout=20)
+    elapsed = time.monotonic() - start
+
+    assert result["ok"] is False
+    assert result["finished"] is False
+    assert result["goalSuccess"] is False
+    assert result["errorType"] == "SubagentIdleTimeout"
+    assert result["timedOut"] is True
+    assert elapsed < 10, f"blocked subagent ran {elapsed:.1f}s — the idle watchdog must bound the active tool"
+    end_events = [event for event in events if event.get("type") == "subagent_end"]
+    assert end_events and end_events[-1].get("errorType") == "SubagentIdleTimeout"
+    # The child's own bash timeout was never reached; the parent reaped it.
+    assert result["lastTool"] == "bash"
+
+
 @pytest.mark.asyncio
 async def test_cancel_spawn_aborts_child_before_dispose(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     parent = _mk_agent(tmp_path, tools=["spawn_subagent", "finish"])
@@ -993,6 +1052,81 @@ async def test_spawn_subagent_per_call_timeout_override(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_spawn_subagent_zero_args_timeout_selects_configured_idle_timeout(tmp_path: Path):
+    """A model-authored ``timeout: 0`` selects the configured idle timeout, never disables it."""
+    session_dir = str(tmp_path / "sessions")
+    manager = SessionManager.create(str(tmp_path), session_dir)
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    # tools.timeoutSec is deliberately large: a zero treated as a real timeout
+    # would fail instantly, and a zero that disabled the watchdog would hang on
+    # the 999s provider.  Only the configured 1s idle timeout is correct.
+    settings = SettingsManager.in_memory(
+        {"tools": {"maxSteps": 4, "timeoutSec": 30}, "subagents": {"idleTimeoutSec": 1}, "providers": {"timeoutSec": 3}}
+    )
+
+    parent = AgentSession(manager, settings, registry, _Loader(), model, "medium", tools=["spawn_subagent", "finish"])
+    parent.providers = {"openai": _SlowSubagentProvider(delay=999.0)}
+    events: list[dict[str, Any]] = []
+    parent.subscribe(events.append)
+
+    import time
+
+    start = time.monotonic()
+    # Normal spawn dispatch: no inherited tool timeout.
+    result = await parent._run_tool_call("spawn_subagent", {"task": "work forever", "timeout": 0})
+    elapsed = time.monotonic() - start
+
+    assert result["ok"] is False
+    assert result.get("timedOut") is True or result.get("errorType") == "SubagentTimeout"
+    # The child used the configured 1s idle timeout, not the 30s tools.timeoutSec.
+    assert 0.5 <= elapsed < 6, f"spawn_subagent took {elapsed:.1f}s — expected the configured 1s idle timeout"
+    starts = [event for event in events if event.get("type") == "tool_call_start"]
+    assert starts[-1]["effectiveTimeout"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_timeout", [0.5, 0.9, -5, True, [1], 10**18])
+async def test_spawn_subagent_invalid_args_timeout_never_disarms_the_watchdog(tmp_path: Path, bad_timeout) -> None:
+    """A malformed model timeout falls back to the configured idle timeout.
+
+    The dispatch path converts tool timeouts with ``int()``, so a float such as
+    ``0.5`` used to truncate to ``0`` and disable the child watchdog entirely.
+    """
+    parent = _mk_agent(
+        tmp_path,
+        tools=["spawn_subagent", "finish"],
+        settings_override={
+            "tools": {"maxSteps": 4, "timeoutSec": 30},
+            "subagents": {"idleTimeoutSec": 1, "maxDurationSec": 0},
+            "providers": {"timeoutSec": 3},
+        },
+    )
+    parent.providers = {  # type: ignore[assignment]
+        "openai": _SlowSubagentProvider(delay=999.0)
+    }
+    events: list[dict[str, Any]] = []
+    parent.subscribe(events.append)
+
+    import time
+
+    start = time.monotonic()
+    result = await asyncio.wait_for(
+        parent._run_tool_call("spawn_subagent", {"task": "work forever", "timeout": bad_timeout}), timeout=20
+    )
+    elapsed = time.monotonic() - start
+
+    assert result["ok"] is False
+    assert result.get("timedOut") is True or result.get("errorType") == "SubagentTimeout"
+    assert elapsed < 6, f"spawn_subagent took {elapsed:.1f}s — expected the configured 1s idle timeout"
+    starts = [event for event in events if event.get("type") == "tool_call_start"]
+    assert starts[-1]["effectiveTimeout"] == 1
+
+
+@pytest.mark.asyncio
 async def test_spawn_subagent_ignores_normal_tool_timeout_for_child_watchdog(tmp_path: Path):
     """Without an override, the child uses subagents idle timeout, not tools timeout."""
     session_dir = str(tmp_path / "sessions")
@@ -1052,6 +1186,35 @@ async def test_run_turn_uses_child_timeout_for_spawn_subagent(tmp_path: Path) ->
     assert observed == [2]
     starts = [event for event in events if event.get("type") == "tool_call_start"]
     assert starts[-1]["effectiveTimeout"] == 2
+
+
+@pytest.mark.asyncio
+async def test_run_turn_zero_args_timeout_uses_configured_child_idle_timeout(tmp_path: Path) -> None:
+    """The tool loop must not let ``timeout: 0`` disable the child watchdog."""
+    parent = _mk_agent(
+        tmp_path,
+        tools=["spawn_subagent"],
+        settings_override={"tools": {"maxSteps": 2, "timeoutSec": 30}, "subagents": {"idleTimeoutSec": 7}},
+    )
+    parent.providers = {"openai": _Provider([
+        json.dumps({"tool": "spawn_subagent", "args": {"task": "delegate", "timeout": 0}}),
+        "done",
+    ])}  # type: ignore[assignment]
+    observed: list[int | None] = []
+
+    async def fake_spawn(args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:  # noqa: ARG001
+        observed.append(timeout_sec)
+        return {"ok": True, "output": "delegated"}
+
+    parent._spawn_subagent = fake_spawn  # type: ignore[method-assign]
+    events: list[dict[str, Any]] = []
+    parent.subscribe(events.append)
+
+    await parent.prompt("go")
+
+    assert observed == [7]
+    starts = [event for event in events if event.get("type") == "tool_call_start"]
+    assert starts[-1]["effectiveTimeout"] == 7
 
 
 @pytest.mark.asyncio

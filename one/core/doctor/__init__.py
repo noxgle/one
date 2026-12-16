@@ -12,7 +12,7 @@ from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
 from one.core.presets import PresetError, validate_preset_overrides
 from one.core.run_context import RunLimits
-from one.core.settings_manager import DEFAULT_SETTINGS, THINKING_LEVELS, SettingsManager
+from one.core.settings_manager import DEFAULT_SETTINGS, SUBAGENT_TIMEOUT_CEILING_SEC, THINKING_LEVELS, SettingsManager
 from one.core.temperature import normalize_temperature
 
 from .migrations import migrate, version_error
@@ -162,7 +162,7 @@ class SettingsCheck(DoctorCheck):
             sub = data.get("subagents")
             if isinstance(sub, dict) and "maxDurationSec" in sub:
                 try:
-                    if int(sub["maxDurationSec"] or 0) < 0:
+                    if int(sub["maxDurationSec"] or 0) < 0 or int(sub["maxDurationSec"] or 0) > SUBAGENT_TIMEOUT_CEILING_SEC:
                         invalid = True
                 except (TypeError, ValueError, OverflowError):
                     invalid = True
@@ -272,7 +272,7 @@ class SettingsCheck(DoctorCheck):
                 issues.append(DoctorIssue(issue_id, "info", source, ""))
                 try:
                     raw = subagents[source][key]
-                    if raw is None or int(raw) < 0:
+                    if raw is None or isinstance(raw, bool) or int(raw) < 0 or int(raw) > SUBAGENT_TIMEOUT_CEILING_SEC:
                         raise ValueError
                 except (TypeError, ValueError, OverflowError):
                     issues.append(DoctorIssue("settings.timeout_fallback", "warning", source, ""))

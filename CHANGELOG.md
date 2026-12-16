@@ -135,6 +135,26 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **Subagent timeouts now stop a subagent blocked in one long tool** —
+  `subagents.idleTimeoutSec` suspended its clock for as long as the child had
+  any tool call in flight, so a child blocked inside one long `bash`, MCP or
+  nested `spawn_subagent` call (or one that kept streaming deltas) was never
+  interrupted while `subagents.maxDurationSec` stayed at its default `0`. An
+  active operation now suspends the idle deadline for at most `idleTimeoutSec`,
+  measured from the outermost tool start, so nested activity cannot extend it
+  and a tool whose own timeout is longer than the subagent budget is stopped by
+  the idle watchdog (`SubagentIdleTimeout`, `timedOut: true`). A child that keeps
+  reporting activity and never stays quiet for `idleTimeoutSec` still relies on
+  `tools.maxSteps` or a positive `subagents.maxDurationSec`, as documented. A
+  `spawn_subagent`
+  `timeout: 0` argument selects the configured `subagents.idleTimeoutSec`
+  instead of disarming the child watchdog entirely; only an explicit
+  `subagents.idleTimeoutSec: 0` disables it. `one config subagents.timeoutSec
+  <value>` now persists the legacy name and `idleTimeoutSec` in the same
+  settings layer (the same normalization the Doctor `v0 -> v1` migration
+  performs), so a newer `idleTimeoutSec` in another layer can no longer silently
+  shadow the value just written. Getter precedence is unchanged.
+
 - **`ask_user` form hardening after review** — model-authored question and
   option ids are no longer used as Textual widget ids (a dot, space or leading
   digit made the form fail to render and left the session waiting forever);
