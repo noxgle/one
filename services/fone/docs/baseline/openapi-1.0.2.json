@@ -1,0 +1,1655 @@
+{
+  "components": {
+    "schemas": {
+      "AbortRequest": {
+        "description": "\u017b\u0105danie HTTP do endpointu /abort.",
+        "properties": {
+          "id": {
+            "description": "ID sesji do przerwania.",
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "AbortRequest",
+        "type": "object"
+      },
+      "AttachmentUploadResponse": {
+        "description": "Odpowied\u017a endpointu uploadu za\u0142\u0105cznik\u00f3w.",
+        "properties": {
+          "attachment_ids": {
+            "description": "ID za\u0142\u0105cznik\u00f3w do u\u017cycia w prompt.attachments.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Attachment Ids",
+            "type": "array"
+          },
+          "paths": {
+            "description": "\u015acie\u017cki zapisanych plik\u00f3w na serwerze.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Paths",
+            "type": "array"
+          }
+        },
+        "required": [
+          "attachment_ids",
+          "paths"
+        ],
+        "title": "AttachmentUploadResponse",
+        "type": "object"
+      },
+      "Body_upload_attachments_v1_sessions__session_id__attachments_post": {
+        "properties": {
+          "files[]": {
+            "items": {
+              "contentMediaType": "application/octet-stream",
+              "type": "string"
+            },
+            "title": "Files[]",
+            "type": "array"
+          }
+        },
+        "required": [
+          "files[]"
+        ],
+        "title": "Body_upload_attachments_v1_sessions__session_id__attachments_post",
+        "type": "object"
+      },
+      "HTTPValidationError": {
+        "properties": {
+          "detail": {
+            "items": {
+              "$ref": "#/components/schemas/ValidationError"
+            },
+            "title": "Detail",
+            "type": "array"
+          }
+        },
+        "title": "HTTPValidationError",
+        "type": "object"
+      },
+      "HealthResponse": {
+        "description": "Odpowied\u017a z endpointu /health (liveness).",
+        "properties": {
+          "status": {
+            "default": "ok",
+            "description": "Stan procesu HTTP: ok.",
+            "title": "Status",
+            "type": "string"
+          },
+          "version": {
+            "default": "1.0.2",
+            "description": "Wersja bridge.",
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "title": "HealthResponse",
+        "type": "object"
+      },
+      "JobAbortResponse": {
+        "description": "Skr\u00f3cona odpowied\u017a po zleceniu abortu.",
+        "properties": {
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "status"
+        ],
+        "title": "JobAbortResponse",
+        "type": "object"
+      },
+      "JobError": {
+        "description": "B\u0142\u0105d zako\u0144czonego joba.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "message": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Message"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "JobError",
+        "type": "object"
+      },
+      "JobListResponse": {
+        "description": "Lista job\u00f3w.",
+        "properties": {
+          "jobs": {
+            "items": {
+              "$ref": "#/components/schemas/JobResponse"
+            },
+            "title": "Jobs",
+            "type": "array"
+          }
+        },
+        "required": [
+          "jobs"
+        ],
+        "title": "JobListResponse",
+        "type": "object"
+      },
+      "JobResponse": {
+        "description": "Pe\u0142ny stan joba zwracany przez polling.",
+        "properties": {
+          "created_at": {
+            "title": "Created At",
+            "type": "number"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/JobError"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "events_count": {
+            "title": "Events Count",
+            "type": "integer"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "question": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Question"
+          },
+          "result_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Result Text"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "started_at": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Started At"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "transcript": {
+            "anyOf": [
+              {
+                "items": {
+                  "additionalProperties": true,
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Transcript"
+          },
+          "transcript_truncated": {
+            "default": false,
+            "title": "Transcript Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "job_id",
+          "session_id",
+          "status",
+          "message",
+          "events_count",
+          "created_at"
+        ],
+        "title": "JobResponse",
+        "type": "object"
+      },
+      "JobStatus": {
+        "description": "Stan wykonywania joba promptu.",
+        "enum": [
+          "queued",
+          "running",
+          "succeeded",
+          "failed",
+          "timeout",
+          "aborted",
+          "interrupted",
+          "awaiting_input"
+        ],
+        "title": "JobStatus",
+        "type": "string"
+      },
+      "JobSubmitResponse": {
+        "description": "Skr\u00f3cona odpowied\u017a po przyj\u0119ciu joba.",
+        "properties": {
+          "job_id": {
+            "title": "Job Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "job_id",
+          "session_id",
+          "status"
+        ],
+        "title": "JobSubmitResponse",
+        "type": "object"
+      },
+      "PromptJobRequest": {
+        "description": "\u017b\u0105danie utworzenia asynchronicznego joba promptu.",
+        "properties": {
+          "attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "type": "string"
+                },
+                "maxItems": 4,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Attachments"
+          },
+          "message": {
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "PromptJobRequest",
+        "type": "object"
+      },
+      "PromptRequest": {
+        "description": "\u017b\u0105danie HTTP do endpointu /prompt.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Niestandardowy ID. Generowany automatycznie, je\u015bli brak.",
+            "title": "Id"
+          },
+          "message": {
+            "description": "Tre\u015b\u0107 promptu do wys\u0142ania do agenta.",
+            "maxLength": 32768,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "PromptRequest",
+        "type": "object"
+      },
+      "PromptRequestStream": {
+        "description": "\u017b\u0105danie HTTP do endpointu /prompt/stream.",
+        "properties": {
+          "id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Niestandardowy ID. Generowany automatycznie, je\u015bli brak.",
+            "title": "Id"
+          },
+          "message": {
+            "description": "Tre\u015b\u0107 promptu do wys\u0142ania do agenta.",
+            "maxLength": 32768,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "PromptRequestStream",
+        "type": "object"
+      },
+      "PromptResponse": {
+        "description": "Odpowied\u017a z endpointu /prompt.",
+        "properties": {
+          "data": {
+            "additionalProperties": true,
+            "description": "Dane odpowiedzi (tre\u015b\u0107, zdarzenia, itp.).",
+            "title": "Data",
+            "type": "object"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Komunikat b\u0142\u0119du, je\u015bli success=False.",
+            "title": "Error"
+          },
+          "events": {
+            "description": "Lista wszystkich zdarze\u0144 z sesji.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Events",
+            "type": "array"
+          },
+          "success": {
+            "description": "Czy polecenie zako\u0144czy\u0142o si\u0119 sukcesem.",
+            "title": "Success",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "success"
+        ],
+        "title": "PromptResponse",
+        "type": "object"
+      },
+      "ReadyResponse": {
+        "description": "Odpowied\u017a z endpointu /ready (readiness).",
+        "properties": {
+          "checks": {
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "boolean"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "description": "Wyniki check\u00f3w: db, process_pool, model_reachable.",
+            "title": "Checks",
+            "type": "object"
+          },
+          "ready": {
+            "description": "Czy us\u0142uga gotowa przyjmowa\u0107 ruch.",
+            "title": "Ready",
+            "type": "boolean"
+          },
+          "reasons": {
+            "description": "Czytelne powody degradacji.",
+            "items": {
+              "type": "string"
+            },
+            "title": "Reasons",
+            "type": "array"
+          },
+          "version": {
+            "default": "1.0.2",
+            "description": "Wersja bridge.",
+            "title": "Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ready"
+        ],
+        "title": "ReadyResponse",
+        "type": "object"
+      },
+      "SessionControlRequest": {
+        "description": "\u017b\u0105danie sterowania sesj\u0105 (steer / follow-up) \u2014 wy\u0142\u0105cznie tekst.",
+        "properties": {
+          "message": {
+            "description": "Tre\u015b\u0107 komunikatu steruj\u0105cego (bez za\u0142\u0105cznik\u00f3w).",
+            "maxLength": 32768,
+            "minLength": 1,
+            "title": "Message",
+            "type": "string"
+          }
+        },
+        "required": [
+          "message"
+        ],
+        "title": "SessionControlRequest",
+        "type": "object"
+      },
+      "SessionControlResponse": {
+        "description": "Potwierdzenie przyj\u0119cia komendy steruj\u0105cej.",
+        "properties": {
+          "accepted": {
+            "default": true,
+            "description": "Czy komenda zosta\u0142a przekazana workerowi.",
+            "title": "Accepted",
+            "type": "boolean"
+          },
+          "command": {
+            "description": "Komenda: steer, follow_up albo abort.",
+            "title": "Command",
+            "type": "string"
+          },
+          "session_id": {
+            "description": "ID sesji.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "command"
+        ],
+        "title": "SessionControlResponse",
+        "type": "object"
+      },
+      "SessionCreateRequest": {
+        "description": "\u017b\u0105danie HTTP do endpointu POST /v1/sessions.",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Opcjonalna nazwa sesji (max 200 znak\u00f3w).",
+            "title": "Name"
+          }
+        },
+        "title": "SessionCreateRequest",
+        "type": "object"
+      },
+      "SessionListResponse": {
+        "description": "Odpowied\u017a z endpointu GET /v1/sessions \u2014 lista sesji.",
+        "properties": {
+          "sessions": {
+            "description": "Posortowana lista sesji.",
+            "items": {
+              "$ref": "#/components/schemas/SessionResponse"
+            },
+            "title": "Sessions",
+            "type": "array"
+          }
+        },
+        "required": [
+          "sessions"
+        ],
+        "title": "SessionListResponse",
+        "type": "object"
+      },
+      "SessionMessagesResponse": {
+        "description": "Historia wiadomo\u015bci sesji.",
+        "properties": {
+          "messages": {
+            "description": "Wiadomo\u015bci sesji w formacie `one`.",
+            "items": {
+              "additionalProperties": true,
+              "type": "object"
+            },
+            "title": "Messages",
+            "type": "array"
+          },
+          "session_id": {
+            "description": "ID sesji.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionMessagesResponse",
+        "type": "object"
+      },
+      "SessionQuestionsResponse": {
+        "description": "Pytania sesji oczekuj\u0105ce na odpowied\u017a.",
+        "properties": {
+          "questions": {
+            "description": "Pytania zwr\u00f3cone przez `get_pending_questions`.",
+            "items": {},
+            "title": "Questions",
+            "type": "array"
+          },
+          "session_id": {
+            "description": "ID sesji.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id"
+        ],
+        "title": "SessionQuestionsResponse",
+        "type": "object"
+      },
+      "SessionResponse": {
+        "description": "Odpowied\u017a z endpoint\u00f3w sesji \u2014 pojedyncza sesja.",
+        "properties": {
+          "created_at": {
+            "description": "Timestamp utworzenia (Unix epoch).",
+            "title": "Created At",
+            "type": "number"
+          },
+          "cwd": {
+            "description": "\u015acie\u017cka katalogu workspace.",
+            "title": "Cwd",
+            "type": "string"
+          },
+          "last_used_at": {
+            "description": "Timestamp ostatniego u\u017cycia (Unix epoch).",
+            "title": "Last Used At",
+            "type": "number"
+          },
+          "name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Nazwa sesji lub None.",
+            "title": "Name"
+          },
+          "session_id": {
+            "description": "Unikalny identyfikator sesji (hex, 32 znaki).",
+            "title": "Session Id",
+            "type": "string"
+          },
+          "session_path": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "\u015acie\u017cka pliku sesji `one` lub None.",
+            "title": "Session Path"
+          },
+          "state": {
+            "description": "Stan sesji: idle, running, evicted.",
+            "title": "State",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "cwd",
+          "created_at",
+          "last_used_at",
+          "state"
+        ],
+        "title": "SessionResponse",
+        "type": "object"
+      },
+      "StatusResponse": {
+        "description": "Odpowied\u017a z endpointu /status.",
+        "properties": {
+          "active_sessions": {
+            "default": 0,
+            "description": "Liczba aktywnych sesji (oczekuj\u0105cych na odpowied\u017a).",
+            "title": "Active Sessions",
+            "type": "integer"
+          },
+          "active_tasks": {
+            "default": 0,
+            "description": "Liczba zada\u0144 w\u0142a\u015bnie wykonywanych.",
+            "title": "Active Tasks",
+            "type": "integer"
+          },
+          "max_concurrent": {
+            "default": 1,
+            "description": "Maksymalna liczba jednoczesnych zada\u0144 z config.json.",
+            "title": "Max Concurrent",
+            "type": "integer"
+          },
+          "pid": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "PID procesu `one`.",
+            "title": "Pid"
+          },
+          "queue_size": {
+            "default": 0,
+            "description": "Liczba zada\u0144 w kolejce oczekuj\u0105cych.",
+            "title": "Queue Size",
+            "type": "integer"
+          },
+          "running": {
+            "description": "Czy proces `one` jest uruchomiony.",
+            "title": "Running",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "running"
+        ],
+        "title": "StatusResponse",
+        "type": "object"
+      },
+      "ValidationError": {
+        "properties": {
+          "ctx": {
+            "title": "Context",
+            "type": "object"
+          },
+          "input": {
+            "title": "Input"
+          },
+          "loc": {
+            "items": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "integer"
+                }
+              ]
+            },
+            "title": "Location",
+            "type": "array"
+          },
+          "msg": {
+            "title": "Message",
+            "type": "string"
+          },
+          "type": {
+            "title": "Error Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "loc",
+          "msg",
+          "type"
+        ],
+        "title": "ValidationError",
+        "type": "object"
+      }
+    }
+  },
+  "info": {
+    "description": "FastAPI proxy HTTP \u2194 JSON-lines stdio for `one --mode rpc`",
+    "title": "One RPC Bridge",
+    "version": "1.0.2"
+  },
+  "openapi": "3.1.0",
+  "paths": {
+    "/abort": {
+      "post": {
+        "deprecated": true,
+        "description": "Przerwij aktywn\u0105 sesj\u0119 legacy mostu.\n\nDeprecated: u\u017cyj ``POST /v1/sessions/{id}/abort`` lub\n``POST /v1/jobs/{id}/abort``.",
+        "operationId": "abort_abort_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AbortRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Abort",
+        "tags": [
+          "legacy"
+        ]
+      }
+    },
+    "/health": {
+      "get": {
+        "description": "Liveness: proces HTTP odpowiada (bez auth i bez zale\u017cno\u015bci od `one`).",
+        "operationId": "health_health_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Health"
+      }
+    },
+    "/prompt": {
+      "post": {
+        "deprecated": true,
+        "description": "Wy\u015blij prompt i czekaj na uko\u0144czenie (kompatybilno\u015b\u0107 ze starym API).",
+        "operationId": "prompt_prompt_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PromptResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Prompt",
+        "tags": [
+          "legacy"
+        ]
+      }
+    },
+    "/prompt/stream": {
+      "post": {
+        "deprecated": true,
+        "description": "Wy\u015blij prompt i otrzymaj zdarzenia przez SSE (buforowany replay).\n\nWARIANT A: buforowany replay \u2014 zdarzenia s\u0105 wysy\u0142ane po zako\u0144czeniu\npracy promptu (bez strumieniowania na \u017cywo), zako\u0144czone eventem\n``complete``; strumie\u0144 na \u017cywo celowo poza zakresem.\n\nDeprecated: nowi klienci powinni u\u017cywa\u0107\n``POST /v1/sessions/{id}/prompts`` + ``GET /v1/jobs/{id}``.",
+        "operationId": "prompt_stream_prompt_stream_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptRequestStream"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Prompt Stream",
+        "tags": [
+          "legacy"
+        ]
+      }
+    },
+    "/ready": {
+      "get": {
+        "description": "Readiness: baza, proces `one` i best-effort status modelu.\n\nChecki s\u0105 tanie i nie wykonuj\u0105 RPC; ``db`` jest sprawdzany w w\u0105tku z\nlimitem 2 s, wi\u0119c endpoint nigdy nie blokuje d\u0142u\u017cej.",
+        "operationId": "ready_ready_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadyResponse"
+                }
+              }
+            },
+            "description": "Service Unavailable"
+          }
+        },
+        "summary": "Ready"
+      }
+    },
+    "/status": {
+      "get": {
+        "deprecated": true,
+        "description": "Status legacy mostu RPC oraz kolejki.\n\nDeprecated: do monitoringu u\u017cywaj ``/ready`` i ``/metrics``.",
+        "operationId": "status_status_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "Status",
+        "tags": [
+          "legacy"
+        ]
+      }
+    },
+    "/v1/jobs": {
+      "get": {
+        "operationId": "list_jobs_v1_jobs_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "session_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Session Id"
+            }
+          },
+          {
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "$ref": "#/components/schemas/JobStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Status"
+            }
+          },
+          {
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 200,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Jobs",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/v1/jobs/{job_id}": {
+      "get": {
+        "operationId": "get_job_v1_jobs__job_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "include_transcript",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "Include Transcript",
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Job",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/v1/jobs/{job_id}/abort": {
+      "post": {
+        "operationId": "abort_v1_jobs__job_id__abort_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "job_id",
+            "required": true,
+            "schema": {
+              "title": "Job Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobAbortResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Abort",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/v1/sessions": {
+      "get": {
+        "description": "Zwr\u00f3\u0107 list\u0119 wszystkich sesji.\n\nReturns:\n    {\"sessions\": [session.to_dict(), ...]} posortowane po created_at.",
+        "operationId": "list_sessions_v1_sessions_get",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "summary": "List Sessions",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "post": {
+        "description": "Utw\u00f3rz now\u0105 sesj\u0119 agenta.\n\nArgs:\n    body: Opcjonalny obiekt z polem ``name`` (max 200 znak\u00f3w).\n        Walidacja typu i d\u0142ugo\u015bci delegowana do Pydantic.\n\nReturns:\n    S\u0142ownik sesji zwr\u00f3cony przez ``registry.create().to_dict()``.\n\nRaises:\n    ApiError(409): Przekroczono limit sesji.\n    RequestValidationError(422): Z\u0142y typ/d\u0142ugo\u015b\u0107 pola ``name``.",
+        "operationId": "create_session_v1_sessions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/SessionCreateRequest"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "title": "Body"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}": {
+      "delete": {
+        "description": "Usu\u0144 sesj\u0119 z rejestru.\n\nWorkspace na dysku NIE jest kasowany (retencja).\n\nJe\u015bli ``get_worker`` jest podany i zwraca workera,\nwywo\u0142uje ``await worker.stop()`` (niepowodzenie jest logowana\ni kontynuowana \u2014 dead worker nie blokuje delete).\n\nArgs:\n    session_id: ID sesji (32 znaki hex).\n\nReturns:\n    204 No Content (puste cia\u0142o).\n\nRaises:\n    ApiError(404): Sesja nie istnieje.\n    RequestValidationError(422): Z\u0142y format ID.",
+        "operationId": "delete_session_v1_sessions__session_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Delete Session",
+        "tags": [
+          "sessions"
+        ]
+      },
+      "get": {
+        "description": "Pobierz szczeg\u00f3\u0142y pojedynczej sesji.\n\nArgs:\n    session_id: ID sesji (32 znaki hex).\n\nReturns:\n    S\u0142ownik sesji z ``registry.get().to_dict()``.\n\nRaises:\n    ApiError(404): Sesja nie istnieje.\n    RequestValidationError(422): Z\u0142y format ID.",
+        "operationId": "get_session_v1_sessions__session_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/abort": {
+      "post": {
+        "description": "Przerwij bie\u017c\u0105c\u0105 tur\u0119 sesji.",
+        "operationId": "abort_v1_sessions__session_id__abort_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionControlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Abort",
+        "tags": [
+          "session-control"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/attachments": {
+      "post": {
+        "description": "Zapisz za\u0142\u0105czniki przypisane do sesji.\n\nArgs:\n    session_id: ID sesji (32 znaki hex).\n    files: Pliki multipart z pola ``files[]``.\n\nReturns:\n    ``{\"attachment_ids\": [...], \"paths\": [...]}`` w kolejno\u015bci wej\u015bciowej.\n\nRaises:\n    ApiError(404): Sesja nie istnieje.\n    ApiError(422): Z\u0142a liczba plik\u00f3w, rozmiar lub typ (nie-PNG/JPEG/WebP).",
+        "operationId": "upload_attachments_v1_sessions__session_id__attachments_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_upload_attachments_v1_sessions__session_id__attachments_post"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AttachmentUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Upload Attachments",
+        "tags": [
+          "attachments"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/follow-up": {
+      "post": {
+        "description": "Zakolejkuj follow-up po zako\u0144czeniu bie\u017c\u0105cej tury (tylko tekst).",
+        "operationId": "follow_up_v1_sessions__session_id__follow_up_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionControlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Follow Up",
+        "tags": [
+          "session-control"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/messages": {
+      "get": {
+        "description": "Zwr\u00f3\u0107 histori\u0119 wiadomo\u015bci sesji.\n\nPo eksmisji workera historia jest wznawiana z ``session_path``.\nSesja bez historii i bez workera zwraca pust\u0105 list\u0119 bez spawnu.",
+        "operationId": "messages_v1_sessions__session_id__messages_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionMessagesResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Messages",
+        "tags": [
+          "session-control"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/pending-questions": {
+      "get": {
+        "description": "Zwr\u00f3\u0107 pytania oczekuj\u0105ce na odpowied\u017a.\n\nBrak \u017cywego workera oznacza brak pyta\u0144 w tym procesie \u2014 zwracamy\npust\u0105 list\u0119 bez uruchamiania ``one``.",
+        "operationId": "pending_questions_v1_sessions__session_id__pending_questions_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionQuestionsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Pending Questions",
+        "tags": [
+          "session-control"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/prompts": {
+      "post": {
+        "operationId": "submit_v1_sessions__session_id__prompts_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Klucz idempotencji (1\u2013255 znak\u00f3w). Powt\u00f3rzenie tego samego \u017c\u0105dania w oknie retencji zwraca istniej\u0105cy job.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Klucz idempotencji (1\u2013255 znak\u00f3w). Powt\u00f3rzenie tego samego \u017c\u0105dania w oknie retencji zwraca istniej\u0105cy job.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PromptJobRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobSubmitResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Submit",
+        "tags": [
+          "jobs"
+        ]
+      }
+    },
+    "/v1/sessions/{session_id}/steer": {
+      "post": {
+        "description": "Zakolejkuj komunikat steruj\u0105cy w bie\u017c\u0105cej turze (tylko tekst).",
+        "operationId": "steer_v1_sessions__session_id__steer_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "pattern": "^[0-9a-f]{32}$",
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SessionControlRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionControlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Steer",
+        "tags": [
+          "session-control"
+        ]
+      }
+    }
+  }
+}

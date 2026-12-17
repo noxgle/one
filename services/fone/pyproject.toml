@@ -1,0 +1,78 @@
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+[build-system]
+requires = ["setuptools>=77", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fone"
+version = "1.0.2"
+description = "HTTP/SSE service in front of `one --mode rpc` (FastAPI + SQLite + per-session worker subprocess)"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.12"
+authors = [{ name = "picon" }]
+keywords = ["agent", "rpc", "http", "api", "sse", "one"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Framework :: FastAPI",
+    "Intended Audience :: Developers",
+    "Programming Language :: Python :: Python 3.12",
+    "Operating System :: POSIX :: Linux",
+    "Topic :: Internet :: WWW/HTTP :: WSGI :: Application",
+]
+
+# Jawne zależności runtimeowe FONE. Dawniej były wpisane wyłącznie w Dockerfile.
+# `one-agent` celowo NIE jest tu zależnością: FONE uruchamia ONE jako osobny
+# proces (`one --mode rpc`) znaleziony na $PATH, a weryfikację wersji robi
+# startowy check (fone/worker.py) oraz test tests/test_one_version.py.
+dependencies = [
+    "fastapi==0.141.1",
+    "starlette==1.7.0",
+    "uvicorn==0.54.0",
+    "pydantic==2.13.5",
+    "python-multipart==0.0.32",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8",
+    # `fastapi.testclient` wymaga `httpx` (starlette 1.7 ostrzega o `httpx2`, ale
+    # `httpx2` nie istnieje w tym środowisku) — pin do wersji używanej w baseline.
+    "httpx==0.28.1",
+]
+
+[project.scripts]
+fone = "fone.main:run"
+
+[project.urls]
+Homepage = "https://github.com/noxgle/one"
+Repository = "https://github.com/noxgle/one"
+Changelog = "https://github.com/noxgle/one/blob/main/services/fone/CHANGELOG.md"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fone*"]
+
+[tool.setuptools.package-data]
+fone = ["migrations/*.sql"]
+
+# Konfiguracja pytest jest ODDZIELNA od korzenia (TODO T011): korzeń ma
+# testpaths=["tests"] i markery smoke/slow/snapshot, FONE ma marker
+# `integration` i domyślne deselection testów integracyjnych.
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: wymaga realnego `one` + osiągalnego backendu modelu (opt-in: -m integration)",
+]
+addopts = '-m "not integration"'
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP"]
+ignore = ["E501", "E741", "F841"]
