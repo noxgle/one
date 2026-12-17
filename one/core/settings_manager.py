@@ -78,6 +78,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "manualBashMode": "strict",
         "toolResultPreviewLines": 100,
         "transcriptBufferLines": 500,
+        "transcriptJournal": False,
     },
     "defaultMode": "tui",
     "quietStartup": False,
@@ -392,6 +393,15 @@ class SettingsManager:
         value = tui.get("toolResultPreviewLines", 100) if isinstance(tui, dict) else 100
         # bool is an int subclass but is never a valid configuration value.
         return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 1000 else 100
+
+    def get_tui_transcript_journal(self) -> bool:
+        """Return whether the TUI renders the transcript from journal pages.
+
+        The legacy in-memory renderer remains available as a rollback path.
+        """
+        tui = self.merged().get("tui", {})
+        value = tui.get("transcriptJournal", False) if isinstance(tui, dict) else False
+        return value if isinstance(value, bool) else False
 
     def get_tui_transcript_buffer_lines(self) -> int:
         """Return the logical-line budget for the active TUI transcript window.

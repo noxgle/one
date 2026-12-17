@@ -32,6 +32,7 @@ from one.core.session_manager import SessionManager, get_default_session_dir
 from one.core.settings_manager import SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.temperature import temperature_for_mode
+from one.core.transcript_journal import TranscriptJournal
 from one.core.types import ModelInfo
 from one.mcp import McpManager
 from one.resources.resource_loader import DefaultResourceLoader
@@ -317,6 +318,16 @@ class TuiRuntimeHost:
         self._sidebar_refresh_task: asyncio.Task[None] | None = None
         self._sidebar_refresh_epoch = 0
         self._sidebar_refresh_dirty = False
+        # Display-only transcript journal (never provider context).  The TUI
+        # reads bounded pages from it; the session JSONL remains authoritative.
+        self._transcript_journal: TranscriptJournal | None = None
+        self._transcript_open_block: int | None = None
+        self._transcript_thinking_block: int | None = None
+        self._transcript_tool_blocks: dict[str, int] = {}
+        self._journal_enabled_cache: tuple[Any, bool] | None = None
+        self._transcript_had_delta = False
+        self._transcript_last_assistant: tuple[int, str] | None = None
+        self._transcript_replayed_assistant: int | None = None
         # These caches contain only already-safe assistant prose pages and
         # measurement metadata.  They are bounded; canonical text remains in
         # the session/persisted transcript, never in this presentation cache.
@@ -337,6 +348,357 @@ class TuiRuntimeHost:
                 pass
 
         return off
+
+    def _journal_user_message(self, text: str) -> None:
+        if not self._journal_enabled() or not isinstance(text, str) or not text.strip():
+            return
+        try:
+            self._journal().append_block("user", text)
+        except Exception:
+            pass
+
+    def _journal_enabled(self) -> bool:
+        """True only when the user opted into the journal transcript."""
+        session = self._session()
+        cached = self._journal_enabled_cache
+        if cached is not None and cached[0] is session:
+            return cached[1]
+        settings = getattr(session, "settings_manager", None)
+        getter = getattr(settings, "get_tui_transcript_journal", None)
+        enabled = bool(getter()) if callable(getter) else False
+        self._journal_enabled_cache = (session, enabled)
+        return enabled
+
+    def _journal(self) -> TranscriptJournal:
+        if self._transcript_journal is None:
+            session = self._session()
+            session_file = getattr(session, "session_file", None) or getattr(session, "sessionFile", None)
+            journal = TranscriptJournal(str(session_file) if session_file else None)
+            self._transcript_journal = journal
+            self._transcript_open_block = None
+            self._transcript_thinking_block = None
+            self._transcript_tool_blocks = {}
+            self._transcript_had_delta = False
+            self._transcript_last_assistant = None
+            self._transcript_replayed_assistant = None
+            self._seed_journal_from_messages(journal, session)
+        return self._transcript_journal
+
+    def _seed_journal_from_messages(self, journal: TranscriptJournal, session: Any) -> None:
+        """Populate a brand-new sidecar from durable history for a resumed session."""
+        try:
+            if journal.block_count() > 0:
+                return
+            session_id = str(getattr(session, "session_id", "") or "")
+            if session_id and journal.state_get("seededSession") == session_id:
+                return
+            messages = getattr(session, "messages", None)
+            if not isinstance(messages, list) or not messages:
+                return
+            for message in messages[-400:]:
+                if not isinstance(message, dict):
+                    continue
+                role = message.get("role")
+                content = message.get("content", "")
+                if isinstance(content, list):
+                    content = "".join(
+                        str(part.get("text", "")) for part in content if isinstance(part, dict) and part.get("type") == "text"
+                    )
+                if role in {"user", "assistant", "custom"}:
+                    text = str(content or "")
+                    if role == "assistant" and isinstance(message.get("_nativeToolCalls"), list) and not text.strip():
+                        continue
+                    if role == "assistant" and message.get("stopReason") == "abort" and text == "Request aborted.":
+                        journal.append_block("status", "Previous request was aborted.")
+                        continue
+                    if text.strip():
+                        kind = "user" if role == "user" else "assistant"
+                        journal.append_block(kind, text)
+                elif role == "toolResult":
+                    display = str(content or "")
+                    try:
+                        payload = json.loads(display)
+                    except (TypeError, ValueError):
+                        payload = None
+                    if isinstance(payload, dict):
+                        value = payload.get("outputText", payload.get("error", payload.get("result", display)))
+                        if isinstance(value, str):
+                            display = value
+                    journal.append_block("tool_result", display)
+                elif role == "bashExecution":
+                    journal.append_block("bash", f"/bash {message.get('command', '')}")
+                    output = str(message.get("output", "") or "")
+                    if output.strip():
+                        journal.append_block("tool_result", output)
+            if session_id:
+                journal.state_set("seededSession", session_id)
+        except Exception:
+            # Seeding is best-effort presentation only.
+            pass
+
+    def _close_journal(self) -> None:
+        journal = getattr(self, "_transcript_journal", None)
+        if journal is not None:
+            try:
+                journal.close()
+            except Exception:
+                pass
+            self._transcript_journal = None
+        self._transcript_open_block = None
+        self._transcript_thinking_block = None
+        self._transcript_tool_blocks = {}
+
+    def _reset_journal_session(self) -> None:
+        """Close open stream blocks and start a fresh session journal."""
+        self._journal_enabled_cache = None
+        self._close_journal()
+
+    def _journal_event(self, event: dict[str, Any]) -> None:
+        """Mirror a display event into the transcript journal."""
+        if not self._journal_enabled():
+            return
+        try:
+            journal = self._journal()
+        except Exception:
+            return
+        event_type = event.get("type")
+        try:
+            if event_type == "message_start":
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("role", event.get("role")) == "assistant":
+                    self._transcript_thinking_block = None
+                    if self._transcript_open_block is not None:
+                        journal.close_block(self._transcript_open_block)
+                        try:
+                            if journal.block_text(self._transcript_open_block):
+                                self._transcript_replayed_assistant = self._transcript_open_block
+                        except Exception:
+                            pass
+                    self._transcript_open_block = None
+                    self._transcript_had_delta = False
+            elif event_type == "message_update":
+                nested = event.get("assistantMessageEvent")
+                if isinstance(nested, dict) and nested.get("type") == "text_delta":
+                    delta = str(nested.get("delta", ""))
+                    if delta:
+                        if self._transcript_thinking_block is not None:
+                            journal.close_block(self._transcript_thinking_block)
+                            self._transcript_thinking_block = None
+                        if self._transcript_open_block is None:
+                            self._transcript_open_block = journal.open_block("assistant")
+                        self._transcript_had_delta = True
+                        journal.append_delta(self._transcript_open_block, delta)
+            elif event_type == "thinking_delta":
+                delta = str(event.get("delta", ""))
+                if delta:
+                    if self._transcript_thinking_block is None:
+                        self._transcript_thinking_block = journal.open_block("thinking")
+                    journal.append_delta(self._transcript_thinking_block, delta)
+            elif event_type == "tool_call_start":
+                if self._transcript_open_block is not None:
+                    journal.close_block(self._transcript_open_block)
+                    self._transcript_open_block = None
+                if self._transcript_thinking_block is not None:
+                    journal.close_block(self._transcript_thinking_block)
+                    self._transcript_thinking_block = None
+                tool = str(event.get("tool") or "tool")
+                call_id = str(event.get("toolCallId") or "")
+                args = str(event.get("displayArgs") or "")
+                block = journal.open_block("tool", f"Tool: ○ {tool}\n{args}".rstrip(), {"tool": tool})
+                self._transcript_tool_blocks[call_id] = block
+            elif event_type == "tool_call_end":
+                tool = str(event.get("tool") or "tool")
+                call_id = str(event.get("toolCallId") or "")
+                ok = bool(event.get("ok", False))
+                result = event.get("result") if isinstance(event.get("result"), dict) else {}
+                output = result.get("outputText" if ok else "error")
+                if not isinstance(output, str):
+                    output = event.get("outputText" if ok else "error")
+                if not isinstance(output, str):
+                    output = ""
+                block = self._transcript_tool_blocks.pop(call_id, None)
+                if block is None and self._transcript_tool_blocks:
+                    # Native tool calls arrive in order; fall back to the oldest.
+                    oldest_key = next(iter(self._transcript_tool_blocks))
+                    block = self._transcript_tool_blocks.pop(oldest_key)
+                if block is None:
+                    block = journal.open_block("tool", f"Tool: ○ {tool}", {"tool": tool})
+                meta: dict[str, Any] = {"tool": tool, "status": "ok" if ok else "error"}
+                evidence_id = event.get("evidenceId") or result.get("evidenceId")
+                if isinstance(evidence_id, str) and evidence_id:
+                    meta["evidenceId"] = evidence_id
+                    meta["links"] = [
+                        {
+                            "row": 0,
+                            "token": f"ev-{evidence_id[:64]}",
+                            "label": "[view]",
+                            "action": "open_evidence_link",
+                            "target": f"ev:{evidence_id}",
+                        }
+                    ]
+                elif event.get("evidenceUnavailable"):
+                    meta["links"] = [
+                        {
+                            "row": 0,
+                            "token": "ev-unavailable",
+                            "label": "[view]",
+                            "action": "open_evidence_link",
+                            "target": "ev:",
+                        }
+                    ]
+                journal.set_body(
+                    block,
+                    f"Tool: {'✓' if ok else '×'} {tool}\n{output}".rstrip(),
+                    meta,
+                )
+                journal.close_block(block)
+            elif event_type == "message_end":
+                message = event.get("message")
+                if isinstance(message, dict) and message.get("role", event.get("role")) == "assistant":
+                    ended_block = self._transcript_open_block
+                    if ended_block is not None:
+                        journal.close_block(ended_block)
+                        self._transcript_open_block = None
+                    if self._transcript_thinking_block is not None:
+                        journal.close_block(self._transcript_thinking_block)
+                        self._transcript_thinking_block = None
+                    # AgentSession can replay an already streamed answer as a
+                    # fresh message_start/update/end sequence. Keep one block
+                    # with the complete text instead of showing it twice.
+                    replayed = self._transcript_replayed_assistant
+                    self._transcript_replayed_assistant = None
+                    if ended_block is not None and replayed is not None and replayed != ended_block:
+                        try:
+                            old_text = journal.block_text(replayed)
+                            new_text = journal.block_text(ended_block)
+                            if old_text and new_text and (new_text.startswith(old_text) or old_text.startswith(new_text)):
+                                journal.delete_block(replayed)
+                        except Exception:
+                            pass
+                    if ended_block is not None:
+                        try:
+                            text_now = journal.block_text(ended_block)
+                            if text_now:
+                                self._transcript_last_assistant = (ended_block, text_now)
+                        except Exception:
+                            pass
+                    if not self._transcript_had_delta and not event.get("suppressed", False):
+                        content = message.get("content", "")
+                        if isinstance(content, list):
+                            content = "".join(
+                                str(part.get("text", ""))
+                                for part in content
+                                if isinstance(part, dict) and part.get("type") == "text"
+                            )
+                        text = str(content or "").strip()
+                        if text:
+                            journal.append_block("assistant", text)
+                    self._transcript_had_delta = False
+            elif event_type in {"turn_end", "agent_end", "error"}:
+                for block in (self._transcript_open_block, self._transcript_thinking_block):
+                    if block is not None:
+                        journal.close_block(block)
+                self._transcript_open_block = None
+                self._transcript_thinking_block = None
+            elif event_type == "compaction_end":
+                text = str(event.get("message") or event.get("warning") or event.get("error") or event.get("reason") or "")
+                if text:
+                    journal.append_block("status", text)
+            elif event_type == "subagent_start":
+                child = str(event.get("sessionId") or "")
+                link = {
+                    "row": 0,
+                    "token": f"agent-{child[:64]}",
+                    "label": "[view]",
+                    "action": "open_agent_link",
+                    "target": f"agent:{child}",
+                }
+                if child and self._transcript_tool_blocks:
+                    # Attach the link to the spawn_subagent block when it is
+                    # still active; otherwise add a bounded status block.
+                    block = next(iter(self._transcript_tool_blocks.values()))
+                    journal.update_meta(block, {"links": [link]})
+                else:
+                    journal.append_block("status", f"Subagent: {child}", {"links": [link]})
+            elif event_type == "plan_update":
+                plan = event.get("plan")
+                if isinstance(plan, str) and plan:
+                    journal.append_block("status", f"Plan:\n{plan}")
+            elif event_type == "ask_user_answered":
+                journal.append_block("status", f"[AskUser] answer: {event.get('answer')}")
+            elif event_type == "extension_ui_request":
+                journal.append_block("status", f"[ExtUI] {event.get('extension', 'unknown')}")
+        except Exception:
+            # Journal failures must never break session event delivery.
+            pass
+
+    def transcript_page(
+        self,
+        direction: str,
+        cursor: Any,
+        limit: Any,
+        width: Any,
+        epoch: Any,
+    ) -> dict[str, Any]:
+        """Return one bounded page of journal display rows (read-only)."""
+        if type(epoch) is not int or epoch != self._epoch:
+            raise ValueError("stale or invalid transcript request")
+        if not self._journal_enabled():
+            raise ValueError("transcript journal is disabled")
+        if direction not in {"tail", "before", "after"}:
+            raise ValueError("invalid transcript page direction")
+        if direction == "tail" and cursor is not None and type(cursor) is not str:
+            raise ValueError("transcript tail cursor must be an opaque cursor string or None")
+        if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 200:
+            raise ValueError("invalid transcript page limit")
+        if not isinstance(width, int) or isinstance(width, bool) or not 1 <= width <= 512:
+            raise ValueError("invalid transcript page width")
+        if direction == "tail":
+            page = self._journal().tail_page(limit, width, cursor=cursor or None)
+        elif direction == "before":
+            if not isinstance(cursor, str):
+                raise ValueError("invalid transcript page cursor")
+            page = self._journal().page_before(cursor, limit, width)
+        else:
+            if not isinstance(cursor, str):
+                raise ValueError("invalid transcript page cursor")
+            page = self._journal().page_after(cursor, limit, width)
+        return self._json(
+            {
+                "epoch": self._epoch,
+                **page,
+            },
+            maximum=_SNAPSHOT_MESSAGES_MAX_BYTES + 64 * 1024,
+        )
+
+    def transcript_local(self, epoch: Any, kind: Any, text: Any, links: Any = None) -> dict[str, Any]:
+        """Append one local (TUI-generated) display block to the journal."""
+        if type(epoch) is not int or epoch != self._epoch:
+            raise ValueError("stale or invalid transcript request")
+        if not self._journal_enabled():
+            raise ValueError("transcript journal is disabled")
+        if kind not in {"status", "bash", "tool_result", "user", "custom"}:
+            raise ValueError("invalid transcript block kind")
+        if not isinstance(text, str):
+            raise ValueError("invalid transcript block text")
+        if len(text.encode("utf-8")) > 64 * 1024:
+            text = text.encode("utf-8")[:64 * 1024].decode("utf-8", "ignore")
+        meta: dict[str, Any] = {}
+        if isinstance(links, list):
+            meta["links"] = links
+        block = self._journal().append_block(str(kind), text, meta)
+        return {"epoch": self._epoch, "ok": True, "blockId": block}
+
+    def transcript_clear(self, epoch: Any) -> dict[str, Any]:
+        """Clear the display journal for the current session."""
+        if type(epoch) is not int or epoch != self._epoch:
+            raise ValueError("stale or invalid transcript request")
+        if not self._journal_enabled():
+            raise ValueError("transcript journal is disabled")
+        journal = self._journal()
+        journal.clear()
+        journal.state_set("seededSession", str(getattr(self._session(), "session_id", "") or ""))
+        return {"epoch": self._epoch, "ok": True}
 
     def _bind_session_events(self) -> None:
         """Bridge only the current session, rejecting callbacks in flight at a rebind."""
@@ -372,6 +734,7 @@ class TuiRuntimeHost:
                     stamped["completed"] = True
                     stamped["completedRef"] = ref
                     stamped["completedSource"] = source_session_id
+            self._journal_event(stamped)
             if stamped.get("type") in {
                 "agent_end", "turn_end", "error", "compaction_end", "compaction_failed", "temperature_change",
                 "cooperation_changed", "tool_approval_changed", "agent_autonomy_changed",
@@ -609,6 +972,14 @@ class TuiRuntimeHost:
             return self.evidence_page(payload["evidence_id"], payload["offset"], payload["epoch"])
         if command == "assistant_page" and set(payload) == {"ref", "offset", "limit", "width", "epoch"}:
             return self.assistant_page(**payload)
+        if command == "transcript_page" and set(payload) == {"direction", "cursor", "limit", "width", "epoch"}:
+            return self.transcript_page(**payload)
+        if command == "transcript_local" and set(payload) == {"epoch", "kind", "text"}:
+            return self.transcript_local(payload["epoch"], payload["kind"], payload["text"])
+        if command == "transcript_local" and set(payload) == {"epoch", "kind", "text", "links"}:
+            return self.transcript_local(payload["epoch"], payload["kind"], payload["text"], payload["links"])
+        if command == "transcript_clear" and set(payload) == {"epoch"}:
+            return self.transcript_clear(payload["epoch"])
         if command == "history_page" and set(payload) == {"before", "limit", "epoch"}:
             return self.history_page(**payload)
         if command == "answer_question" and set(payload) == {"question_id", "answer", "epoch"}:
@@ -769,6 +1140,9 @@ class TuiRuntimeHost:
             "transcriptBufferLines": getattr(
                 session.settings_manager, "get_tui_transcript_buffer_lines", lambda: 500
             )(),
+            "transcriptJournal": bool(
+                getattr(session.settings_manager, "get_tui_transcript_journal", lambda: False)()
+            ),
             "plan": safe_plan_items,
             "planText": _bounded_snapshot_text(plan) if isinstance(plan, str) else "",
             "planPresent": plan is not None,
@@ -1178,6 +1552,7 @@ class TuiRuntimeHost:
             storage_dir = str(getattr(self._session(), "_storage_dir", "") or "")
             images = (images or []) + [import_image(storage_dir, path).__dict__ for path in paths]
             self._initial_image_paths = ()
+        self._journal_user_message(text)
         await self._session().prompt(text, images=images)
         return self._snapshot()
 
@@ -1458,6 +1833,7 @@ class TuiRuntimeHost:
             raise ValueError("Session from the last /sessions list is no longer available. Run /sessions again.")
         self._close_waits("Session changed")
         await self._host.switch_session(path)
+        self._reset_journal_session()
         self._epoch += 1
         self._bind_session_events()
         self._bind_monitor()
@@ -1469,6 +1845,7 @@ class TuiRuntimeHost:
         await self._host.handoff(goal, brief)
         self._close_waits("Session changed")
         self._sidebar_expensive = None
+        self._reset_journal_session()
         self._epoch += 1
         self._bind_session_events()
         self._bind_monitor()
@@ -1478,6 +1855,7 @@ class TuiRuntimeHost:
         self._sidebar_expensive = None
         self._close_waits("Session changed")
         await self._host.new_session({})
+        self._reset_journal_session()
         self._epoch += 1
         self._bind_session_events()
         self._bind_monitor()
@@ -1941,8 +2319,10 @@ class TuiRuntimeHost:
             session.settings_manager.set_default_provider(model.model.provider)
             session.settings_manager.set_default_model(model.model.id)
         elif operation == "steer":
+            self._journal_user_message(str(payload["text"]))
             await session.steer(str(payload["text"]))
         elif operation == "follow":
+            self._journal_user_message(str(payload["text"]))
             await session.follow_up(str(payload["text"]))
         elif operation == "compact":
             return await session.compact(payload.get("instructions"))
@@ -1965,6 +2345,7 @@ class TuiRuntimeHost:
                 {"summarize": bool(payload["summarize"]), "customInstructions": payload["customInstructions"]},
             )
             if self._session() is not session:
+                self._reset_journal_session()
                 self._epoch += 1
                 self._bind_session_events()
                 self._bind_monitor()
@@ -1974,6 +2355,7 @@ class TuiRuntimeHost:
             previous_session = session
             result = await self._host.fork(str(payload["entryId"]))
             if self._session() is not previous_session:
+                self._reset_journal_session()
                 self._epoch += 1
                 self._bind_session_events()
                 self._bind_monitor()
@@ -2189,6 +2571,7 @@ class TuiRuntimeHost:
 
     async def dispose(self) -> None:
         self._disposed = True
+        self._close_journal()
         if self._sidebar_refresh_task is not None:
             self._sidebar_refresh_task.cancel()
             self._sidebar_refresh_task = None
@@ -2439,6 +2822,9 @@ TUI_COMMANDS = frozenset(
         "evidence_page",
         "assistant_page",
         "history_page",
+        "transcript_page",
+        "transcript_local",
+        "transcript_clear",
         "answer_question",
         "approval_resolve",
         "switch_session",

@@ -174,10 +174,12 @@ RULES: tuple[Rule, ...] = (
             "one/core/threaded_agent_runtime.py",
             "one/core/agent_runtime_facade.py",
             "one/core/tui_runtime_host.py",
+            "one/core/transcript_journal.py",
             "one/diagnostics/tui_responsiveness.py",
         ),
         (
             "tests/test_tui_*.py",
+            "tests/test_transcript_journal.py",
             "tests/test_agent_runtime_facade.py",
             "tests/test_interactive_mode.py",
             "tests/test_event_snapshots.py",

@@ -10,6 +10,17 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **TUI transcript journal (opt-in) and long-session streaming fixes** — the TUI
+  transcript now has a disk-backed display journal (`one/core/transcript_journal.py`,
+  private SQLite sidecar, sanitized/allow-listed rows, bounded pages with cursors,
+  never provider context) and a windowed renderer behind `tui.transcriptJournal`
+  (default `false`). The runtime host mirrors streamed assistant/thinking/tool
+  blocks into the journal and serves `transcript_page` pages; the TUI renders a
+  bounded window, pages backward/forward on wheel/scroll, and falls back to the
+  legacy renderer when the journal command is unavailable. This removes the
+  per-frame full-buffer re-wrap of live blocks and the 500-line mutable list for
+  journal mode.
+
 - **`ask_user` decision form: three concrete options plus a written answer** —
   each question in a multi-question form now needs a model-authored `id`,
   exactly three distinct `options` (`{"id","label"}`), one `recommended_option`
@@ -134,6 +145,21 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   back after saving.
 
 ### Fixed
+
+- **Long-session TUI CPU saturation and lost tail-follow** — the legacy
+  transcript renderer no longer serializes `TuiSessionView.snapshot` on hot paths
+  (`_trim_stream`, spinner tick, history rendering); it reads the detached
+  `sidebar` DTO/scalars instead. Tail-follow is delegated to Textual's native
+  `VerticalScroll.anchor` instead of the sample/after-refresh settle loop, so
+  multi-line streaming deltas keep the viewport at the tail without resizing and
+  user upward scrolling still wins. Growing live blocks preserve stable line IDs
+  for unchanged prefix lines (only the changed tail re-wraps), and a long single
+  thinking line is sanitized/accounted incrementally and presented as a bounded
+  tail window instead of re-wrapping 64 KiB per delta. `_trim_stream` uses a
+  single metric pass and protects newly prepended history pages from being
+  dropped immediately, fixing backward history paging. Offline sustained
+  profilers gained a `--long-session` scenario (follow gap, long line, resize,
+  history paging) and new regression tests cover each symptom.
 
 - **Subagent timeouts now stop a subagent blocked in one long tool** —
   `subagents.idleTimeoutSec` suspended its clock for as long as the child had

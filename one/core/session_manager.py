@@ -2133,7 +2133,16 @@ class SessionManager:
             if not shutil.rmtree.avoids_symlink_attacks:
                 raise ValueError("Safe evidence deletion unavailable")
             shutil.rmtree(evidence_dir)
+        transcript = candidate.with_suffix(candidate.suffix + ".transcript")
+        for suffix in ("", "-wal", "-shm"):
+            sidecar = Path(str(transcript) + suffix)
+            if sidecar.is_symlink():
+                raise ValueError("Invalid session transcript sidecar")
+            if sidecar.exists() and (not sidecar.is_file() or sidecar.parent != directory):
+                raise ValueError("Invalid session transcript sidecar")
         history.unlink(missing_ok=True)
         runs.unlink(missing_ok=True)
         candidate.with_suffix(candidate.suffix + ".snapshot").unlink(missing_ok=True)
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(transcript) + suffix).unlink(missing_ok=True)
         candidate.unlink()
