@@ -147,6 +147,13 @@ class TuiSessionView:
         """Small detached paint DTO; avoid copying the retained transcript."""
         return dict(self._snapshot["sidebar"])
 
+    def sidebar_value(self, key: str, default: Any = None) -> Any:
+        """Read one sidebar scalar without the full JSON snapshot round-trip."""
+        sidebar = self._snapshot.get("sidebar")
+        if isinstance(sidebar, dict) and key in sidebar:
+            return sidebar[key]
+        return default
+
     def _replace_snapshot(self, snapshot: Any) -> None:
         if not isinstance(snapshot, dict):
             return
@@ -270,6 +277,29 @@ class TuiSessionView:
     async def history_page(self, before: int | None, limit: int) -> dict[str, Any]:
         """Fetch a bounded page of older conversation messages for prepending."""
         return await self.command("history_page", before=before, limit=limit, epoch=self.epoch)
+
+    async def transcript_page(
+        self, direction: str, cursor: str | None, limit: int, width: int
+    ) -> dict[str, Any]:
+        """Fetch one bounded page of journal display rows."""
+        return await self.command(
+            "transcript_page",
+            direction=direction,
+            cursor=cursor,
+            limit=limit,
+            width=width,
+            epoch=self.epoch,
+        )
+
+    async def transcript_local(
+        self, kind: str, text: str, links: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        if links is None:
+            return await self.command("transcript_local", epoch=self.epoch, kind=kind, text=text)
+        return await self.command("transcript_local", epoch=self.epoch, kind=kind, text=text, links=links)
+
+    async def transcript_clear(self) -> dict[str, Any]:
+        return await self.command("transcript_clear", epoch=self.epoch)
 
     # Detached renderer projections.  SimpleNamespace instances are newly
     # allocated for every access and contain scalar values only.
@@ -765,10 +795,14 @@ MAX_SOURCE_DISPLAY_BYTES = 64 * 1024
 # The complete response remains in session history/evidence; this is only the
 # live transcript presentation cap.
 _MAX_LIVE_ASSISTANT_RENDER_BYTES = 8 * 1024
+# A single live reasoning line can grow to the full source display budget; keep
+# the viewport presentation bounded so wrapping it stays cheap.
+_MAX_LIVE_THINKING_RENDER_BYTES = 4 * 1024
 _DISPLAY_TRUNCATED_MARKER = "[display truncated; full text remains in session history]"
 # Keep following when the user is effectively at the tail, without treating a
 # reader who has deliberately moved up as an auto-follow target.
 _STREAM_FOLLOW_TOLERANCE = 1
+_STREAM_TOP_EDGE_TOLERANCE = 2
 # A post-layout callback runs on Textual's UI thread. Keep retained-history
 # anchor lookup bounded even when one logical line wraps to many physical rows.
 _STREAM_ANCHOR_SEARCH_ROWS = 256
@@ -2854,7 +2888,7 @@ if TEXTUAL_AVAILABLE:
             self.runtime_host = runtime_host
             self._theme = resolve_tui_theme(
                 self.options.get("theme") or (
-                    str(session.snapshot["sidebar"].get("theme", "default"))
+                    str(session.sidebar_value("theme", "default"))
                     if isinstance(session, TuiSessionView) else getattr(session.settings_manager, "get_theme", lambda: "default")()
                 )
             )
@@ -2884,6 +2918,10 @@ if TEXTUAL_AVAILABLE:
             # stream. This is written only by _trim_stream; never infer it by
             # comparing transcript text (which may legitimately repeat).
             self._stream_front_trim_pending = 0
+            # Lines prepended from durable history pages are kept until the
+            # transcript is rebuilt/cleared; trimming them away immediately
+            # made backward paging a no-op.
+            self._stream_history_protected = 0
             self._stream_user_scroll_generation = 0
             self._retry_state = "idle"
             self._turn_timing_id: str | None = None
@@ -2911,6 +2949,35 @@ if TEXTUAL_AVAILABLE:
             self._history_has_more = True
             self._history_page_inflight = False
             self._history_page_generation = 0
+            # Layer 1 transcript journal window (opt-in via tui.transcriptJournal).
+            # When active the transcript window is a bounded page from the
+            # runtime host's display journal; the legacy list renderer remains
+            # the fallback.
+            self._journal_enabled_flag = bool(
+                isinstance(session, TuiSessionView)
+                and session.sidebar_value("transcriptJournal", False)
+            )
+            self._journal_active = False
+            self._journal_failed = False
+            self._journal_started = False
+            self._journal_window_rows: list[dict[str, Any]] = []
+            self._journal_prev_cursor: str | None = None
+            self._journal_next_cursor: str | None = None
+            self._journal_has_before = False
+            self._journal_has_after = False
+            self._journal_revision = -1
+            self._journal_generation = 0
+            self._journal_loading = False
+            self._journal_tail_pending = False
+            self._journal_failed_at = 0.0
+            self._journal_failure_count = 0
+            self._journal_line_ids: dict[str, int] = {}
+            self._journal_follow = True
+            self._journal_local_pending: list[tuple[str, str, list[dict[str, Any]] | None]] = []
+            self._journal_local_sending = False
+            self._journal_skip_local = 0
+            self._journal_link_cache: dict[str, list[tuple[str, str, str, int]]] = {}
+            self._journal_token_cache: dict[tuple[str, str, str], int] = {}
             # Metadata-only streaming/render diagnostics.  Never carries
             # transcript text, prompts, tool arguments, or evidence payloads.
             self._diagnostics = StreamingDiagnostics()
@@ -2995,6 +3062,7 @@ if TEXTUAL_AVAILABLE:
             self._compaction_phase_started: float = 0.0
             self._thinking_label_shown = False
             self._thinking_buffer: str = ""
+            self._thinking_buffer_bytes = 0
             self._thinking_line_idx: int | None = None
             self._thinking_label_idx: int | None = None
             self._command_history: list[str] = []
@@ -3008,7 +3076,7 @@ if TEXTUAL_AVAILABLE:
             self._pending_clipboard_image_bytes: bytes | None = None
             self._session_delete_pending: SessionInfo | None = None
             self._info_layout = (
-                str(session.snapshot["sidebar"].get("infoPanel", "top"))
+                str(session.sidebar_value("infoPanel", "top"))
                 if isinstance(session, TuiSessionView) else getattr(session.settings_manager, "get_tui_info_panel", lambda: "top")()
             )
             # The layout mode owns information-panel visibility. The persisted
@@ -3117,7 +3185,7 @@ if TEXTUAL_AVAILABLE:
 
         def _command_center_actions(self) -> list[CommandAction]:
             if isinstance(self.session, TuiSessionView):
-                sidebar = self.session.snapshot["sidebar"]
+                sidebar = self.session.sidebar
                 tool_approval = sidebar.get("toolApproval", sidebar.get("cooperation", False))
                 agent_autonomous = sidebar.get("agentAutonomous", True)
                 subagents = sidebar.get("subagents", True)
@@ -3220,6 +3288,8 @@ if TEXTUAL_AVAILABLE:
             self._refresh_sidebar()
             self._apply_information_layout()
             self._refresh_logo()
+            if self._journal_should_use():
+                asyncio.create_task(self._journal_start())
 
         def _bind_session(self) -> None:
             """(Re)subscribe to session events.
@@ -3232,6 +3302,27 @@ if TEXTUAL_AVAILABLE:
             self._invalidate_deferred_stream_viewport()
             self._close_evidence_panel(focus_input=False)
             self._stream_front_trim_pending = 0
+            self._journal_active = False
+            self._journal_started = False
+            self._journal_failed = False
+            self._journal_generation += 1
+            self._journal_window_rows = []
+            self._journal_prev_cursor = None
+            self._journal_next_cursor = None
+            self._journal_has_before = False
+            self._journal_has_after = False
+            self._journal_revision = -1
+            self._journal_line_ids = {}
+            self._journal_link_cache = {}
+            self._journal_token_cache = {}
+            self._journal_follow = True
+            self._journal_failure_count = 0
+            self._journal_local_pending = []
+            self._journal_local_sending = False
+            self._journal_enabled_flag = bool(
+                isinstance(self.session, TuiSessionView)
+                and self.session.sidebar_value("transcriptJournal", False)
+            )
             if self._bound_session is not None and self._bound_session is not self.session:
                 self._reject_all_approvals("Session changed")
             # Invalidate before detaching and discard the old transcript's
@@ -3330,6 +3421,8 @@ if TEXTUAL_AVAILABLE:
 
             self._off_listener = self.session.subscribe(_listener)
             self._bound_session = self.session
+            if self._journal_should_use() and self.is_running:
+                asyncio.create_task(self._journal_start())
             self._approval_rebinding = False
             # Approval callbacks and their Futures belong to the runtime
             # worker.  A detached view receives an ID-bound request event and
@@ -3488,6 +3581,7 @@ if TEXTUAL_AVAILABLE:
             self._stream_line_values = []
             self._stream_content_cache.clear()
             self._stream_front_trim_pending = 0
+            self._stream_history_protected = 0
             self._clear_agent_link_metadata()
             self._reset_turn_timing()
             self._rendered_stream_lines = ()
@@ -3507,7 +3601,7 @@ if TEXTUAL_AVAILABLE:
             # it the first page would re-send the newest messages.
             oldest_index = None
             if isinstance(self.session, TuiSessionView):
-                oldest_index = self.session.snapshot.get("oldestIndex")
+                oldest_index = self.session._snapshot.get("oldestIndex")
             self._history_before = oldest_index if isinstance(oldest_index, int) and oldest_index > 0 else None
             self._history_has_more = self._history_before is not None
             self._history_page_inflight = False
@@ -3572,7 +3666,7 @@ if TEXTUAL_AVAILABLE:
                 self._write_manual_command_block(str(message.get("command", "")))
                 output = str(message.get("output", ""))
                 if isinstance(self.session, TuiSessionView):
-                    show_bash = bool(self.session.snapshot["sidebar"].get("bashOutput", True))
+                    show_bash = bool(self.session.sidebar_value("bashOutput", True))
                 else:
                     show_bash = bool(getattr(self.session.settings_manager, "get_bash_show_output", lambda: True)())
                 if not show_bash:
@@ -3830,6 +3924,583 @@ if TEXTUAL_AVAILABLE:
                     pass
                 self._off_monitor_listener = None
 
+
+        def _journal_should_use(self) -> bool:
+            return (
+                self._journal_enabled_flag
+                and not self._journal_failed
+                and isinstance(self.session, TuiSessionView)
+            )
+
+        def _journal_page_limit(self) -> int:
+            # Logical rows per page; bounded well below the host DTO budget.
+            return 120
+
+        def _journal_row_text(self, row: dict[str, Any]) -> str:
+            kind = str(row.get("kind") or "status")
+            text = str(row.get("text") or "")
+            if kind == "thinking":
+                return _THINKING_TEXT_MARK + text
+            if kind == "user":
+                return "You: " + text
+            if kind == "assistant":
+                return text
+            if kind == "tool":
+                return text
+            return text
+
+        def _journal_apply_rows(
+            self,
+            rows: list[dict[str, Any]],
+            *,
+            mode: str,
+        ) -> None:
+            """Replace or extend the transcript window from journal rows."""
+            previous_line_ids = {
+                str(row.get("id") or ""): line_id
+                for row, line_id in zip(self._journal_window_rows, self._stream_line_ids)
+            }
+            if mode == "replace":
+                self._journal_window_rows = list(rows)
+            elif mode == "append":
+                self._journal_window_rows.extend(rows)
+            else:
+                self._journal_window_rows = list(rows) + self._journal_window_rows
+            max_rows = max(120, self._journal_page_limit() * 2)
+            if len(self._journal_window_rows) > max_rows:
+                if mode == "append":
+                    self._journal_window_rows = self._journal_window_rows[-max_rows:]
+                    first = self._journal_window_rows[0]
+                    self._journal_prev_cursor = f"{first.get('blockId')}:{first.get('row')}"
+                    self._journal_has_before = True
+                elif mode == "prepend":
+                    self._journal_window_rows = self._journal_window_rows[:max_rows]
+                    last = self._journal_window_rows[-1]
+                    self._journal_next_cursor = f"{last.get('blockId')}:{last.get('row')}"
+                    self._journal_has_after = True
+            lines: list[str] = []
+            ids: list[int] = []
+            new_line_ids: dict[str, int] = {}
+            for row in self._journal_window_rows:
+                row_key = str(row.get("id") or "")
+                line_id = previous_line_ids.get(row_key)
+                if line_id is None:
+                    line_id = self._journal_line_ids.get(row_key)
+                if line_id is None:
+                    self._next_stream_line_id += 1
+                    line_id = self._next_stream_line_id
+                new_line_ids[row_key] = line_id
+                lines.append(self._journal_row_text(row))
+                ids.append(line_id)
+            self._journal_line_ids = new_line_ids
+            self._stream_lines = lines
+            self._stream_line_ids = ids
+            self._stream_line_values = list(lines)
+            # Rebuild per-index link maps from stable per-row tokens. Existing
+            # tokens survive unchanged rows so actions stay valid during
+            # streaming tail replaces.
+            self._agent_links_by_line = {}
+            self._evidence_links_by_line = {}
+            self._evidence_tokens_by_line_id = {}
+            epoch = self.session.epoch if isinstance(self.session, TuiSessionView) else 0
+            for index, row in enumerate(self._journal_window_rows):
+                links = row.get("links")
+                if not isinstance(links, list):
+                    continue
+                line_id = ids[index]
+                for link in links:
+                    if not isinstance(link, dict):
+                        continue
+                    action = str(link.get("action") or "")
+                    target = str(link.get("target") or "")
+                    label = str(link.get("label") or "[view]")
+                    if action not in {"open_evidence_link", "open_agent_link"}:
+                        continue
+                    key = (action, target, label)
+                    token = self._journal_token_cache.get(key)
+                    if token is None:
+                        if action == "open_evidence_link":
+                            evidence_id = target.removeprefix("ev:")
+                            if not evidence_id:
+                                continue
+                            self._next_evidence_link_token += 1
+                            token = self._next_evidence_link_token
+                            self._evidence_link_tokens[token] = (
+                                self._monitor_generation, evidence_id, 0, epoch,
+                            )
+                        else:
+                            session_id = target.removeprefix("agent:")
+                            if not session_id:
+                                continue
+                            self._next_agent_link_token += 1
+                            token = self._next_agent_link_token
+                            self._agent_link_tokens[token] = (
+                                self._monitor_generation, session_id, 0, 0,
+                            )
+                            self._agent_link_labels[token] = label
+                        self._journal_token_cache[key] = token
+                    if action == "open_evidence_link":
+                        self._evidence_link_line_ids[token] = line_id
+                        self._evidence_tokens_by_line_id[line_id] = (
+                            *self._evidence_tokens_by_line_id.get(line_id, ()), token
+                        )
+                        self._evidence_links_by_line[index] = (
+                            *self._evidence_links_by_line.get(index, ()), token
+                        )
+                    else:
+                        self._agent_links_by_line[index] = (
+                            *self._agent_links_by_line.get(index, ()), token
+                        )
+            active_line_ids = set(ids)
+            active_agent_tokens = {
+                token for tokens in self._agent_links_by_line.values() for token in tokens
+            }
+            active_evidence_tokens = {
+                token for tokens in self._evidence_tokens_by_line_id.values() for token in tokens
+            }
+            self._agent_link_tokens = {
+                token: data for token, data in self._agent_link_tokens.items() if token in active_agent_tokens
+            }
+            self._evidence_link_tokens = {
+                token: data for token, data in self._evidence_link_tokens.items() if token in active_evidence_tokens
+            }
+            self._evidence_link_line_ids = {
+                token: line_id for token, line_id in self._evidence_link_line_ids.items()
+                if token in active_evidence_tokens
+            }
+            active_link_keys = {
+                (str(link.get("action") or ""), str(link.get("target") or ""), str(link.get("label") or "[view]"))
+                for row in self._journal_window_rows
+                for link in (row.get("links") or [])
+                if isinstance(link, dict)
+            }
+            self._journal_token_cache = {
+                key: token for key, token in self._journal_token_cache.items() if key in active_link_keys
+            }
+            self._stream_content_cache = {
+                key: content
+                for key, content in self._stream_content_cache.items()
+                if key[0] in active_line_ids
+            }
+            self._rendered_stream_lines = ()
+            self._schedule_stream_render()
+
+        def _journal_apply_incremental(self, rows: list[dict[str, Any]]) -> None:
+            """Merge cursor-inclusive tail rows into the follow-pinned window."""
+            if not rows:
+                return
+            existing = list(self._journal_window_rows)
+            first_id = str(rows[0].get("id") or "")
+            if existing and str(existing[-1].get("id") or "") == first_id:
+                existing = existing[:-1]
+            # Keep bounded history by dropping the oldest rows before append.
+            max_rows = max(120, self._journal_page_limit() * 2)
+            room = max_rows - len(rows)
+            if room < 0:
+                existing = []
+            elif len(existing) > room:
+                existing = existing[-room:]
+                if existing:
+                    first = existing[0]
+                    self._journal_prev_cursor = f"{first.get('blockId')}:{first.get('row')}"
+                    self._journal_has_before = True
+            self._journal_window_rows = existing
+            self._journal_apply_rows(rows, mode="append")
+
+        def _journal_invalidate_link_tokens(self) -> None:
+            self._journal_token_cache = {}
+
+        def _journal_links_reset(self) -> None:
+            self._agent_links_by_line = {}
+            self._evidence_links_by_line = {}
+            self._agent_link_tokens = {}
+            self._evidence_link_tokens = {}
+            self._evidence_link_line_ids = {}
+            self._evidence_tokens_by_line_id = {}
+
+        def _journal_register_links(self, index: int, row: dict[str, Any]) -> None:
+            links = row.get("links")
+            if not isinstance(links, list):
+                return
+            if index >= len(self._stream_line_ids):
+                return
+            line_id = self._stream_line_ids[index]
+            epoch = self.session.epoch if isinstance(self.session, TuiSessionView) else 0
+            for link in links:
+                if not isinstance(link, dict):
+                    continue
+                action = str(link.get("action") or "")
+                target = str(link.get("target") or "")
+                label = str(link.get("label") or "[view]")
+                if action == "open_evidence_link":
+                    evidence_id = target.removeprefix("ev:")
+                    if not evidence_id:
+                        continue
+                    self._next_evidence_link_token += 1
+                    token = self._next_evidence_link_token
+                    self._evidence_link_tokens[token] = (
+                        self._monitor_generation, evidence_id, 0, epoch,
+                    )
+                    self._evidence_link_line_ids[token] = line_id
+                    self._evidence_tokens_by_line_id[line_id] = (
+                        *self._evidence_tokens_by_line_id.get(line_id, ()), token
+                    )
+                    self._evidence_links_by_line[index] = (
+                        *self._evidence_links_by_line.get(index, ()), token
+                    )
+                elif action == "open_agent_link":
+                    session_id = target.removeprefix("agent:")
+                    if not session_id:
+                        continue
+                    self._next_agent_link_token += 1
+                    token = self._next_agent_link_token
+                    self._agent_link_tokens[token] = (
+                        self._monitor_generation, session_id, index, 0,
+                    )
+                    self._agent_link_labels[token] = label
+                    self._agent_links_by_line[index] = (
+                        *self._agent_links_by_line.get(index, ()), token
+                    )
+
+        def _journal_rebuild_lines(self) -> None:
+            lines: list[str] = []
+            ids: list[int] = []
+            for row in self._journal_window_rows:
+                row_key = str(row.get("id") or "")
+                line_id = self._journal_line_ids.get(row_key)
+                if line_id is None:
+                    self._next_stream_line_id += 1
+                    line_id = self._next_stream_line_id
+                    self._journal_line_ids[row_key] = line_id
+                ids.append(line_id)
+                lines.append(self._journal_row_text(row))
+            self._stream_lines = lines
+            self._stream_line_ids = ids
+            self._stream_line_values = list(lines)
+
+        async def _journal_start(self) -> None:
+            if not self._journal_should_use() or self._journal_started:
+                return
+            self._journal_started = True
+            generation = self._session_listener_generation
+            session = self.session
+            try:
+                width = max(1, min(512, int(self._main_width())))
+                page = await session.transcript_page("tail", None, self._journal_page_limit(), width)
+            except Exception:
+                # The runtime host/facade does not support journal paging:
+                # fall back to the legacy renderer without disturbing state.
+                self._journal_failed = True
+                self._journal_failed_at = time.monotonic()
+                self._journal_started = False
+                return
+            if (
+                not isinstance(self.session, TuiSessionView)
+                or self.session is not session
+                or generation != self._session_listener_generation
+                or page.get("epoch") != self.session.epoch
+            ):
+                self._journal_started = False
+                return
+            self._journal_active = True
+            self._journal_apply_page(page, mode="replace")
+            self._journal_follow = True
+            self._journal_flush_local()
+
+        def _journal_apply_page(self, page: dict[str, Any], *, mode: str) -> None:
+            rows = page.get("rows")
+            if not isinstance(rows, list):
+                rows = []
+            self._journal_revision = int(page.get("revision", 0) or 0)
+            self._journal_has_before = bool(page.get("hasMoreBefore"))
+            self._journal_has_after = bool(page.get("hasMoreAfter"))
+            if mode == "replace":
+                self._journal_prev_cursor = page.get("prevCursor")
+                self._journal_next_cursor = page.get("nextCursor")
+            elif mode == "prepend":
+                if page.get("prevCursor") is not None:
+                    self._journal_prev_cursor = page.get("prevCursor")
+                if self._journal_next_cursor is None:
+                    self._journal_next_cursor = page.get("nextCursor")
+            else:
+                if page.get("nextCursor") is not None:
+                    self._journal_next_cursor = page.get("nextCursor")
+                if self._journal_prev_cursor is None:
+                    self._journal_prev_cursor = page.get("prevCursor")
+            self._journal_apply_rows(rows, mode=mode)
+
+        def _journal_follow_active(self) -> bool:
+            return bool(self._journal_active and self._journal_follow and not self._journal_has_after)
+
+        def _journal_schedule_tail(self) -> None:
+            if not self._journal_active:
+                self._journal_tail_pending = True
+                return
+            if self._journal_loading:
+                self._journal_tail_pending = True
+                return
+            if not self._journal_follow_active():
+                return
+            if self._journal_failure_count:
+                # Bounded exponential backoff after failed fetches.
+                delay = min(5.0, 0.25 * (2 ** min(5, self._journal_failure_count - 1)))
+                if time.monotonic() - self._journal_failed_at < delay:
+                    return
+            self._journal_loading = True
+            generation = self._journal_generation
+            session = self.session
+
+            async def load() -> None:
+                try:
+                    if not isinstance(session, TuiSessionView):
+                        return
+                    width = max(1, min(512, int(self._main_width())))
+                    cursor = self._journal_window_rows[-1].get("id") if self._journal_window_rows else None
+                    cursor = str(cursor).replace("b", "", 1) if cursor else None
+                    if cursor:
+                        block_part, _, row_part = cursor.partition(":")
+                        try:
+                            if int(block_part) <= 0 or int(row_part) < 0:
+                                cursor = None
+                        except ValueError:
+                            cursor = None
+                    page = await session.transcript_page(
+                        "tail", cursor, self._journal_page_limit(), width
+                    )
+                    if (
+                        generation != self._journal_generation
+                        or self.session is not session
+                        or page.get("epoch") != session.epoch
+                    ):
+                        return
+                    self._journal_failure_count = 0
+                    if int(page.get("revision", 0) or 0) == self._journal_revision:
+                        return
+                    rows = page.get("rows")
+                    if not rows:
+                        self._journal_revision = int(page.get("revision", 0) or 0)
+                        return
+                    if cursor is not None and self._journal_at_bottom():
+                        # Incremental tail: the cursor row itself may have
+                        # grown, so replace it and append only newer rows.
+                        self._journal_apply_incremental(rows)
+                    else:
+                        self._journal_apply_page(page, mode="replace")
+                except Exception:
+                    self._journal_failure_count += 1
+                    self._journal_failed_at = time.monotonic()
+                    if self._journal_failure_count >= 3:
+                        self._journal_failed = True
+                        self._journal_active = False
+                finally:
+                    self._journal_loading = False
+                    if self._journal_tail_pending:
+                        self._journal_tail_pending = False
+                        self._journal_schedule_tail()
+                    self._journal_flush_local()
+
+            asyncio.create_task(load())
+
+        def _journal_at_top(self) -> bool:
+            try:
+                container = self.query_one("#stream_container", VerticalScroll)
+            except Exception:
+                return False
+            return container.scroll_y <= _STREAM_TOP_EDGE_TOLERANCE
+
+        def _journal_at_bottom(self) -> bool:
+            try:
+                container = self.query_one("#stream_container", VerticalScroll)
+            except Exception:
+                return False
+            return container.max_scroll_y <= 0 or (
+                container.scroll_y >= container.max_scroll_y - _STREAM_FOLLOW_TOLERANCE
+            )
+
+        def _journal_request_before(self) -> None:
+            if not self._journal_active or self._journal_loading or not self._journal_has_before:
+                return
+            if not self._journal_at_top():
+                return
+            if not self._journal_prev_cursor:
+                return
+            self._journal_loading = True
+            generation = self._journal_generation
+            session = self.session
+
+            async def load() -> None:
+                try:
+                    if not isinstance(session, TuiSessionView):
+                        return
+                    width = max(1, min(512, int(self._main_width())))
+                    page = await session.transcript_page(
+                        "before", self._journal_prev_cursor, self._journal_page_limit(), width
+                    )
+                    if (
+                        generation != self._journal_generation
+                        or self.session is not session
+                        or page.get("epoch") != session.epoch
+                    ):
+                        return
+                    try:
+                        stream_widget = self.query_one("#stream", TranscriptWidget)
+                        container = self.query_one("#stream_container", VerticalScroll)
+                        anchor = self._capture_stream_anchor(stream_widget, container)
+                        previous_scroll_y = container.scroll_y
+                        previous_max_scroll_y = container.max_scroll_y
+                        previous_target = container.scroll_target_y
+                    except Exception:
+                        anchor = None
+                        previous_scroll_y = 0.0
+                        previous_max_scroll_y = 0.0
+                        previous_target = 0.0
+                    self._journal_apply_page(page, mode="prepend")
+                    # Keep the reader in place while old rows are added above.
+                    try:
+                        self._queue_stream_viewport_reconcile(
+                            self.query_one("#stream_container", VerticalScroll),
+                            follow=False,
+                            previous_scroll_y=previous_scroll_y,
+                            previous_max_scroll_y=previous_max_scroll_y,
+                            previous_scroll_target_y=previous_target,
+                            anchor=anchor,
+                            front_trim_count=0,
+                        )
+                    except Exception:
+                        pass
+                except Exception:
+                    self._journal_failure_count += 1
+                    self._journal_failed_at = time.monotonic()
+                finally:
+                    self._journal_loading = False
+                    if self._journal_tail_pending:
+                        self._journal_tail_pending = False
+                        self._journal_schedule_tail()
+
+            asyncio.create_task(load())
+
+        def _journal_request_after(self) -> None:
+            if not self._journal_active or self._journal_loading or not self._journal_has_after:
+                return
+            if not self._journal_at_bottom():
+                return
+            if not self._journal_next_cursor:
+                return
+            self._journal_loading = True
+            generation = self._journal_generation
+            session = self.session
+
+            async def load() -> None:
+                try:
+                    if not isinstance(session, TuiSessionView):
+                        return
+                    width = max(1, min(512, int(self._main_width())))
+                    page = await session.transcript_page(
+                        "after", self._journal_next_cursor, self._journal_page_limit(), width
+                    )
+                    if (
+                        generation != self._journal_generation
+                        or self.session is not session
+                        or page.get("epoch") != session.epoch
+                    ):
+                        return
+                    self._journal_apply_page(page, mode="append")
+                    if not self._journal_has_after:
+                        self._journal_follow = True
+                        self._journal_schedule_tail()
+                except Exception:
+                    self._journal_failure_count += 1
+                    self._journal_failed_at = time.monotonic()
+                finally:
+                    self._journal_loading = False
+
+            asyncio.create_task(load())
+
+        def _journal_clear_host(self) -> None:
+            if not isinstance(self.session, TuiSessionView):
+                return
+            self._journal_generation += 1
+            session = self.session
+            generation = self._session_listener_generation
+
+            async def clear() -> None:
+                try:
+                    await session.transcript_clear()
+                except Exception:
+                    return
+                if self.session is not session or generation != self._session_listener_generation:
+                    return
+                self._journal_revision = -1
+                self._journal_schedule_tail()
+
+            asyncio.create_task(clear())
+
+        def _journal_queue_local(self, kind: str, text: str, links: list[dict[str, Any]] | None = None) -> bool:
+            if not self._journal_should_use():
+                return False
+            if len(self._journal_local_pending) >= 200:
+                self._journal_local_pending = self._journal_local_pending[-150:]
+            self._journal_local_pending.append((kind, text, links))
+            self._journal_flush_local()
+            return True
+
+        def _journal_flush_local(self) -> None:
+            if (
+                not self._journal_active
+                or self._journal_local_sending
+                or not self._journal_local_pending
+                or not isinstance(self.session, TuiSessionView)
+            ):
+                return
+            self._journal_local_sending = True
+            session = self.session
+            generation = self._session_listener_generation
+
+            async def flush() -> None:
+                try:
+                    while self._journal_local_pending:
+                        if self.session is not session or generation != self._session_listener_generation:
+                            return
+                        kind, text, links = self._journal_local_pending[0]
+                        try:
+                            await session.transcript_local(kind, text, links)
+                        except Exception:
+                            self._journal_local_pending.clear()
+                            return
+                        self._journal_local_pending.pop(0)
+                        self._journal_tail_pending = True
+                finally:
+                    self._journal_local_sending = False
+                    if self._journal_local_pending and self._journal_active:
+                        self._journal_flush_local()
+                    elif self._journal_tail_pending:
+                        self._journal_tail_pending = False
+                        self._journal_schedule_tail()
+
+            asyncio.create_task(flush())
+
+        def _set_follow_anchor(self, container: Any, follow: bool) -> None:
+            """Use Textual's native anchor only while content actually overflows.
+
+            Textual's compositor pins an anchored container to
+            ``virtual_size.height - container_height`` even when the content is
+            shorter than the viewport, producing a negative scroll offset and
+            shifting/clipping the transcript. Anchoring exclusively under real
+            overflow keeps tail-follow during streaming without that regression.
+            """
+            try:
+                if (
+                    follow
+                    and container.max_scroll_y > 0
+                    and container.virtual_size.height > container.scrollable_content_region.height
+                ):
+                    container.anchor(True)
+                else:
+                    container._anchor_released = True
+                    container.anchor(False)
+            except Exception:
+                pass
+
         def _schedule_stream_render(self) -> None:
             """Paint transcript mutations no more than once per mounted frame.
 
@@ -3937,7 +4608,8 @@ if TEXTUAL_AVAILABLE:
                     self._schedule_stream_render()
                 return
             _render_started_ns = time.monotonic_ns()
-            self._materialize_assistant_live_lines()
+            if not self._journal_active:
+                self._materialize_assistant_live_lines()
             # A stream update can be requested by several lifecycle paths in a
             # frame. Rebuilding identical Rich Text is pure wasted work and can
             # invalidate a mouse selection while output is still streaming.
@@ -4003,8 +4675,10 @@ if TEXTUAL_AVAILABLE:
             # additional output. Its old max_scroll_y is no longer the tail
             # once content grows, so sampling only the current position would
             # accidentally lose follow before the one deferred callback runs.
-            follow_stream = sampled_follow_stream or bool(
-                self._deferred_stream_viewport and self._deferred_stream_viewport.get("follow")
+            follow_stream = (
+                sampled_follow_stream
+                or self._journal_follow_active()
+                or bool(self._deferred_stream_viewport and self._deferred_stream_viewport.get("follow"))
             )
             # Numeric scroll position remains correct for ordinary appends. A
             # visual anchor is needed only when retained history was dropped
@@ -4077,17 +4751,34 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
             self._note_transcript_reflow_outcome(stream_widget)
+            # Native anchoring keeps the compositor pinned to the tail on the
+            # layout pass that follows; the guard falls back to the deferred
+            # reconcile when layout has not published overflow yet.
+            self._set_follow_anchor(stream_container, follow_stream)
             try:
-                self._queue_stream_viewport_reconcile(
-                    stream_container,
-                    follow=follow_stream,
-                    previous_scroll_y=previous_scroll_y,
-                    previous_max_scroll_y=previous_max_scroll_y,
-                    previous_scroll_target_y=previous_scroll_target_y,
-                    anchor=anchor,
-                    front_trim_count=front_trim_count,
-                )
-                self._stream_front_trim_pending = 0
+                if self._journal_active:
+                    if self._journal_follow and not self._deferred_stream_viewport:
+                        self._queue_stream_viewport_reconcile(
+                            stream_container,
+                            follow=True,
+                            previous_scroll_y=previous_scroll_y,
+                            previous_max_scroll_y=previous_max_scroll_y,
+                            previous_scroll_target_y=previous_scroll_target_y,
+                            anchor=None,
+                            front_trim_count=0,
+                        )
+                    self._stream_front_trim_pending = 0
+                else:
+                    self._queue_stream_viewport_reconcile(
+                        stream_container,
+                        follow=follow_stream,
+                        previous_scroll_y=previous_scroll_y,
+                        previous_max_scroll_y=previous_max_scroll_y,
+                        previous_scroll_target_y=previous_scroll_target_y,
+                        anchor=anchor,
+                        front_trim_count=front_trim_count,
+                    )
+                    self._stream_front_trim_pending = 0
             except Exception:
                 pass
             try:
@@ -4124,6 +4815,21 @@ if TEXTUAL_AVAILABLE:
         def _check_resize(self) -> None:
             """Reflow after Textual has delivered its resize to the active screen."""
             super()._check_resize()
+            try:
+                self._set_follow_anchor(self.query_one("#stream_container", VerticalScroll), False)
+            except Exception:
+                pass
+            if self._journal_active:
+                self._selection_copy_generation += 1
+                try:
+                    stream_widget = self.query_one("#stream", TranscriptWidget)
+                except Exception:
+                    stream_widget = None
+                if stream_widget is not None:
+                    stream_widget.invalidate_wrap()
+                    self._note_transcript_reflow_outcome(stream_widget)
+                self.call_after_refresh(self._render_stream)
+                return
             # Physical selection coordinates name wrapped rows. A pending copy
             # must not reinterpret them after a terminal resize.
             self._selection_copy_generation += 1
@@ -4405,6 +5111,7 @@ if TEXTUAL_AVAILABLE:
             self._stream_lines[0:0] = new_lines
             self._stream_line_ids[0:0] = new_ids
             self._stream_line_values[0:0] = new_values
+            self._stream_history_protected += shift
             # Rebase every absolute index that names a line in the old window.
             def rebase(index: int) -> int:
                 return index + shift if index >= 0 else index
@@ -4500,18 +5207,33 @@ if TEXTUAL_AVAILABLE:
         def _replace_stream_slice(self, start: int, end: int, values: list[str]) -> None:
             """Apply a normal presentation splice while preserving retained IDs.
 
-            This is the only mutation primitive for replace/delete paths that
-            can sit before an evidence line.  It prevents a live assistant or
-            tool-body resize from rebinding a later, repeated result heading.
+            Unchanged leading lines keep their existing stable line IDs (and
+            therefore their wrapped rows), so a live block that grows by one
+            line does not invalidate every line before it.  This is the only
+            mutation primitive for replace/delete paths that can sit before an
+            evidence line; it prevents a live assistant or tool-body resize
+            from rebinding a later, repeated result heading.
             """
+            if self._journal_active:
+                return
             self._sync_stream_line_ids()
             start = max(0, min(start, len(self._stream_lines)))
             end = max(start, min(end, len(self._stream_lines)))
-            removed_ids = set(self._stream_line_ids[start:end])
-            replacement_ids: list[int] = []
-            for _value in values:
+            previous = self._stream_lines[start:end]
+            previous_ids = self._stream_line_ids[start:end]
+            prefix = 0
+            limit = min(len(previous), len(values))
+            while prefix < limit and previous[prefix] == values[prefix]:
+                prefix += 1
+            # Drop only the changed suffix of the replaced range; reuse the
+            # stable IDs of unchanged leading lines.
+            removed_ids = set(previous_ids[prefix:])
+            replacement_ids = list(previous_ids[:prefix])
+            for _value in values[prefix:]:
                 self._next_stream_line_id += 1
                 replacement_ids.append(self._next_stream_line_id)
+            # ``values`` may alias the removed slice's strings; copy first.
+            values = list(values)
             delta = len(values) - (end - start)
             self._stream_lines[start:end] = values
             self._stream_line_ids[start:end] = replacement_ids
@@ -4525,30 +5247,33 @@ if TEXTUAL_AVAILABLE:
                         self._evidence_link_tokens.pop(token, None)
                         self._evidence_link_line_ids.pop(token, None)
 
-            def rebase(index: int) -> int | None:
-                if start <= index < end:
-                    return None
-                return index + delta if index >= end else index
+            if delta:
+                def rebase(index: int) -> int | None:
+                    if start <= index < end:
+                        return None
+                    return index + delta if index >= end else index
 
-            self._agent_links_by_line = {
-                rebased: tokens for line, tokens in self._agent_links_by_line.items()
-                if (rebased := rebase(line)) is not None
-            }
-            self._evidence_links_by_line = {
-                rebased: tokens for line, tokens in self._evidence_links_by_line.items()
-                if (rebased := rebase(line)) is not None
-            }
-            self._agent_link_tokens = {
-                token: (generation, session_id, rebased, call_id)
-                for token, (generation, session_id, line, call_id) in self._agent_link_tokens.items()
-                if (rebased := rebase(line)) is not None
-            }
+                self._agent_links_by_line = {
+                    rebased: tokens for line, tokens in self._agent_links_by_line.items()
+                    if (rebased := rebase(line)) is not None
+                }
+                self._evidence_links_by_line = {
+                    rebased: tokens for line, tokens in self._evidence_links_by_line.items()
+                    if (rebased := rebase(line)) is not None
+                }
+                self._agent_link_tokens = {
+                    token: (generation, session_id, rebased, call_id)
+                    for token, (generation, session_id, line, call_id) in self._agent_link_tokens.items()
+                    if (rebased := rebase(line)) is not None
+                }
 
         def _append_stream_lines(self, values: list[str]) -> None:
             self._replace_stream_slice(len(self._stream_lines), len(self._stream_lines), values)
 
         def _set_stream_line(self, index: int, value: str) -> None:
             """Replace text in an existing logical block without changing ID."""
+            if self._journal_active:
+                return
             self._sync_stream_line_ids()
             if not 0 <= index < len(self._stream_lines):
                 return
@@ -4700,6 +5425,7 @@ if TEXTUAL_AVAILABLE:
                     ):
                         return
                     container.scroll_end(animate=False, immediate=True)
+                    self._set_follow_anchor(container, True)
                     # Rebase the retained intent onto the tail we just reached.
                     # Keeping the original sample would make the next settling
                     # pass compare against a stale position: our own scroll_end
@@ -4777,12 +5503,30 @@ if TEXTUAL_AVAILABLE:
             """Invalidate a queued viewport restore after reader wheel input."""
             if getattr(event, "control", None) is self.query_one("#stream_container", VerticalScroll):
                 self._stream_user_scroll_generation += 1
-                self._maybe_request_older_history()
+                try:
+                    self._set_follow_anchor(event.control, False)
+                except Exception:
+                    pass
+                if self._journal_active:
+                    self._journal_follow = False
+                    self._journal_request_before()
+                else:
+                    self._maybe_request_older_history()
 
         def on_mouse_scroll_down(self, event: Any) -> None:
             """Invalidate a queued viewport restore after reader wheel input."""
             if getattr(event, "control", None) is self.query_one("#stream_container", VerticalScroll):
                 self._stream_user_scroll_generation += 1
+                if self._journal_active:
+                    self._journal_request_after()
+                    if self._journal_at_bottom() and not self._journal_has_after:
+                        self._journal_follow = True
+                        self._journal_schedule_tail()
+                if self._journal_at_bottom():
+                    try:
+                        self._set_follow_anchor(event.control, True)
+                    except Exception:
+                        pass
 
         def _refresh_logo(self) -> None:
             """Render startup artwork separately from the selectable transcript."""
@@ -5089,6 +5833,8 @@ if TEXTUAL_AVAILABLE:
                         changed = self._apply_thinking_delta(delta) or changed
                 delta_events.clear()
                 if changed:
+                    if self._journal_active:
+                        self._journal_schedule_tail()
                     self._schedule_stream_render()
 
             deadline = time.monotonic() + _UI_DRAIN_MAX_SECONDS
@@ -5125,6 +5871,8 @@ if TEXTUAL_AVAILABLE:
                             )
                         else:
                             changed = self._apply_thinking_delta(str(event.get("delta", "")))
+                        if self._journal_active and changed:
+                            self._journal_schedule_tail()
                         if changed:
                             self._schedule_stream_render()
                         if processed >= _UI_DRAIN_MAX_ITEMS:
@@ -5165,7 +5913,8 @@ if TEXTUAL_AVAILABLE:
             # durable history owns the complete response. Do not retain a
             # second unbounded cumulative copy in the UI.
             self._assistant_stream = _truncate_display_bytes(self._assistant_stream + delta)
-            self._append_assistant_delta(delta)
+            if not self._journal_active:
+                self._append_assistant_delta(delta)
             try:
                 self._diagnostics.note_token()
             except Exception:
@@ -5176,15 +5925,42 @@ if TEXTUAL_AVAILABLE:
             """Append one coalesced thinking run without rendering it yet."""
             if not delta or (not delta.strip() and not self._thinking_label_shown):
                 return False
+            if self._journal_active:
+                # The runtime host journals thinking deltas; local legacy
+                # formatting is suppressed in journal mode.
+                return True
             started_segment = not self._thinking_label_shown
             if started_segment:
                 self._append_stream_lines(["Thinking:"])
                 self._thinking_label_idx = len(self._stream_lines) - 1
                 self._thinking_label_shown = True
                 self._thinking_buffer = ""
+                self._thinking_buffer_bytes = 0
                 self._thinking_line_idx = None
-            self._thinking_buffer = _truncate_display_bytes(self._thinking_buffer + sanitize_display_text(delta))
-            line_text = f"{_THINKING_TEXT_MARK}{self._thinking_buffer}"
+            # Sanitize only the new delta and keep byte accounting incremental;
+            # rescanning/truncating the entire accumulated buffer on every delta
+            # made long reasoning streams O(n^2) on the UI loop.
+            clean_delta = sanitize_display_text(delta)
+            encoded_delta = clean_delta.encode("utf-8")
+            budget = MAX_SOURCE_DISPLAY_BYTES
+            if not hasattr(self, "_thinking_buffer_bytes"):
+                self._thinking_buffer_bytes = len(self._thinking_buffer.encode("utf-8"))
+            if self._thinking_buffer_bytes + len(encoded_delta) <= budget:
+                self._thinking_buffer += clean_delta
+                self._thinking_buffer_bytes += len(encoded_delta)
+            elif not self._thinking_buffer.endswith(_DISPLAY_TRUNCATED_MARKER):
+                marker = "\n" + _DISPLAY_TRUNCATED_MARKER
+                room = max(0, budget - len(marker.encode("utf-8")) - self._thinking_buffer_bytes)
+                self._thinking_buffer += encoded_delta[:room].decode("utf-8", "ignore") + marker
+                self._thinking_buffer_bytes = len(self._thinking_buffer.encode("utf-8"))
+            display_buffer = self._thinking_buffer
+            if self._thinking_buffer_bytes > _MAX_LIVE_THINKING_RENDER_BYTES:
+                # Present a bounded tail window of an oversized single line so
+                # the widget never re-wraps tens of kilobytes per frame.
+                tail_budget = _MAX_LIVE_THINKING_RENDER_BYTES - 64
+                tail = self._thinking_buffer.encode("utf-8")[-tail_budget:].decode("utf-8", "ignore")
+                display_buffer = "[earlier thinking truncated in viewport]\n" + tail
+            line_text = f"{_THINKING_TEXT_MARK}{display_buffer}"
             if (
                 self._thinking_line_idx is not None
                 and 0 <= self._thinking_line_idx < len(self._stream_lines)
@@ -5222,7 +5998,7 @@ if TEXTUAL_AVAILABLE:
         def _is_compacting_or_pending(self) -> bool:
             """True while a compaction is actually running (phase status valid)."""
             if isinstance(self.session, TuiSessionView):
-                return bool(self.session.snapshot["sidebar"].get("compacting", False))
+                return bool(self.session.sidebar_value("compacting", False))
             return bool(getattr(self.session, "is_compacting", False))
 
         def _render_compaction_phase(self) -> None:
@@ -5286,6 +6062,7 @@ if TEXTUAL_AVAILABLE:
                     self._set_stream_line(label_idx, "Thinking:")
             self._thinking_label_shown = False
             self._thinking_buffer = ""
+            self._thinking_buffer_bytes = 0
             self._thinking_line_idx = None
             self._thinking_label_idx = None
 
@@ -5335,11 +6112,20 @@ if TEXTUAL_AVAILABLE:
             # Store one logical display line per entry. In particular, a large
             # tool/error payload with embedded newlines must not bypass the
             # viewport cap merely because it arrived through _write.
+            if self._journal_active:
+                self._journal_queue_local("status", text)
+                return
             self._append_stream_lines(_truncate_display_bytes(text).splitlines() or [""])
             self._trim_stream(render=render)
 
         def _write_evidence_link(self, evidence_id: str, *, unavailable: bool = False) -> None:
             """Create an app-owned evidence link; transcript text is never parsed."""
+            if self._journal_active:
+                # The runtime host attaches evidence links to journal tool
+                # blocks; only the unavailable notice needs a local row.
+                if unavailable or not evidence_id:
+                    self._journal_queue_local("status", "Full result unavailable.")
+                return
             if unavailable or not evidence_id:
                 self._write("Full result unavailable.", "warn")
                 return
@@ -5363,6 +6149,8 @@ if TEXTUAL_AVAILABLE:
 
         def _write_subagent_entry(self, session_id: str, task: Any) -> None:  # noqa: ARG002
             """Attach a child to its active spawn status heading, never task text."""
+            if self._journal_active:
+                return
             active = self._active_tool_block
             call_id = self._active_tool_call_id
             if not session_id or active is None or active[0] != "spawn_subagent" or call_id is None:
@@ -5484,7 +6272,7 @@ if TEXTUAL_AVAILABLE:
             the default and the fallback for direct/legacy sessions.
             """
             if isinstance(self.session, TuiSessionView):
-                value = self.session.snapshot["sidebar"].get("transcriptBufferLines", MAX_RENDERED_LINES)
+                value = self.session.sidebar_value("transcriptBufferLines", MAX_RENDERED_LINES)
             else:
                 value = getattr(
                     self.session.settings_manager, "get_tui_transcript_buffer_lines", lambda: MAX_RENDERED_LINES
@@ -5495,6 +6283,8 @@ if TEXTUAL_AVAILABLE:
             """Trim *_stream_lines* to the configured logical-line budget. Returns the number of
             lines dropped from the front (0 if no trim happened) so callers
             can rebase any absolute indexes they hold."""
+            if self._journal_active:
+                return 0
             self._sync_stream_line_ids()
             before = len(self._stream_lines)
             # Enforce byte and estimated wrapped-row budgets before Content is
@@ -5503,8 +6293,11 @@ if TEXTUAL_AVAILABLE:
             width = max(10, self._main_width() - 2)
             per_line_limit = min(MAX_RENDERED_BYTES, width * MAX_RENDERED_ROWS)
             changed_line_ids: set[int] = set()
+            line_metrics: list[tuple[int, int]] = []
             for index, line in enumerate(self._stream_lines):
-                if len(line.encode("utf-8")) > per_line_limit or cell_len(line) > width * MAX_RENDERED_ROWS:
+                byte_count = len(line.encode("utf-8")) + 1
+                rows = max(1, math.ceil(max(1, cell_len(line)) / width))
+                if byte_count - 1 > per_line_limit or rows > MAX_RENDERED_ROWS:
                     truncated = _truncate_display_bytes(line, per_line_limit)
                     if truncated != line:
                         self._stream_lines[index] = truncated
@@ -5515,6 +6308,9 @@ if TEXTUAL_AVAILABLE:
                             self._stream_line_values[index] = truncated
                         if index < len(self._stream_line_ids):
                             changed_line_ids.add(self._stream_line_ids[index])
+                        byte_count = len(truncated.encode("utf-8")) + 1
+                        rows = max(1, math.ceil(max(1, cell_len(truncated)) / width))
+                line_metrics.append((byte_count, rows))
             if changed_line_ids and self._stream_content_cache:
                 self._stream_content_cache = {
                     key: content
@@ -5524,9 +6320,7 @@ if TEXTUAL_AVAILABLE:
             used_bytes = used_rows = 0
             start = len(self._stream_lines)
             for index in range(len(self._stream_lines) - 1, -1, -1):
-                line = self._stream_lines[index]
-                byte_count = len(line.encode("utf-8")) + 1
-                rows = max(1, math.ceil(max(1, cell_len(line)) / width))
+                byte_count, rows = line_metrics[index]
                 if start < len(self._stream_lines) and (
                     used_bytes + byte_count > MAX_RENDERED_BYTES or used_rows + rows > MAX_RENDERED_ROWS
                 ):
@@ -5534,7 +6328,13 @@ if TEXTUAL_AVAILABLE:
                 used_bytes += byte_count
                 used_rows += rows
                 start = index
-            desired_start = max(len(self._stream_lines) - self._transcript_buffer_lines(), start)
+            # Lines the reader explicitly fetched from older durable history
+            # are kept above the active window; the line budget applies to the
+            # active window plus that protected history, while the byte/row
+            # caps still bound the whole buffer.
+            base_budget = self._transcript_buffer_lines()
+            line_budget = base_budget + min(self._stream_history_protected, base_budget)
+            desired_start = max(len(self._stream_lines) - line_budget, start)
             # Never trim into the currently streaming assistant block merely
             # because it exceeds the viewport budget: keep its tail live and
             # let the window grow by that bounded block.  The complete text
@@ -5544,11 +6344,10 @@ if TEXTUAL_AVAILABLE:
                 desired_start = live_start
             if desired_start:
                 dropped = desired_start
-                dropped_rows = sum(
-                    max(1, math.ceil(max(1, cell_len(line)) / width))
-                    for line in self._stream_lines[:desired_start]
-                )
+                dropped_rows = sum(rows for _bytes, rows in line_metrics[:desired_start])
                 self._stream_lines = self._stream_lines[desired_start:]
+                if self._stream_history_protected:
+                    self._stream_history_protected = max(0, self._stream_history_protected - dropped)
                 self._stream_line_ids = self._stream_line_ids[desired_start:]
                 self._stream_line_values = self._stream_line_values[desired_start:]
                 retained_ids = set(self._stream_line_ids)
@@ -5800,6 +6599,12 @@ if TEXTUAL_AVAILABLE:
             self._assistant_has_live_delta = False
 
         def _write_chat_block(self, role: str, text: str) -> None:
+            if self._journal_active:
+                # Host mirrors user prompts and assistant messages into the
+                # journal; avoid duplicating them in the local stream.
+                if role == "custom":
+                    self._journal_queue_local("custom", text)
+                return
             self._remove_thinking_line()
             labels = {"user": "You", "assistant": "Assistant", "custom": "Assistant"}
             rendered_text = text
@@ -5809,6 +6614,10 @@ if TEXTUAL_AVAILABLE:
             self._trim_stream()
 
         def _write_bounded_panel(self, heading: str, text: str) -> tuple[int, int]:
+            if self._journal_active:
+                kind = "tool_result" if heading == "Result:" else "status"
+                self._journal_queue_local(kind, f"{heading}\n{text}")
+                return (0, 0)
             self._remove_thinking_line()
             self._append_stream_lines(["", heading])
             start = len(self._stream_lines)
@@ -5826,9 +6635,15 @@ if TEXTUAL_AVAILABLE:
             return self._write_bounded_panel(heading, text)
 
         def _write_result_block(self, text: str) -> tuple[int, int]:
+            if self._journal_active:
+                self._journal_queue_local("tool_result", text)
+                return (0, 0)
             return self._write_bounded_panel("Result:", text)
 
         def _write_manual_command_block(self, command: str) -> tuple[int, int]:
+            if self._journal_active:
+                self._journal_queue_local("bash", f"/bash {command}")
+                return (0, 0)
             display_lines = self._format_chat_panel("tool", f"/bash {command}", pad_y=0)
             if len(display_lines) > 40:
                 display_lines = ["Command display truncated", *display_lines[:40]]
@@ -5870,6 +6685,12 @@ if TEXTUAL_AVAILABLE:
             stored: bool,
         ) -> None:
             status = "cancelled" if cancelled else "timed out" if timed_out else f"exitCode={exit_code}"
+            if self._journal_active:
+                text = output.rstrip() if output.rstrip() else f"[{status}]"
+                if output.rstrip():
+                    text = f"{text}\n[{status}]"
+                self._journal_queue_local("tool_result", text)
+                return
             self._remove_thinking_line()
             self._append_stream_lines(["", "Result:"])
             if output.rstrip():
@@ -5884,6 +6705,8 @@ if TEXTUAL_AVAILABLE:
 
         def _write_plan_block(self, text: str | None) -> None:
             """Render a standalone plan update without claiming a tool block."""
+            if self._journal_active:
+                return
             if text:
                 self._write_bounded_panel("Plan:", text)
                 return
@@ -5893,7 +6716,7 @@ if TEXTUAL_AVAILABLE:
 
         def _tool_result_preview_lines(self) -> int:
             if isinstance(self.session, TuiSessionView):
-                value = self.session.snapshot["sidebar"].get("toolResultPreviewLines", 100)
+                value = self.session.sidebar_value("toolResultPreviewLines", 100)
             else:
                 value = getattr(self.session.settings_manager, "get_tui_tool_result_preview_lines", lambda: 100)()
             return value if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 1000 else 100
@@ -6149,7 +6972,7 @@ if TEXTUAL_AVAILABLE:
             try:
                 await self.session.command("ui", operation=operation, payload=payload)
                 if operation == "set_theme":
-                    self._apply_theme(str(self.session.snapshot["sidebar"].get("theme", "default")))
+                    self._apply_theme(str(self.session.sidebar_value("theme", "default")))
                 self._refresh_sidebar()
                 return True
             except Exception as exc:
@@ -7536,7 +8359,7 @@ if TEXTUAL_AVAILABLE:
                 return
             if cmd == "/theme":
                 current = (
-                    session.snapshot["sidebar"].get("theme", "default")
+                    session.sidebar_value("theme", "default")
                     if isinstance(session, TuiSessionView)
                     else session.settings_manager.get_theme()
                 )
@@ -8299,7 +9122,7 @@ if TEXTUAL_AVAILABLE:
                 result = await call("execute_bash", command=command)
                 if result is not None:
                     output = (
-                        str(result.get("output") or "") if session.snapshot["sidebar"].get("bashOutput", True) else ""
+                        str(result.get("output") or "") if session.sidebar_value("bashOutput", True) else ""
                     )
                     self._write_manual_result(
                         output,
@@ -9496,13 +10319,13 @@ if TEXTUAL_AVAILABLE:
 
         def _tool_approval_state(self) -> bool:
             if isinstance(self.session, TuiSessionView):
-                sidebar = self.session.snapshot["sidebar"]
+                sidebar = self.session.sidebar
                 return bool(sidebar.get("toolApproval", sidebar.get("cooperation", False)))
             return bool(getattr(self.session, "tool_approval_enabled", False))
 
         def _agent_autonomy_state(self) -> bool:
             if isinstance(self.session, TuiSessionView):
-                return bool(self.session.snapshot["sidebar"].get("agentAutonomous", True))
+                return bool(self.session.sidebar_value("agentAutonomous", True))
             return bool(getattr(self.session, "agent_autonomous", True))
 
         async def _toggle_tool_approval(self) -> None:
@@ -9695,7 +10518,7 @@ if TEXTUAL_AVAILABLE:
                 return
             enabled = True
             if isinstance(self.session, TuiSessionView):
-                enabled = bool(self.session.snapshot["sidebar"].get("subagents", True))
+                enabled = bool(self.session.sidebar_value("subagents", True))
             else:
                 enabled = getattr(getattr(self.session, "settings_manager", None), "get_subagents_enabled", lambda: True)()
             if isinstance(self.session, TuiSessionView):
@@ -9712,7 +10535,7 @@ if TEXTUAL_AVAILABLE:
         async def _toggle_bash_show(self) -> None:
             state = True
             if isinstance(self.session, TuiSessionView):
-                state = bool(self.session.snapshot["sidebar"].get("bashOutput", True))
+                state = bool(self.session.sidebar_value("bashOutput", True))
             else:
                 state = getattr(getattr(self.session, "settings_manager", None), "get_bash_show_output", lambda: True)()
             if isinstance(self.session, TuiSessionView):
@@ -9770,7 +10593,7 @@ if TEXTUAL_AVAILABLE:
             """Ctrl+R: cycle retry mode off → on → unlimited → off."""
             current = "on"
             if isinstance(self.session, TuiSessionView):
-                current = self.session.snapshot["sidebar"].get("retry", "on")
+                current = self.session.sidebar_value("retry", "on")
             else:
                 current = getattr(
                     getattr(self.session, "settings_manager", None),
@@ -9818,9 +10641,31 @@ if TEXTUAL_AVAILABLE:
             self._flush_pending_ui_events()
             self._invalidate_deferred_stream_viewport()
             stream_widget = self.query_one("#stream")
+            try:
+                self._set_follow_anchor(self.query_one("#stream_container", VerticalScroll), False)
+            except Exception:
+                pass
             stream_widget.update("")
+            if self._journal_active:
+                self._journal_window_rows = []
+                self._journal_prev_cursor = None
+                self._journal_next_cursor = None
+                self._journal_has_before = False
+                self._journal_has_after = False
+                self._journal_revision = -1
+                self._journal_line_ids = {}
+                self._journal_link_cache = {}
+                self._journal_token_cache = {}
+                self._journal_local_pending = []
+                self._stream_lines = []
+                self._stream_line_ids = []
+                self._stream_line_values = []
+                self._journal_links_reset()
+                self._rendered_stream_lines = ()
+                self._journal_clear_host()
             self._stream_lines = []
             self._stream_front_trim_pending = 0
+            self._stream_history_protected = 0
             self._clear_agent_link_metadata()
             self._rendered_stream_lines = ()
             with self._pending_ui_events_lock:
@@ -9921,6 +10766,12 @@ if TEXTUAL_AVAILABLE:
 
         def _handle_session_event(self, event: dict[str, Any]) -> None:
             et = event.get("type")
+            if self._journal_active and et in {
+                "message_end", "tool_call_start", "tool_call_end", "turn_end", "agent_end",
+                "compaction_end", "warning", "tui_command_error", "mcp_availability",
+                "subagent_start", "plan_update", "ask_user_answered", "extension_ui_request", "error",
+            }:
+                self._journal_schedule_tail()
             if et == "subagent_monitor_invalidated":
                 with self._monitor_dirty_lock:
                     self._monitor_dirty = True
@@ -10132,13 +10983,14 @@ if TEXTUAL_AVAILABLE:
                     text = f"tool (timeout {int(et_val)}s): {tool_name} {args_text}"
                 else:
                     text = f"tool: {tool_name} {args_text}"
-                if tool_name == "finish":
-                    self._write_lifecycle_separator()
-                start, end = self._write_tool_block(text, tool_name=tool_name)
-                self._active_tool_block = (tool_name, start, end, text)
-                self._next_tool_call_id += 1
-                self._active_tool_call_id = self._next_tool_call_id
-                self._active_subagent_link_tokens = []
+                if not self._journal_active:
+                    if tool_name == "finish":
+                        self._write_lifecycle_separator()
+                    start, end = self._write_tool_block(text, tool_name=tool_name)
+                    self._active_tool_block = (tool_name, start, end, text)
+                    self._next_tool_call_id += 1
+                    self._active_tool_call_id = self._next_tool_call_id
+                    self._active_subagent_link_tokens = []
             elif et == "tool_call_parse_failed":
                 # Do not show model-supplied arguments or raw fragments here:
                 # they can be malformed/untrusted.  The session will make its
@@ -10243,15 +11095,17 @@ if TEXTUAL_AVAILABLE:
                 self._schedule_stream_render()
                 self._schedule_sidebar_refresh()
             elif et == "ask_user_answered":
-                self._write(f"[AskUser] answer: {event.get('answer')}", "info")
+                if not self._journal_active:
+                    self._write(f"[AskUser] answer: {event.get('answer')}", "info")
             elif et == "extension_ui_request":
                 ext = str(event.get("extension") or "unknown")
                 ui_type = str(event.get("uiType") or "widget")
                 title = str(event.get("title") or "")
                 _req_id = str(event.get("id") or "")
                 heading = f"[ExtUI] {ext} ({ui_type})" + (f" - {title}" if title else "")
-                self._write_tool_block(heading)
-                self._write(json.dumps(event.get("payload") or {}, ensure_ascii=False, indent=2), "info")
+                if not self._journal_active:
+                    self._write_tool_block(heading)
+                    self._write(json.dumps(event.get("payload") or {}, ensure_ascii=False, indent=2), "info")
                 self._extension_ui_pending_request = dict(event)
                 try:
                     input_widget = self.query_one("#input", TextArea)
@@ -10274,6 +11128,9 @@ if TEXTUAL_AVAILABLE:
                 ):
                     self._clear_extension_ui_state()
             elif et == "tool_call_end":
+                if self._journal_active:
+                    self._schedule_sidebar_refresh()
+                    return
                 status = "ok" if event.get("ok") else "err"
                 tool_name = str(event.get("tool") or "tool")
                 self._finalize_thinking_block()
@@ -10286,7 +11143,7 @@ if TEXTUAL_AVAILABLE:
                     )
                 show_output = True
                 if isinstance(self.session, TuiSessionView):
-                    show_output = bool(self.session.snapshot["sidebar"].get("bashOutput", True))
+                    show_output = bool(self.session.sidebar_value("bashOutput", True))
                 else:
                     show_output = bool(getattr(self.session.settings_manager, "get_bash_show_output", lambda: True)())
                 if tool_name != "finish" and show_output:

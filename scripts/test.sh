@@ -87,6 +87,7 @@ case "$suite" in
             tests/test_tui_session_browser_runtime.py tests/test_tui_snapshots.py \
             tests/test_tui_spinner_footer.py tests/test_tui_streaming.py \
             tests/test_tui_sustained.py tests/test_tui_transcript.py \
+            tests/test_tui_transcript_journal.py tests/test_tui_long_session.py \
             tests/test_agent_runtime_facade.py "$@"
         ;;
     providers)
@@ -152,7 +153,8 @@ case "$suite" in
             tests/test_checkpoint_lifecycle_blockers.py tests/test_checkpoint_mutation_gate.py \
             tests/test_checkpoint_prompt_lifecycle.py tests/test_checkpoint_runtime_integration.py \
             tests/test_agent_checkpoint_integration.py tests/test_durable_evidence.py \
-            tests/test_handoff.py tests/test_preset_sessions.py tests/test_subagent_history.py "$@"
+            tests/test_handoff.py tests/test_preset_sessions.py tests/test_subagent_history.py \
+            tests/test_transcript_journal.py "$@"
         ;;
     presets)
         set -- tests/test_presets.py tests/test_preset_runtime.py tests/test_preset_sessions.py \

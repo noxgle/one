@@ -112,7 +112,8 @@ See [configuration and security](../guides/configuration-security.md).
     "infoPanel": "top",
     "manualBashMode": "strict",
     "toolResultPreviewLines": 100,
-    "transcriptBufferLines": 500
+    "transcriptBufferLines": 500,
+    "transcriptJournal": false
   },
   "defaultMode": "tui",
   "quietStartup": false,

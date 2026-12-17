@@ -87,3 +87,20 @@ async def test_sustained_compaction_trim_and_resize_preserves_geometry_and_follo
             for row in range(max(0, stream.virtual_size.height - 5), stream.virtual_size.height)
         ]
         assert any("cycle-39" in row for row in tail_visible)
+
+
+@pytest.mark.asyncio
+async def test_long_session_profile_reports_bounded_follow_and_paging() -> None:
+    path = Path(__file__).parents[1] / "scripts" / "profile_tui_sustained.py"
+    spec = importlib.util.spec_from_file_location("tui_sustained_long", path)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = await module.run_long_session()
+    assert report["metadataOnly"] and report["scenario"] == "long-session"
+    assert report["maxTailGapRows"] == 0, report
+    assert report["resizeFollowedTail"] is True
+    assert report["longLineWrapCalls"] <= 8, report
+    assert report["historyPageKept"] is True
+    assert report["tailGapSamples"] > 20
+    assert report["peakBufferLines"] <= 600
