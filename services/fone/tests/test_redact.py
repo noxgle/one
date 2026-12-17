@@ -11,8 +11,7 @@ from fastapi.testclient import TestClient
 
 from fone.errors import install_error_handlers
 from fone.models import RpcCommand
-from fone.redact import (REDACTED, redact, redact_exception, redact_payload,
-                         redact_rpc_line)
+from fone.redact import REDACTED, redact, redact_exception, redact_payload, redact_rpc_line
 from fone.rpc_bridge import OneRPCBridge
 from tests.test_prompt_barrier import FakeProcess, _simulate_reader
 

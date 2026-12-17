@@ -1,0 +1,70 @@
+# Inwentarz komend i zdarzeń RPC ONE–FONE (task T005)
+
+Kontrakt między `fone` a `one --mode rpc`. Źródła: `fone/models.py`,
+`fone/rpc_bridge.py`, `fone/worker.py`, `fone/api_session_control.py`,
+fixture'y `tests/fixtures/rpc/` oraz `one/modes/rpc_mode.py` /
+`one/modes/rpc_types.py` po stronie ONE.
+
+Zmiana którejkolwiek z kolumn „Odpowiedź” albo „Zdarzenia” jest zmianą
+kontraktu: wymagane są testy `tests/test_rpc_contract*.py` (T040) i decyzja
+odnośnie numeracji protokołu (T043).
+
+## Ramki protokołu (JSON-lines)
+
+| Ramka | Kierunek | Pola | Uwagi |
+|---|---|---|---|
+| komenda | FONE → ONE | `id`, `type`, pola właściwe typowi | jedna linia JSON na stdin |
+| `response` | ONE → FONE | `id`, `type:"response"`, `command`, `success`, `data` \| `error` | `id` = `id` komendy; jedyny nośnik korelacji |
+| zdarzenie sesji | ONE → FONE | `type`, `requestId?`, pola właściwe typowi | **bez `id`** — korelacja wyłącznie przez `requestId` |
+| `prompt_error` | ONE → FONE | `type:"prompt_error"`, `requestId`, `error` | kanał błędu asynchronicznego; rozwiązuje barierę `wait_for_idle` |
+| `done` | ONE → FONE | `type:"done"` | EOF / zamknięcie sesji |
+
+Reguły mostu (`fone/rpc_bridge.py`): routing po `type`; `extra="allow"` w
+modelach — nieznane pola nie powodują błędu parsowania; nieznane `type` trafia
+do transkryptu jako `SessionEvent`. `fone_rpc_unparseable_total` liczy linie
+nieparsowalne.
+
+## Komendy wysyłane przez FONE
+
+| Komenda | Pola żądania | Odpowiedź | Zdarzenia po niej | Gdzie w FONE | Pokrywający test |
+|---|---|---|---|---|---|
+| `prompt` | `id`, `message`, `attachments?` | `response{command:"prompt", data:{result:"ok"}}` (akceptacja) | `agent_start`, `turn_start`, `assistant_text`, `tool_*`, `turn_end`, `agent_end` | `rpc_bridge.run_prompt`, `main.py` (legacy `/prompt`) | `test_rpc_contract_commands.py::test_prompt_barrier_uses_wait_for_idle_and_get_last_assistant_text`, `::test_prompt_with_attachments_is_forwarded`, `test_prompt_barrier.py` |
+| `wait_for_idle` | `id` tylko | `response{command:"wait_for_idle", success}` | — (bariera ukończenia tury) | `rpc_bridge.run_prompt` (barrier `{request_id}:barrier`) | `::test_prompt_barrier_uses_wait_for_idle_and_get_last_assistant_text` |
+| `get_last_assistant_text` | `id` tylko | `response{data:{text}}` | — | `rpc_bridge.run_prompt` (`{request_id}:text`) | j.w. (asercja `result_text`) |
+| `get_state` | `id` tylko | `response{data:{sessionId, sessionFile, messageCount, model, ...}}` | — | `worker.py` (`:state`, `:ping`) — liveness i ścieżka sesji | `::test_get_state_shape_and_liveness_fields`, `test_worker.py` |
+| `get_messages` | `id` tylko | `response{data:{messages:[...]}}` | — | `worker.py` (`:messages`) | `::test_get_messages_returns_messages_list` |
+| `get_pending_questions` | `id` tylko | `response{data:{questions:[...]}}` | — | `worker.py` (`:questions`) → `GET /v1/sessions/{id}/pending-questions` | `::test_get_pending_questions_returns_questions_list` |
+| `steer` | `id`, `message` | `response{command:"steer", success}` | `queue_update{steering:[...], followUp:[...]}` | `worker.steer` → `POST /v1/sessions/{id}/steer` | `::test_steer_and_follow_up_answer_and_emit_queue_update` |
+| `follow_up` | `id`, `message` | `response{command:"follow_up", success}` | `queue_update` | `worker.follow_up` → `POST /v1/sessions/{id}/follow-up` | j.w. |
+| `abort` | `id` | `response{command:"abort", success}` | `turn_end{aborted:true}` | `rpc_bridge.send_abort_nowait`, `worker.abort` | `::test_abort_is_answered_and_correlated`, `test_worker.py` |
+
+## Komendy zbriefowane w planie, których FONE nie wysyła
+
+| Komenda | Status w FONE | Uwaga |
+|---|---|---|
+| `answer_question` | zdefiniowana w `models.RpcCommand` (`question_id`, `answer`), **nigdzie nie wysyłana** | brief wymienia ją obok `get_pending_questions`; FONE wystawia tylko odczyt `GET /v1/sessions/{id}/pending-questions`. Odpowiedź na pytanie użytkownika to follow-up roadmapowy FONE — brak testu, bo brak użycia. |
+| `new_session`, `switch_session`, `import_session`, `fork` | nieużywane | FONE zarządza sesjami własną bazą SQLite + osobnym procesem `one` na sesję (`worker.py`); przełączanie sesji wewnątrz procesu ONE nie jest używane. Rejestracja `session_created`/`session_switched` w `SessionEvent` jest tylko odbiorem. |
+| zatwierdzanie/odrzucanie narzędzi (`approvalId`) | nieużywane | `tool_approval_request` jest odebrany w `SessionEvent` (`models.py`), ale FONE nie ma endpointu approve/deny i nie wysyła ramki odpowiedzi; nieaktualny `approvalId` nie może więc wystąpić. Wymaga decyzji produktowej FONE (patrz ADR-M04). |
+| `streamingBehavior` (pole `prompt`) | nieużywane | `prompt` jest wysyłany bez tego pola; FONE nie strumieniuje tur v1 (polling jobów), a legacy `/prompt/stream` mapuje zdarzenia SSE z transkryptu. Zostawione jako jawny follow-up, nie jako ukryte założenie. |
+
+`ask_user` a `tool_approval_request`: dwa osobne mechanizmy briefu. FONE używa
+`ask_user` wyłącznie jako zdarzenie sesji (`ask_user`) do wystawienia
+`pending-questions`; `tool_approval_request` nie jest obsługiwany po stronie FONE.
+
+## Błędy, EOF i awarie
+
+| Przypadek | Ramka / efekt | Pokrywający test |
+|---|---|---|
+| błąd tury | `prompt_error{requestId,error}` → status `failed`, `error` w wyniku, brak `result_text` | `::test_prompt_error_event_shape_and_job_status` |
+| komenda nieznana | `response{success:false, error}` | `::test_unknown_command_is_reported_as_failed_response` |
+| komenda odrzucona przez agenta | `response{success:false, error}` | `::test_failed_command_reports_error_frame` |
+| śmierć subprocessu | `ProcessDiedError` / `TimeoutError`, `exit_event` ustawiony | `::test_process_death_raises_process_died_error`, `test_bridge_death.py` |
+| EOF na stdin | zamknięcie procesu, `exit_event` ustawiony | `::test_eof_closes_the_bridge_without_hanging` |
+| linia nieparsowalna | licznik `fone_rpc_unparseable_total`, `unparseable_count` | `test_unparseable_line.py`, `scripts/docker_smoke.sh` |
+| wersja `one` spoza pinu | worker nie startuje, `/ready.process_pool=false`, jeden zredagowany log | `test_one_version.py` (ADR-M03, T042) |
+
+## Weryfikacja spójności tego dokumentu
+
+- `tests/test_rpc_contract_commands.py::test_command_catalog_is_covered_by_this_module`
+  wylicza katalog komend i FAILuje, gdy komenda z tabeli nie ma testu.
+- Tabela musi odpowiadać `grep -n '"type": "' fone/*.py` (typy komend wysyłanych).

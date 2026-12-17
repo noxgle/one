@@ -3,9 +3,9 @@ from __future__ import annotations
 
 import sys
 import time
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Iterator
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient

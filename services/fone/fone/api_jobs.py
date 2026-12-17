@@ -1,16 +1,28 @@
 """Endpointy HTTP v1 dla asynchronicznych jobów promptów."""
 from __future__ import annotations
 
-from typing import Callable
+from collections.abc import Callable
 
 from fastapi import APIRouter, Header, Path, Query
 
 from .api_sessions import SESSION_ID_PATTERN
 from .attachments import AttachmentNotFoundError
-from .errors import ApiError, CODE_CONFLICT, CODE_NOT_FOUND, CODE_QUEUE_FULL, CODE_VALIDATION
-from .jobs import (IdempotencyConflictError, JobAlreadyFinishedError, JobManager,
-                   JobNotFoundError, JobStatus, QueueFullError)
-from .models import JobAbortResponse, JobListResponse, JobResponse, JobSubmitResponse, PromptJobRequest
+from .errors import CODE_CONFLICT, CODE_NOT_FOUND, CODE_QUEUE_FULL, CODE_VALIDATION, ApiError
+from .jobs import (
+    IdempotencyConflictError,
+    JobAlreadyFinishedError,
+    JobManager,
+    JobNotFoundError,
+    JobStatus,
+    QueueFullError,
+)
+from .models import (
+    JobAbortResponse,
+    JobListResponse,
+    JobResponse,
+    JobSubmitResponse,
+    PromptJobRequest,
+)
 from .sessions import SessionNotFoundError
 
 #: Maksymalna długość nagłówka Idempotency-Key.

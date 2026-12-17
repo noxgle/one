@@ -11,9 +11,9 @@ slowem: ok”), żeby nie generować dużych transkryptów.
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
-from typing import Iterator
 
 import pytest
 from fastapi import FastAPI

@@ -1,22 +1,16 @@
 """Testy jednostkowe `SessionRegistry` i powiązanych klas."""
 
 import json
-import time
-from pathlib import Path
-from typing import Any
 
 import pytest
 
 from fone.sessions import (
-    InMemorySessionStore,
     SessionInfo,
     SessionLimitError,
     SessionNotFoundError,
     SessionRegistry,
     SessionState,
-    SessionStore,
 )
-
 
 # ── Fixture: kontrolowany time_func ──────────────────────────────────
 

@@ -22,7 +22,7 @@ from .attachments import (
     TooManyAttachmentsError,
     UnsupportedAttachmentError,
 )
-from .errors import ApiError, CODE_NOT_FOUND, CODE_VALIDATION
+from .errors import CODE_NOT_FOUND, CODE_VALIDATION, ApiError
 from .models import AttachmentUploadResponse
 from .sessions import SessionRegistry
 

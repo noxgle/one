@@ -12,7 +12,8 @@ from fastapi.testclient import TestClient
 
 import fone.main as main_module
 from fone.jobs import JobStatus
-from fone.metrics import MetricsRegistry, metrics as global_metrics
+from fone.metrics import MetricsRegistry
+from fone.metrics import metrics as global_metrics
 from fone.rpc_bridge import OneRPCBridge
 from fone.worker import JobInterruptedError, SessionWorker
 from tests.test_timeouts import _make_manager, _wait_terminal

@@ -5,13 +5,13 @@ import asyncio
 import json
 import logging
 import os
-import uuid
 from collections import deque
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from typing import Any, AsyncGenerator, Callable
+from typing import Any
 
 from .metrics import rpc_responses_total, rpc_unparseable_total
-from .models import RpcCommand, RpcResponse, PromptErrorEvent, SessionEvent, parse_rpc_line
+from .models import PromptErrorEvent, RpcCommand, RpcResponse, SessionEvent, parse_rpc_line
 from .redact import redact, redact_exception, redact_rpc_line
 
 logger = logging.getLogger(__name__)
@@ -84,7 +84,7 @@ class TaskQueue:
                 coro_func, args, kwargs, future = await asyncio.wait_for(
                     self._queue.get(), timeout=1.0
                 )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
             except asyncio.CancelledError:
                 break
@@ -219,7 +219,7 @@ class OneRPCBridge:
             self._process.terminate()
             try:
                 await asyncio.wait_for(self._process.wait(), timeout=5.0)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 self._process.kill()
                 await self._process.wait()
 
@@ -356,7 +356,7 @@ class OneRPCBridge:
                     code = await asyncio.wait_for(self._process.wait(), timeout=1.0)
                 else:
                     code = None
-            except (asyncio.TimeoutError, Exception):
+            except (TimeoutError, Exception):
                 code = None
         self.exit_code = code
 
@@ -418,7 +418,7 @@ class OneRPCBridge:
         try:
             result = await asyncio.wait_for(future, timeout=wait_timeout)
             return result.model_dump(by_alias=True)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._pending.pop(command.id, None)
             raise TimeoutError(
                 f"Timeout ({wait_timeout}s) waiting for response to {command.id}"
@@ -500,7 +500,7 @@ class OneRPCBridge:
         # ── Czekaj na AKCEPTACJĘ ──
         try:
             accept: RpcResponse = await asyncio.wait_for(accept_future, timeout=self.accept_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             self._pending.pop(request_id, None)
             self._prompt_waiters.pop(request_id, None)
             self.send_abort_nowait(request_id)
@@ -542,7 +542,7 @@ class OneRPCBridge:
 
         try:
             barrier_result = await asyncio.wait_for(completion_future, timeout=self.command_timeout)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             # Best-effort abort — proces `one` może wciąż pracować nad turą.
             self.send_abort_nowait(request_id)
             # Cleanup

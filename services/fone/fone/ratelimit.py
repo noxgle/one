@@ -16,8 +16,8 @@ import math
 import re
 import time
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
-from typing import Callable, Sequence
 
 from fastapi import APIRouter, FastAPI, Request
 from fastapi.responses import PlainTextResponse

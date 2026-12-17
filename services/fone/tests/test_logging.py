@@ -13,9 +13,14 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from fone.jobs import JobStatus
-from fone.logging_conf import (JsonFormatter, RequestIdFilter, TextFormatter,
-                               configure_logging, install_request_id,
-                               log_context)
+from fone.logging_conf import (
+    JsonFormatter,
+    RequestIdFilter,
+    TextFormatter,
+    configure_logging,
+    install_request_id,
+    log_context,
+)
 from fone.redact import REDACTED
 from tests.test_timeouts import _make_manager, _wait_terminal
 

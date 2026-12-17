@@ -270,7 +270,8 @@ def test_list_filters_by_session(tmp_path: Path) -> None:
         two = client.post("/v1/sessions").json()["session_id"]
         first = client.post(f"/v1/sessions/{one}/prompts", json={"message": "one"}).json()["job_id"]
         second = client.post(f"/v1/sessions/{two}/prompts", json={"message": "two"}).json()["job_id"]
-        _wait(client, first); _wait(client, second)
+        _wait(client, first)
+        _wait(client, second)
         jobs = client.get(f"/v1/jobs?session_id={one}").json()["jobs"]
         assert [item["job_id"] for item in jobs] == [first]
 
@@ -280,7 +281,8 @@ def test_list_limit(tmp_path: Path) -> None:
         sid = client.post("/v1/sessions").json()["session_id"]
         a = client.post(f"/v1/sessions/{sid}/prompts", json={"message": "a"}).json()["job_id"]
         b = client.post(f"/v1/sessions/{sid}/prompts", json={"message": "b"}).json()["job_id"]
-        _wait(client, a); _wait(client, b)
+        _wait(client, a)
+        _wait(client, b)
         assert len(client.get("/v1/jobs?limit=1").json()["jobs"]) == 1
 
 

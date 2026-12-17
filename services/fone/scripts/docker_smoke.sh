@@ -21,13 +21,24 @@
 #   SMOKE_ONE_DELAY_MS    opóźnienie eventów fake `one` w ms (default: 5)
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Korzeń monorepo: obraz FONE budowany jest z korzenia repo (-f services/fone/Dockerfile),
+# nie z katalogu serwisu — patrz T030 w planie migracji.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+FONE_DIR="$REPO_ROOT/services/fone"
 IMAGE="${FONE_SMOKE_IMAGE:-fone:smoke}"
 CONTAINER="${FONE_SMOKE_CONTAINER:-fone-smoke-$$}"
 JOBS="${FONE_SMOKE_JOBS:-20}"
 SESSIONS=4
 API_KEY="smoke-key-$$"
 SMOKE_ONE_DELAY_MS="${SMOKE_ONE_DELAY_MS:-5}"
+
+# Pin wersji `one` czytany z Dockerfile — ten sam, którego używa brama wersji
+# workera (FONE_ONE_VERSION) i testy spójności pinu w tests/test_one_version.py.
+ONE_VERSION="$(sed -n 's/^ARG ONE_AGENT_VERSION=//p' "$FONE_DIR/Dockerfile" | head -n 1)"
+if [[ -z "$ONE_VERSION" ]]; then
+    printf '[smoke] nie udało się odczytać ARG ONE_AGENT_VERSION z %s/Dockerfile\n' "$FONE_DIR" >&2
+    exit 1
+fi
 
 TMP_ROOT="${TMPDIR:-/tmp/opencode}"
 mkdir -p "$TMP_ROOT"
@@ -157,7 +168,7 @@ print(count)
 # ── 1. Build ─────────────────────────────────────────────────────────────
 
 log "buduję obraz ${IMAGE} z ${REPO_ROOT}"
-docker build --tag "$IMAGE" "$REPO_ROOT"
+docker build -f "$FONE_DIR/Dockerfile" --tag "$IMAGE" "$REPO_ROOT"
 
 # ── 2. Start kontenera ───────────────────────────────────────────────────
 
@@ -171,10 +182,11 @@ docker run -d --name "$CONTAINER" \
     -e "PATH=/smoke:/opt/venv/bin:/usr/local/bin:/usr/local/sbin:/usr/sbin:/usr/bin:/sbin:/bin" \
     -e "SMOKE_FAKE_ONE=/smoke/fake_one.py" \
     -e "SMOKE_ONE_DELAY_MS=${SMOKE_ONE_DELAY_MS}" \
+    -e "FONE_ONE_VERSION=${ONE_VERSION}" \
     -v "${DATA_DIR}:/data" \
-    -v "${REPO_ROOT}/scripts/smoke_one:/smoke/one:ro" \
-    -v "${REPO_ROOT}/tests/fake_one.py:/smoke/fake_one.py:ro" \
-    -v "${REPO_ROOT}/tests/fixtures/rpc:/smoke/fixtures/rpc:ro" \
+    -v "${FONE_DIR}/scripts/smoke_one:/smoke/one:ro" \
+    -v "${FONE_DIR}/tests/fake_one.py:/smoke/fake_one.py:ro" \
+    -v "${FONE_DIR}/tests/fixtures/rpc:/smoke/fixtures/rpc:ro" \
     "$IMAGE" >/dev/null
 
 PORT="$(docker port "$CONTAINER" 8080/tcp | head -n 1 | sed 's/.*://')"
@@ -190,6 +202,19 @@ wait_http /health 60 >/dev/null
 log "/health: 200"
 wait_http /ready 90 >/dev/null
 log "/ready: 200"
+
+# ── 3a. Wersja `one` w obrazie (T031/T042) ───────────────────────────────
+# Wrapper /smoke/one zgłasza wersję zainstalowanego one-agent; worker sprawdza ją
+# przy starcie sesji (ADR-M03), więc niezgodność z pinem musi być widoczna tutaj.
+ONE_VERSION_IN_IMAGE="$(docker exec "$CONTAINER" /smoke/one --version 2>/dev/null || true)"
+if [[ "$ONE_VERSION_IN_IMAGE" == "$ONE_VERSION" ]]; then
+    log "wersja one w obrazie: ${ONE_VERSION_IN_IMAGE} (== pin ${ONE_VERSION}, brama wersji OK)"
+elif [[ -z "$ONE_VERSION_IN_IMAGE" ]]; then
+    log "wersja one w obrazie: nie ustalona (pominięto)"
+else
+    log "wersja one w obrazie=${ONE_VERSION_IN_IMAGE} != pin repo ${ONE_VERSION}"
+    exit 1
+fi
 
 # ── 4. Sesje i rozgrzewka ────────────────────────────────────────────────
 
@@ -289,3 +314,4 @@ wait_http /ready 30 >/dev/null
 log "/ready po obciążeniu: 200"
 
 echo "SMOKE OK"
+echo "smoke done: wersja one w obrazie=${ONE_VERSION_IN_IMAGE}"

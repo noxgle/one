@@ -7,7 +7,7 @@ uvicorna. Ekspozycja jest zgodna z formatem tekstowym Prometheusa
 from __future__ import annotations
 
 import threading
-from typing import Iterable, Sequence
+from collections.abc import Sequence
 
 #: Domyślne kubełki czasu odpowiedzi HTTP (sekundy).
 HTTP_BUCKETS = (

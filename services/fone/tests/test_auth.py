@@ -12,21 +12,16 @@ from pydantic import BaseModel
 from fone.auth import (
     install_auth,
     is_localhost,
-    load_api_keys,
-    parse_bearer,
     verify_token,
 )
 from fone.errors import (
-    ApiError,
     CODE_CONFLICT,
-    CODE_INTERNAL,
     CODE_NOT_FOUND,
     CODE_UNAUTHORIZED,
     CODE_VALIDATION,
-    error_response,
+    ApiError,
     install_error_handlers,
 )
-
 
 # ── helpers ────────────────────────────────────────────────────────────────
 
@@ -253,7 +248,6 @@ class TestIntegrationWithMain(unittest.TestCase):
         try:
             os.environ["FONE_API_KEYS"] = monkeypatch_keys
             # Ponowny import po ustawieniu env — użyj importlib.reload
-            import importlib
 
             # zaimportuj główny app — nie używamy context managera lifespan
             # (TestClient z lifespan = RuntimeError). Importuj przez import.

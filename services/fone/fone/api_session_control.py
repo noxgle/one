@@ -16,18 +16,19 @@ Brak workera i brak historii oznacza pustą listę bez uruchamiania ``one``.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any, Awaitable, Callable
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Path
 
 from .api_sessions import SESSION_ID_PATTERN
 from .errors import (
-    ApiError,
     CODE_CONFLICT,
     CODE_NOT_FOUND,
     CODE_TIMEOUT,
     CODE_UPSTREAM_ERROR,
     CODE_VALIDATION,
+    ApiError,
 )
 from .models import (
     SessionControlRequest,
@@ -64,7 +65,7 @@ def _map_worker_error(exc: Exception) -> ApiError:
 _WORKER_ERRORS = (WorkerNotRunningError, WorkerDeadError, TimeoutError, ControlCommandError)
 
 
-async def _ensure_control_ready(worker: "SessionWorker") -> None:
+async def _ensure_control_ready(worker: SessionWorker) -> None:
     """Doprowadź workera do stanu, w którym przyjmie komendę sterującą.
 
     ``ensure_control_ready`` akceptuje BUSY (trwająca tura), w odróżnieniu
@@ -76,8 +77,8 @@ async def _ensure_control_ready(worker: "SessionWorker") -> None:
 def build_session_control_router(
     registry: SessionRegistry,
     *,
-    get_worker: Callable[[str], "SessionWorker | None"],
-    get_or_create_worker: Callable[[str], "SessionWorker"],
+    get_worker: Callable[[str], SessionWorker | None],
+    get_or_create_worker: Callable[[str], SessionWorker],
 ) -> APIRouter:
     """Zbuduj router sterowania sesją.
 
@@ -96,7 +97,7 @@ def build_session_control_router(
         if registry.get(session_id) is None:
             raise ApiError(404, CODE_NOT_FOUND, f"Session not found: {session_id}")
 
-    def _require_worker(session_id: str) -> "SessionWorker":
+    def _require_worker(session_id: str) -> SessionWorker:
         """Zwróć workera sesji albo zgłoś 409 (brak aktywnego workera)."""
         _require_session(session_id)
         worker = get_worker(session_id)
@@ -111,7 +112,7 @@ def build_session_control_router(
     async def _run_control(
         session_id: str,
         command: str,
-        action: Callable[["SessionWorker"], Awaitable[Any]],
+        action: Callable[[SessionWorker], Awaitable[Any]],
     ) -> dict:
         """Wykonaj komendę sterującą i ujednolić mapowanie błędów."""
         worker = _require_worker(session_id)

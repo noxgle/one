@@ -9,9 +9,16 @@ from pathlib import Path
 
 import pytest
 
-from fone.config import (AppConfig, ConfigError, DEFAULT_DATA_DIR,
-                         HttpConfig, LimitsConfig, TimeoutConfig,
-                         load_api_keys, load_config_file)
+from fone.config import (
+    DEFAULT_DATA_DIR,
+    AppConfig,
+    ConfigError,
+    HttpConfig,
+    LimitsConfig,
+    TimeoutConfig,
+    load_api_keys,
+    load_config_file,
+)
 from fone.logging_conf import configure_logging
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent

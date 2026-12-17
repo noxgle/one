@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import hmac
 import logging
-from typing import Callable, Sequence
+from collections.abc import Callable, Sequence
 
 from fastapi import FastAPI, Request
 

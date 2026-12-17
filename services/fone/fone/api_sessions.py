@@ -13,11 +13,13 @@ from __future__ import annotations
 
 import logging
 import re
-from typing import TYPE_CHECKING, Callable
+from collections.abc import Callable
+from typing import TYPE_CHECKING
 
-from fastapi import APIRouter, Path as FastAPIPath, Response
+from fastapi import APIRouter, Response
+from fastapi import Path as FastAPIPath
 
-from .errors import ApiError, CODE_NOT_FOUND, CODE_SESSION_LIMIT
+from .errors import CODE_NOT_FOUND, CODE_SESSION_LIMIT, ApiError
 from .models import SessionCreateRequest, SessionListResponse, SessionResponse
 from .sessions import SessionLimitError, SessionRegistry
 
@@ -34,7 +36,7 @@ _SESSION_ID_RE = re.compile(SESSION_ID_PATTERN)
 def build_sessions_router(
     registry: SessionRegistry,
     *,
-    get_worker: Callable[[str], "SessionWorker | None"] | None = None,
+    get_worker: Callable[[str], SessionWorker | None] | None = None,
 ) -> APIRouter:
     """Fabryka routera sesji v1.
 

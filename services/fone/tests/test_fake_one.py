@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from fone.models import SessionEvent, parse_rpc_line
+from fone.models import parse_rpc_line
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "rpc"
 FAKE_ONE = Path(__file__).resolve().parent / "fake_one.py"

@@ -4,14 +4,22 @@ Dokument operatorski dla wdrożenia kontenerowego (Docker + Compose v2+).
 Opisuje konfigurację, dane trwałe, TLS, backup, upgrade i rollback.
 Procedury awaryjne znajdują się w [`RUNBOOK.md`](RUNBOOK.md).
 
+> fone mieszka w monorepo `one` w `services/fone/`. Wszystkie polecenia dockerowe
+> wykonuj z `services/fone/`, ale **kontekstem buildu jest korzeń repo**
+> (`build.context: ../..`): obraz instaluje `one-agent` z kodu tego samego commitu.
+> Uruchomienia ONE na hoście wymagają izolacji stanu `ONE_CODING_AGENT_DIR` — dla
+> fone jest to `<FONE_DATA_DIR>/one-home` (lokalnie) albo `/data/one-home` (kontener).
+
 ---
 
 ## 1. Wymagania
 
 - Docker Engine 24+ oraz Docker Compose v2+ (`docker compose version`).
 - Min. 2 GB RAM i 2 GB wolnego miejsca na dysku (obraz ~178 MB + dane + backup).
-- `one-agent` w wersji przypiętej w `Dockerfile` (`ONE_AGENT_VERSION`, domyślnie `0.1.162`) —
-  obraz pobiera go z PyPI w czasie builda.
+- `one-agent` jest budowany z kodu repozytorium w tym samym commicie; `ARG
+  ONE_AGENT_VERSION` w `Dockerfile` (domyślnie równy `VERSION` z `one/config.py`) to
+  dokumentowany pin kompatybilności. Build assertuje zgodność zainstalowanej wersji,
+  wersji ze źródła i pinu — nie pobiera `one-agent` z PyPI.
 - Poświadczenia providera modelu dla `one` (np. `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`)
   przekazywane jako env lub zapisane w `/data/one-home`. Obraz **nie zawiera** sekretów.
 - Dla TLS: reverse proxy (nginx/Caddy/Traefik) z certyfikatem.
@@ -346,16 +354,19 @@ Oczekiwane `ok`. Jeśli nie — backup jest uszkodzony; sięgnij po starszy.
 
 ## 8. Upgrade `one-agent`
 
-Wersja `one-agent` jest pinowana w `Dockerfile` przez `ARG ONE_AGENT_VERSION`
-(domyślnie `0.1.162`). Podniesienie pinu to zmiana protokołu RPC — wymaga testów.
+W monorepo upgrade ONE = zmiana kodu w repo (lub pinu `ARG ONE_AGENT_VERSION`,
+który musi równać się `VERSION` w `one/config.py`). Podniesienie wersji ONE to
+potencjalna zmiana protokołu RPC — uruchom testy kontraktu
+(`tests/test_rpc_contract*.py`, `tests/test_one_version.py`) i smoke
+(`scripts/docker_smoke.sh`) **przed** wdrożeniem.
 
 Procedura:
 
 ```bash
 # 1) Backup danych (sekcja 6).
-# 2) Zbuduj nowy obraz z nowym pinem i osobnym tagiem.
-ONE_AGENT_VERSION=0.1.162 \
-FONE_IMAGE_TAG=20261209 \
+# 2) Zaktualizuj kod ONE w repo i pin; build nowego obrazu z osobnym tagiem.
+ONE_AGENT_VERSION=0.1.178 \
+FONE_IMAGE_TAG=20261217 \
 docker compose build --pull
 
 # 3) Sprawdź wersję w obrazie.
@@ -374,8 +385,8 @@ Jeśli testy protokołu/E2E przechodzą:
 
 ```bash
 # W .env ustaw nowe wartości (edytuj istniejące linie, nie duplikuj kluczy):
-#   FONE_IMAGE_TAG=20261209
-#   ONE_AGENT_VERSION=0.1.162
+#   FONE_IMAGE_TAG=20261217
+#   ONE_AGENT_VERSION=0.1.178   # brama wersji FONE_ONE_VERSION bierze z tego pinu
 docker compose up -d
 ```
 
@@ -391,7 +402,12 @@ Uwagi:
 - Nowa wersja `one` może zmienić format sesji w `one-home/sessions`. Przetestuj
   resume istniejącej sesji, nie tylko nową.
 - Nie podnoś `one-agent` i fone w jednym kroku — trudniej ustalić przyczynę.
-- Pin musi istnieć na PyPI; build bez dostępu do PyPI nie przejdzie.
+- Build nie potrzebuje PyPI dla `one-agent` (instalacja z lokalnego źródła);
+  zależności HTTP FONE (fastapi/uvicorn/...) pobiera z PyPI jak dotąd.
+- Jeśli brama wersji zablokuje workery (`/ready` `process_pool: false`, log
+  `one version gate`), przyczyną jest zwykle niezgodność `ONE_AGENT_VERSION` /
+  `FONE_ONE_VERSION` z wersją zbudowaną w obrazie — porównaj
+  `docker run --rm --entrypoint one <obraz> --version`.
 
 ---
 
@@ -431,7 +447,21 @@ nie usuwaj starych tagów przed zakończeniem obserwacji nowej wersji.
 
 ---
 
-## 10. Migracje bazy
+## 10. Migracje bazy i kolejność startu
+
+Algorytm startu aplikacji (lifespan w `fone/main.py`) — kolejność jest celowa:
+
+1. otwarcie bazy SQLite (`fone.db`, WAL, `busy_timeout`, `foreign_keys=ON`),
+2. `store.migrate()` — migracje `fone/migrations/*.sql` rosnąco; błąd schematu
+   zatrzymuje aplikację,
+3. `session_store.recover()` — sesje aktywne po poprzednim procesie oznaczane
+   jako `evicted` (wznawiane leniwie przy kolejnym jobie, z pliku sesji ONE),
+4. `job_store.interrupt_active()` — joby `queued`/`running` po poprzednim procesie
+   trafiają do stanu `interrupted` (brak automatycznego ponowienia — patrz
+   `RUNBOOK.md`, sekwencja „exactly-once” nie jest deklarowana),
+5. porządkowanie wygasłych kluczy idempotencji,
+6. start legacy mostu RPC i `job_manager.start()` — workerzy spawnują się leniwie
+   przy pierwszym jobie, każdy przechodzi bramę wersji `FONE_ONE_VERSION`.
 
 - Pliki: `fone/migrations/*.sql`, stosowane rosnąco przy starcie.
 - Każda migracja jest atomowa (`BEGIN IMMEDIATE` + wpis w `schema_version`).
@@ -508,7 +538,9 @@ docker compose exec fone df -h /data
 - [ ] Kontener działa jako non-root (UID 10001), bez `--privileged` i bez Docker socket.
 - [ ] Rozważ `no-new-privileges` i `read_only: true` (z tmpfs dla `/tmp`).
 - [ ] Backup szyfrowany, przechowywany poza hostem, regularnie testowany.
-- [ ] Obraz przebudowywany przy CVE w bazowym Pythonie; pin `one-agent` aktualizowany świadomie.
+- [ ] Obraz przebudowywany przy CVE w bazowym Pythonie; pin `one-agent` aktualizowany świadomie
+      (razem z `VERSION` w `one/config.py` i `FONE_ONE_VERSION`).
+- [ ] Testy kontraktowe RPC i smoke obrazu uruchomione przed wdrożeniem nowej wersji ONE.
 - [ ] Monitoring `/ready`, restartów workerów i błędów 5xx.
 
 ### Zaufanie do workspace'ów
@@ -535,7 +567,14 @@ Dlatego:
 - **Migracje forward-only.** Rollback obrazu może wymagać restore backupu.
 - **Rate limit i metryki są per-proces.** Przy jednej replice to wystarcza.
 - **Healthcheck to liveness.** Readiness sprawdzaj osobno.
-- **`one-agent` pin wymaga testów integracyjnych** przy każdej zmianie.
+- **`one-agent` pin wymaga testów integracyjnych** przy każdej zmianie
+  (`tests/test_rpc_contract*.py` + `scripts/docker_integration.sh --integration`).
+- **Brama wersji jest domyślnie włączona** (`FONE_ONE_VERSION` = pin obrazu). Worker
+  niezgodnej wersji nie startuje — to celowe, ale oznacza, że podmiana binarki `one`
+  w kontenerze bez aktualizacji pinu zatrzymuje przetwarzanie jobów.
+- **Kolejka bez ponawiania jobów.** Joby `queued`/`running` przerwane przez restart
+  trafiają do `interrupted`; FONE nie deklaruje semantyki exactly-once — ponowne
+  zlecenie jest decyzją klienta (patrz `docs/RPC_USAGE.md`, sekcja bramy wersji).
 - **Sekrety w `one-home`.** Backup wolumenu zawiera dane wrażliwe.
 
 ---
@@ -545,7 +584,8 @@ Dlatego:
 Dla developmentu lub małego wdrożenia na hoście:
 
 ```bash
-./venv/bin/python -m fone.main
+# venv FONE = services/fone/.venv (po instalacji: .venv/bin/pip install -e .)
+./.venv/bin/python -m fone.main
 ```
 
 Przykładowy unit:
@@ -566,7 +606,8 @@ EnvironmentFile=/etc/fone/fone.env
 Environment=FONE_DATA_DIR=/var/lib/fone
 Environment=FONE_HOST=127.0.0.1
 Environment=FONE_PORT=8080
-ExecStart=/opt/fone/venv/bin/python -m fone.main
+Environment=ONE_CODING_AGENT_DIR=/var/lib/fone/one-home
+ExecStart=/opt/fone/.venv/bin/python -m fone.main
 Restart=on-failure
 RestartSec=5
 

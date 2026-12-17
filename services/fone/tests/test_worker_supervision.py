@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import os
 import sys
 import time
@@ -10,7 +9,6 @@ from pathlib import Path
 
 import pytest
 
-from fone.models import RpcCommand
 from fone.worker import (
     JobInterruptedError,
     SessionWorker,

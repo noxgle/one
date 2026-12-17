@@ -6,7 +6,7 @@ import json
 
 import pytest
 
-from fone.models import RpcResponse, PromptErrorEvent, SessionEvent
+from fone.models import PromptErrorEvent, RpcResponse
 from fone.rpc_bridge import OneRPCBridge
 
 

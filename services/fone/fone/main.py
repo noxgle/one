@@ -10,33 +10,34 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from .api_attachments import build_attachments_router
+from .api_jobs import build_jobs_router
+from .api_legacy import build_legacy_prompt_router
+from .api_session_control import build_session_control_router
+from .api_sessions import build_sessions_router
+from .attachments import AttachmentStore
 from .auth import install_auth
 from .config import AppConfig, ConfigError, load_api_keys
 from .errors import install_error_handlers
 from .http_hardening import install_http_hardening
+from .jobs import JobManager
 from .logging_conf import configure_logging, install_request_id
 from .metrics import metrics as metrics_registry
 from .models import (
+    AbortRequest,
     HealthResponse,
     PromptRequestStream,
-    AbortRequest,
     PromptResponse,
     ReadyResponse,
     StatusResponse,
     set_max_message_bytes,
 )
-from .rpc_bridge import RpcBridgeManager, RpcCommand
-from .redact import redact
-from .sessions import SessionRegistry
-from .api_sessions import build_sessions_router
-from .api_jobs import build_jobs_router
-from .api_attachments import build_attachments_router
-from .api_legacy import build_legacy_prompt_router
-from .api_session_control import build_session_control_router
-from .attachments import AttachmentStore
-from .jobs import JobManager
 from .ratelimit import RateLimiter, build_metrics_router, install_rate_limit
+from .redact import redact
+from .rpc_bridge import RpcBridgeManager, RpcCommand
+from .sessions import SessionRegistry
 from .store import SQLiteJobStore, SQLiteSessionStore, SQLiteStore
+from .version_gate import last_version_failure
 
 logger = logging.getLogger(__name__)
 
@@ -211,7 +212,15 @@ async def ready():
     process_ok = bool(bridge.bridge._running)
     checks["process_pool"] = process_ok
     if not process_ok:
-        reasons.append("process_pool: one process is not running")
+        gate_failure = last_version_failure()
+        if gate_failure is not None:
+            # Worker nie startuje przy niezgodnej wersji `one` (ADR-M03):
+            # powód jest konkretny i zredagowany, bez tracebacku.
+            reasons.append(
+                f"process_pool: one version gate blocked the worker ({gate_failure.error})"
+            )
+        else:
+            reasons.append("process_pool: one process is not running")
 
     model = job_manager.model_health()
     if model["reachable"] is not None:

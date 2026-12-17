@@ -21,6 +21,12 @@ Usage
   # With session resume:
   cat tests/fixtures/rpc/happy_path_cmds.jsonl | python tests/fake_one.py \
       --scenario happy --session /tmp/sessions/my-session.jsonl
+
+`--version`/`-V` is handled before any RPC protocol handling: the fake reports the
+version of the `one-agent` package installed in the environment (or
+`FAKE_ONE_VERSION` when set). The worker version gate (`fone/version_gate.py`,
+ADR-M03) probes `<spawned executable> --version`, so the fake must answer it or
+every worker under `FONE_ONE_VERSION` would refuse to start.
 """
 from __future__ import annotations
 
@@ -34,6 +40,25 @@ import uuid
 from pathlib import Path
 
 _FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures" / "rpc"
+
+
+def fake_one_version() -> str:
+    """Version the fake reports for `--version`.
+
+    Priority: `FAKE_ONE_VERSION` (explicit test override), then the `one-agent`
+    version actually installed in this environment (the same value the image
+    build asserts against the Dockerfile pin), then `0.0.0` — a clearly bogus
+    version that makes the version gate fail loudly instead of pretending.
+    """
+    override = os.environ.get("FAKE_ONE_VERSION", "").strip()
+    if override:
+        return override
+    try:
+        from importlib.metadata import version
+
+        return version("one-agent")
+    except Exception:
+        return "0.0.0"
 
 SCENARIOS = {
     "happy": "happy.jsonl",
@@ -69,6 +94,12 @@ def emit(line: str) -> None:
 
 
 def main() -> None:
+    # `--version` before argparse: the version gate probes the spawned
+    # executable with exactly this flag, alongside `--mode rpc`.
+    if any(arg in ("--version", "-V") for arg in sys.argv[1:]):
+        sys.stdout.write(f"one-agent {fake_one_version()}\n")
+        sys.exit(0)
+
     parser = argparse.ArgumentParser(
         description="Fake `one --mode rpc` process for testing."
     )

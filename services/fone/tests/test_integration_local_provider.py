@@ -17,10 +17,10 @@ import re
 import shutil
 import threading
 import time
+from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Iterator
 
 import pytest
 from fastapi import FastAPI
@@ -37,6 +37,10 @@ from fone.worker import SessionWorker
 pytestmark = pytest.mark.integration
 
 _MODEL = "fake-model"
+#: Okno kontekstowe udostępniane przez fake backend. `one` rezerwuje output
+#: (policy `endpoint-max`), więc okno musi być na tyle duże, żeby zmieścił
+#: się system prompt + tura + minimum 2048 tokenów output.
+_CONTEXT_WINDOW = 32_768
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _DOCKERFILE = _REPO_ROOT / "Dockerfile"
 _SEMVER = re.compile(r"\b(\d+\.\d+\.\d+)\b")
@@ -96,7 +100,7 @@ class _FakeBackendHandler(BaseHTTPRequestHandler):
 
     def do_GET(self) -> None:  # noqa: N802
         if self.path.startswith("/props"):
-            self._json({"default_generation_settings": {"n_ctx": 8192}})
+            self._json({"default_generation_settings": {"n_ctx": _CONTEXT_WINDOW}})
         elif self.path.startswith("/v1/models"):
             self._json({"object": "list", "data": [{"id": _MODEL, "object": "model"}]})
         else:
@@ -196,7 +200,7 @@ def _write_one_home(home: Path, backend_port: int) -> None:
                         {
                             "id": _MODEL,
                             "reasoning": False,
-                            "contextWindow": 8192,
+                            "contextWindow": _CONTEXT_WINDOW,
                             "url": f"http://127.0.0.1:{backend_port}",
                             "toolParser": [{"type": "raw-function-call"}, {"type": "json"}],
                         }

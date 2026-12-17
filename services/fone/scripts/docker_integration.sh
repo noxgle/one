@@ -30,7 +30,10 @@
 #   STRATA_API_KEY=... bash scripts/docker_integration.sh
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# Korzeń monorepo: oba obrazy FONE budowane są z korzenia repo
+# (-f services/fone/Dockerfile oraz -f services/fone/Dockerfile.test) — T030.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)"
+FONE_DIR="$REPO_ROOT/services/fone"
 BASE_IMAGE="${FONE_TEST_BASE_IMAGE:-fone:integration-base}"
 TEST_IMAGE="${FONE_TEST_IMAGE:-fone:integration-test}"
 PROVIDER="${FONE_TEST_PROVIDER:-llama.cpp}"
@@ -133,11 +136,11 @@ PY
 chmod -R a+rX "$WORK_DIR"
 
 echo "==> Buduję obraz bazowy $BASE_IMAGE (one-agent z pinu w Dockerfile)"
-docker build -t "$BASE_IMAGE" "$REPO_ROOT"
+docker build -f "$FONE_DIR/Dockerfile" -t "$BASE_IMAGE" "$REPO_ROOT"
 
 echo "==> Buduję obraz testowy $TEST_IMAGE"
 docker build \
-  -f "$REPO_ROOT/Dockerfile.test" \
+  -f "$FONE_DIR/Dockerfile.test" \
   --build-arg "FONE_BASE_IMAGE=$BASE_IMAGE" \
   -t "$TEST_IMAGE" \
   "$REPO_ROOT"

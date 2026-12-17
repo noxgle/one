@@ -1,9 +1,6 @@
 """Testy jednostkowe API CRUD sesji v1 — /v1/sessions."""
 from __future__ import annotations
 
-import asyncio
-import json
-import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,11 +10,10 @@ from unittest.mock import AsyncMock
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from fone.api_sessions import build_sessions_router
 from fone.auth import install_auth
 from fone.errors import CODE_NOT_FOUND, CODE_SESSION_LIMIT, install_error_handlers
-from fone.sessions import SessionLimitError, SessionRegistry
-from fone.api_sessions import build_sessions_router
-
+from fone.sessions import SessionRegistry
 
 # ── helpers ────────────────────────────────────────────────────────────────
 

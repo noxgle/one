@@ -19,11 +19,11 @@ import time
 from fastapi import APIRouter
 
 from .errors import (
-    ApiError,
     CODE_INTERNAL,
     CODE_QUEUE_FULL,
     CODE_SESSION_LIMIT,
     CODE_TIMEOUT,
+    ApiError,
 )
 from .jobs import TERMINAL_JOB_STATUSES, Job, JobManager, JobStatus, QueueFullError
 from .models import PromptRequest, PromptResponse

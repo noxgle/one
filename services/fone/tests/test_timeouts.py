@@ -9,8 +9,7 @@ from pathlib import Path
 import pytest
 
 from fone.config import ConfigError, TimeoutConfig
-from fone.jobs import (InMemoryJobStore, Job, JobManager, JobStatus,
-                       TERMINAL_JOB_STATUSES)
+from fone.jobs import TERMINAL_JOB_STATUSES, InMemoryJobStore, Job, JobManager, JobStatus
 from fone.rpc_bridge import OneRPCBridge
 from fone.sessions import SessionRegistry
 from fone.worker import SessionWorker, WorkerState

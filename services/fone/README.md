@@ -5,6 +5,12 @@ uruchamianego w trybie RPC (`one --mode rpc`, JSON-lines po stdio) jako asynchro
 API jobów. Jeden proces `one` obsługuje jedną sesję; fone zarządza pulą workerów,
 kolejką, trwałością i bezpieczeństwem dostępu.
 
+> **Lokalizacja:** fone jest częścią monorepo `one` i mieszka w `services/fone/`.
+> Poprzednie, samodzielne repozytorium `fone` jest archiwalne — jego historia jest
+> zachowana w historii tego repo (`git log -- services/fone`). Build obrazu używa
+> **kontekstu korzenia repo**, a obraz instaluje `one-agent` z lokalnego źródła
+> tego samego commitu (nie z PyPI).
+
 Najważniejsze możliwości:
 
 - sesje agenta i joby promptów (`202 Accepted` + polling),
@@ -14,7 +20,8 @@ Najważniejsze możliwości:
 - sterowanie turą: `steer`, `follow-up`, `abort`, pytania agenta,
 - `/health` (liveness), `/ready` (readiness), `/metrics` (Prometheus),
 - auth Bearer, rate limit, CORS, trusted hosts, limit body i redakcja sekretów w logach,
-- obraz Docker non-root z przypiętym `one-agent==0.1.162`.
+- obraz Docker non-root, w którym `one-agent` jest zbudowany z kodu tego samego
+  commitu, a zgodność wersji assertuje build obrazu i `tests/test_one_version.py`.
 
 ## Jak to działa
 
@@ -45,18 +52,23 @@ klient HTTP ──Bearer──▶ fone (FastAPI)
 ### Wariant lokalny (development)
 
 - Python 3.12+,
-- `one-agent==0.1.162` zainstalowany w venv (albo zgodna wersja `one` w `PATH`),
+- `one` (pakiet `one-agent` z tego repo) dostępny w `PATH` — najprościej przez venv
+  korzenia: `.venv/bin/one` w katalogu `one/`,
 - provider modelu: klucz API chmury albo lokalny serwer OpenAI-compatible,
 - Linux/macOS; na Windowsie użyj WSL2 lub Dockera.
 
-> Wersja `one-agent` jest pinowana w `Dockerfile` (`ARG ONE_AGENT_VERSION`).
-> Podnoszenie pinu to zmiana protokołu RPC — uruchom testy kontraktu i smoke.
+> `ARG ONE_AGENT_VERSION` w `Dockerfile` to **dokumentowany pin kompatybilności**,
+> który musi równać się `VERSION` w `one/config.py` tego samego commitu. Build
+> obrazu i `tests/test_one_version.py` FAIL-ują przy rozbieżności. Zmiana wersji
+> ONE to potencjalna zmiana protokołu RPC — uruchom testy kontraktu i smoke.
 
 ---
 
 ## Szybki start: Docker (zalecane)
 
-Wszystkie polecenia wykonuj z katalogu repozytorium (tam, gdzie leży `compose.yml`).
+Wszystkie polecenia dockerowe wykonuj z `services/fone/` (tam leży `compose.yml`).
+Kontekstem buildu jest **korzeń repo** (`build.context: ../..` w `compose.yml`),
+więc obraz zawiera kod ONE z tego samego commitu.
 
 ### 1. Przygotuj `.env`
 
@@ -99,7 +111,7 @@ Sprawdź wersję agenta w obrazie:
 
 ```bash
 docker run --rm --entrypoint one fone:local --version
-# 0.1.162
+# 0.1.178
 ```
 
 Jeśli w `.env` ustawisz `FONE_IMAGE_TAG`, użyj tagu `fone:<FONE_IMAGE_TAG>`
@@ -211,33 +223,25 @@ docker compose up -d --force-recreate
 
 ## Instalacja lokalna (development)
 
-### 1. Utwórz venv
+### 1. Venv FONE (osobny od venv korzenia)
 
 ```bash
-python3 --version            # wymagane 3.12+
-python3 -m venv venv
-./venv/bin/python -m pip install --upgrade pip
+python3 --version                     # wymagane 3.12+
+python3 -m venv .venv                 # w services/fone/
+./.venv/bin/python -m pip install -e '.[dev]'
 ```
 
-### 2. Zainstaluj zależności
+FONE **nie** deklaruje zależności od `one-agent`: uruchamia ONE jako osobny proces
+znaleziony na `$PATH`. Najpewniej współdziel venv korzenia repo:
 
-Wersje są zgodne z pinami z `Dockerfile`:
-
-```bash
-./venv/bin/python -m pip install \
-  'fastapi==0.141.1' \
-  'starlette==1.7.0' \
-  'uvicorn==0.54.0' \
-  'pydantic==2.13.5' \
-  'python-multipart==0.0.32' \
-  'one-agent==0.1.162'
-```
-
-Sprawdź:
+### 2. Zapewnij `one` w `PATH`
 
 ```bash
-./venv/bin/one --version
-# 0.1.162
+# z korzenia repo:
+python3 -m venv .venv && ./.venv/bin/pip install -e '.[dev]'
+
+export PATH="/home/picon/workspace/one/.venv/bin:$PATH"   # dopasuj do swojej ścieżki
+one --version                                             # == VERSION z one/config.py
 ```
 
 ### 3. Skonfiguruj `one-home`
@@ -247,7 +251,7 @@ Lokalnie fone również używa `<FONE_DATA_DIR>/one-home`, domyślnie
 
 ```bash
 mkdir -p data/one-home
-ONE_CODING_AGENT_DIR="$PWD/data/one-home" ./venv/bin/one
+ONE_CODING_AGENT_DIR="$PWD/data/one-home" one
 ```
 
 W TUI: `/login`, `/model`, `/exit`.
@@ -266,7 +270,7 @@ cp ~/.config/one/settings.json data/one-home/
 Tryb developerski, bez auth, tylko loopback:
 
 ```bash
-FONE_LOG_FORMAT=text ./venv/bin/python -m fone.main
+ONE_CODING_AGENT_DIR="$PWD/data/one-home" FONE_LOG_FORMAT=text ./.venv/bin/python -m fone.main
 ```
 
 Domyślnie: `127.0.0.1:8080`, dane w `./data`, logi tekstowe na stdout.
@@ -276,7 +280,7 @@ Z auth:
 ```bash
 export FONE_API_KEY="$(openssl rand -hex 32)"
 export FONE_API_KEYS="$FONE_API_KEY"
-FONE_LOG_FORMAT=text ./venv/bin/python -m fone.main
+ONE_CODING_AGENT_DIR="$PWD/data/one-home" FONE_LOG_FORMAT=text ./.venv/bin/python -m fone.main
 ```
 
 > Aplikacja **nie wczytuje `.env` automatycznie** — robi to tylko Docker Compose.
@@ -329,7 +333,7 @@ Pełne opisy znajdują się w docstringu `fone/config.py`. Poniżej najważniejs
 | `FONE_CONTAINER_NAME` | `fone` | Nazwa kontenera |
 | `FONE_IMAGE_TAG` | `local` | Tag obrazu (`fone:<tag>`) |
 | `FONE_VOLUME_NAME` | `fone-data` | Nazwa wolumenu danych |
-| `ONE_AGENT_VERSION` | `0.1.162` | Build arg: wersja `one-agent` z PyPI |
+| `ONE_AGENT_VERSION` | `0.1.178` | Build arg i dokumentowany pin: wersja `one-agent` zbudowana z kodu tego commitu (musi równać się `VERSION` w `one/config.py`) |
 
 #### Aplikacja
 
@@ -364,6 +368,7 @@ Pełne opisy znajdują się w docstringu `fone/config.py`. Poniżej najważniejs
 | `FONE_RATE_LIMIT_PROMPTS` | `30` / okno | Limit promptów; `0` wyłącza |
 | `FONE_RATE_LIMIT_DEFAULT` | `300` / okno | Limit pozostałych żądań; `0` wyłącza |
 | `FONE_RATE_LIMIT_WINDOW` | `60` s | Długość okna rate-limitu |
+| `FONE_ONE_VERSION` | puste (compose: `0.1.178` z `ONE_AGENT_VERSION`) | Startowa brama wersji procesu `one`: worker nie startuje, gdy `one --version` zwraca inną wersję, a `/ready` melduje `process_pool: false`. Puste = brama wyłączona |
 
 Zmienne providera modelu czyta proces `one`, nie fone:
 
@@ -440,7 +445,7 @@ przez TUI `one`:
 
 ```bash
 # lokalnie
-ONE_CODING_AGENT_DIR="$PWD/data/one-home" ./venv/bin/one
+ONE_CODING_AGENT_DIR="$PWD/data/one-home" one
 
 # Docker
 docker compose run --rm -it \
@@ -639,11 +644,20 @@ docker compose up -d --force-recreate  # po zmianie .env
 ### Testy jednostkowe (host)
 
 ```bash
-./venv/bin/python -m compileall -q fone tests
-./venv/bin/python -m pytest tests/ -q
+./.venv/bin/python -m compileall -q fone tests
+./.venv/bin/python -m pytest -q
 ```
 
-Domyślnie testy `integration` są pomijane (`pytest.ini`: `-m "not integration"`).
+Domyślnie testy `integration` są pomijane (`addopts = -m "not integration"` w
+`pyproject.toml` FONE — konfiguracja pytest FONE jest osobna od konfiguracji
+korzenia, która ma własne markery `smoke`/`slow`/`snapshot`).
+
+Kontrakt RPC i brama wersji (bez sieci, bez providera):
+
+```bash
+./.venv/bin/python -m pytest -q tests/test_rpc_contract.py \
+  tests/test_rpc_contract_commands.py tests/test_one_version.py
+```
 
 ### Testy integracyjne w Dockerze (zalecane)
 
@@ -707,9 +721,14 @@ pomijana, gdy go brak), a `tests/test_integration_local_provider.py` używa
 lokalnego backendu OpenAI-compatible i nie wymaga zewnętrznego modelu:
 
 ```bash
-PATH=/opt/one-0.1.162/bin:$PATH \
-  ./venv/bin/python -m pytest -m integration tests/ -q
+PATH="/home/picon/workspace/one/.venv/bin:$PATH" \
+  ./.venv/bin/python -m pytest -q -m integration tests/test_rpc_live_contract.py
 ```
+
+`tests/test_rpc_live_contract.py` uruchamia **realny** proces `one --mode rpc`
+z kontrolowanym, lokalnym providerem (`scripts/fake_openai_provider.py` z korzenia
+repo) — bez sieci i bez płatnych wywołań. Bez osiągalnego providera test jest
+pomijany z czytelnym powodem, nie FAIL-uje.
 
 ### Smoke obrazu Docker
 
@@ -722,7 +741,8 @@ bash scripts/docker_smoke.sh
 ```
 
 Smoke buduje `fone:smoke`, tworzy 4 sesje, wykonuje 20 jobów i sprawdza, że liczba
-procesów `one` nie rośnie oraz `fone_rpc_unparseable_total=0`.
+procesów `one` nie rośnie, `fone_rpc_unparseable_total=0` oraz że wersja `one`
+w obrazie równa się pinowi `ONE_AGENT_VERSION` (kontekst buildu = korzeń repo).
 
 ---
 
@@ -733,7 +753,7 @@ procesów `one` nie rośnie oraz `fone_rpc_unparseable_total=0`.
 | `Configuration error: ...` przy starcie | Komunikat wskazuje zmienną/klucz | Popraw `.env` lub `config.json`; odtwórz kontener |
 | `address already in use` | `ss -tlnp sport = :8080` | Zmień `FONE_PORT` / `FONE_PUBLISH_PORT` |
 | `/ready` 503, `checks.db=false` | Uprawnienia i miejsce na wolumenie | Sprawdź `/data`, `df -h`, uprawnienia UID 10001 |
-| `/ready` 503, `checks.process_pool=false` | Legacy most `one` nie wystartował | Logi, `one --version`, katalog `one-home` |
+| `/ready` 503, `checks.process_pool=false` | Legacy most `one` nie wystartował albo brama wersji go zablokowała | Logi (`one version gate`), `one --version` vs `FONE_ONE_VERSION`, katalog `one-home` |
 | Job `failed`, `error.code=upstream_error` | Provider/model, klucz API, osiągalność backendu | Popraw `one-home` (TUI `/login`, `/model`) i logi |
 | Job wisi w `running` | `GET /v1/jobs?status=running`, logi po `job_id` | `POST /v1/jobs/{id}/abort`; sprawdź providera |
 | Worker crash-loop | Logi `fone.worker`, `one --version`, uprawnienia `one-home` | Napraw konfigurację, restart kontenera |
@@ -754,6 +774,7 @@ Więcej: [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 |---|---|
 | `fone/main.py` | FastAPI, routing, lifespan, entrypoint |
 | `fone/config.py` | Konfiguracja: env > `config.json` > defaults |
+| `fone/version_gate.py` | Startowa brama wersji procesu `one` (patrz `docs/RPC_USAGE.md`) |
 | `fone/jobs.py` | Kolejki, semafor, wallclock, idempotencja, recovery |
 | `fone/worker.py` | Proces `one` na sesję, restart, eksmisja, resume |
 | `fone/rpc_bridge.py` | JSON-lines po stdio, korelacja `id`, timeouty, abort |
@@ -765,6 +786,8 @@ Więcej: [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 | `Dockerfile`, `compose.yml` | Obraz non-root i uruchomienie kontenera |
 | `Dockerfile.test`, `scripts/docker_integration.sh` | Izolowane testy integracyjne w Dockerze |
 | `docs/DEPLOY.md`, `docs/RUNBOOK.md` | Wdrożenie i procedury operacyjne |
+| `docs/RPC_USAGE.md` | Kontrakt RPC ONE–FONE: komendy, zdarzenia, brama wersji |
+| `docs/MIGRATION_BASELINE.md`, `docs/baseline/` | Baseline „przed” migracji do monorepo (testy, OpenAPI, katalog RPC) |
 | `tests/` | Testy jednostkowe, kontrakt RPC, chaos, integracyjne |
 
 ---
@@ -774,6 +797,9 @@ Więcej: [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 - [`AGENTS.md`](AGENTS.md) — architektura, konwencje i instrukcje dla agentów,
 - [`docs/DEPLOY.md`](docs/DEPLOY.md) — wdrożenie, TLS, backup, upgrade, rollback,
 - [`docs/RUNBOOK.md`](docs/RUNBOOK.md) — awarie i procedury operacyjne,
+- [`docs/RPC_USAGE.md`](docs/RPC_USAGE.md) — kontrakt RPC z ONE i brama wersji,
 - [`CHANGELOG.md`](CHANGELOG.md) — historia zmian,
-- [`TODO.md`](TODO.md) — decyzje projektowe i pozostałe zadania,
+- [`TODO.md`](TODO.md) — **backlog produktowy i ADR-y FONE: to jest źródło prawdy
+  dla zadań tego serwisu.** Plan migracji do monorepo leży w innym pliku — `TODO.md`
+  w **korzeniu** repo `one` — i nie jest drugim rejestrem zadań FONE,
 - [dokumentacja `one`](https://github.com/noxgle/one) — providerzy, modele, sesje.

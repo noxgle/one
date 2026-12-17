@@ -20,12 +20,13 @@ import logging
 import re
 import sqlite3
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any
 
-from .jobs import Job, JobStatus, TERMINAL_JOB_STATUSES
+from .jobs import TERMINAL_JOB_STATUSES, Job, JobStatus
 from .sessions import SessionInfo, SessionState
 
 logger = logging.getLogger(__name__)

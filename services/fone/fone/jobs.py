@@ -6,17 +6,24 @@ import json
 import logging
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Protocol
 
 from .logging_conf import log_context
 from .metrics import job_duration_seconds, jobs_total
 from .redact import redact_exception
 from .sessions import SessionInfo, SessionNotFoundError, SessionRegistry, SessionState
-from .worker import (ControlCommandError, IdleEvictor, JobInterruptedError, SessionWorker,
-                     WorkerDeadError, WorkerNotRunningError)
+from .worker import (
+    ControlCommandError,
+    IdleEvictor,
+    JobInterruptedError,
+    SessionWorker,
+    WorkerDeadError,
+    WorkerNotRunningError,
+)
 
 logger = logging.getLogger(__name__)
 

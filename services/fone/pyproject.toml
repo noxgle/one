@@ -69,10 +69,5 @@ markers = [
 ]
 addopts = '-m "not integration"'
 
-[tool.ruff]
-line-length = 100
-target-version = "py312"
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "UP"]
-ignore = ["E501", "E741", "F841"]
+# Ruff konfiguracja FONE żyje w `services/fone/ruff.toml` (T011): ruff rozwiązuje
+# najbliższy plik konfiguracyjny, więc dwa pakiety mają dwa zestawy reguł.

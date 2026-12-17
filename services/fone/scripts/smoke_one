@@ -12,11 +12,25 @@ Konfiguracja przez env:
 - ``SMOKE_FAKE_ONE`` — ścieżka do ``fake_one.py`` (default ``/smoke/fake_one.py``),
 - ``SMOKE_ONE_SCENARIO`` — scenariusz fixture'ów (default ``happy``),
 - ``SMOKE_ONE_DELAY_MS`` — opóźnienie między eventami w ms (default ``0``).
+
+``--version``/``-V`` jest obsługiwane bez odpalania fake RPC: wrapper zgłasza
+wersję `one-agent` faktycznie zainstalowaną w obrazie, dzięki czemu smoke
+weryfikuje też startową bramę wersji workera (ADR-M03).
 """
 from __future__ import annotations
 
 import os
 import sys
+
+
+def _installed_one_version() -> str:
+    """Wersja `one-agent` zainstalowana w obrazie (brama wersji workera)."""
+    try:
+        from importlib.metadata import version
+
+        return version("one-agent")
+    except Exception:  # PackageNotFoundError / brak metadanych w obrazie testowym
+        return os.environ.get("FONE_ONE_VERSION", "0.0.0")
 
 
 def _strip_mode(argv: list[str]) -> list[str]:
@@ -37,6 +51,10 @@ def _strip_mode(argv: list[str]) -> list[str]:
 
 
 def main() -> None:
+    if any(arg in ("--version", "-V") for arg in sys.argv[1:]):
+        sys.stdout.write(f"{_installed_one_version()}\n")
+        return
+
     fake_one = os.environ.get("SMOKE_FAKE_ONE", "/smoke/fake_one.py")
     scenario = os.environ.get("SMOKE_ONE_SCENARIO", "happy")
     delay_ms = os.environ.get("SMOKE_ONE_DELAY_MS", "0")

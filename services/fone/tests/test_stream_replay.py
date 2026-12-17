@@ -10,7 +10,6 @@ import json
 
 from fone.rpc_bridge import OneRPCBridge
 
-
 # ── Inline copy of FakeProcess from test_prompt_barrier.py ──────────────────
 
 

@@ -96,7 +96,7 @@ class SessionEvent(BaseModel):
     model_config = ConfigDict(extra='allow', populate_by_name=True)
 
     @classmethod
-    def from_json_line(cls, line: str) -> "SessionEvent":
+    def from_json_line(cls, line: str) -> SessionEvent:
         """Dezerializuj z pojedynczego wiersza JSON (zachowanie kompatybilne)."""
         raw = json.loads(line)
         return cls(**raw)

@@ -12,18 +12,24 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import sys
 import time
 import uuid
+from collections.abc import Callable, Sequence
 from enum import Enum
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any
 
 from fone.metrics import worker_restarts_total
 from fone.models import RpcCommand
 from fone.redact import redact
 from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
-from fone.sessions import SessionNotFoundError, SessionRegistry, SessionState
+from fone.sessions import SessionNotFoundError, SessionRegistry
+from fone.version_gate import (
+    OneVersionError,
+    get_version_gate,
+    last_version_failure,
+    log_version_gate_failure,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -256,9 +262,25 @@ class SessionWorker:
         Anulowanie w trakcie startu (np. przez ``job_wallclock_max``) nie
         zostawia żywego procesu w stanie STOPPED — inaczej kolejny job
         spawnowałby drugi proces, a stary pozostałby osierocony.
+
+        Brama wersji (``FONE_ONE_VERSION``, ADR-M03): gdy wcześniejsza ocena
+        wykazała brak ``one`` albo niezgodną wersję, worker nie spawnuje procesu
+        i pozostaje w stanie STOPPED. Brama wyłączona (pusta zmienna) albo
+        jeszcze nieoceniona nic nie zmienia — zachowanie identyczne jak przed
+        migracją.
         """
         # Resetuj _stopping — pozwala nadzorcy restartować po stop()+start()
         self._stopping = False
+
+        # Brama wersji przed ciałem start(): ocena nie tworzy katalogów, procesu
+        # ani zadania nadzoru (nadzorca asertuje istniejący bridge).
+        try:
+            get_version_gate(self._rpc_command).verify()
+        except OneVersionError:
+            verdict = last_version_failure()
+            if verdict is not None:
+                log_version_gate_failure(verdict, scope=self._session_id)
+            return
 
         # Utwórz katalogi (best-effort)
         self._cwd.mkdir(parents=True, exist_ok=True)
@@ -457,7 +479,7 @@ class SessionWorker:
         attachments: list[str] | None = None,
         *,
         on_event: Callable[[dict[str, Any]], None] | None = None,
-        on_ready: Callable[["SessionWorker"], None] | None = None,
+        on_ready: Callable[[SessionWorker], None] | None = None,
     ) -> dict[str, Any]:
         """Wyślij prompt do workera i czekaj na wynik.
 

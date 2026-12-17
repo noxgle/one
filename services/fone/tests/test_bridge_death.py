@@ -2,14 +2,12 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import sys
 
 import pytest
 
 from fone.models import RpcCommand
 from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
-
 
 # ── Helper inline scripts ──
 

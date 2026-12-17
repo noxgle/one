@@ -4,6 +4,11 @@
 
 **fone** — serwis FastAPI, który wystawia HTTP/SSE przed agentem `one` uruchamianym w trybie RPC (`one --mode rpc`, JSON-lines po stdio). Umożliwia tworzenie sesji, zlecania promptów jako jobów w tle, odpytywanie o wynik, sterowanie turą, upload załączników oraz podgląd metryk i stanu gotowości.
 
+**fone jest częścią monorepo `one` i mieszka w `services/fone/`.** Kontekstem buildu
+obrazu jest **korzeń repo**: obraz instaluje `one-agent` z lokalnego źródła tego
+samego commitu, a nie z PyPI. Instrukcje agenta dla całego repozytorium (ONE) są
+w `AGENTS.md` w korzeniu — ten plik dotyczy tylko `services/fone/`.
+
 Najważniejsze cechy:
 
 - pula procesów `one` — jeden worker na sesję, z restartem i eksmisją bezczynnych,
@@ -23,16 +28,19 @@ Najważniejsze cechy:
 ├── README.md                 # Instalacja, konfiguracja, API, troubleshooting
 ├── AGENTS.md                 # Ten plik — instrukcje dla agentów
 ├── CHANGELOG.md              # Historia zmian i breaking changes
-├── Dockerfile                # Multi-stage, non-root, pin one-agent
-├── Dockerfile.test           # Obraz testów: runtime + pytest
-├── Dockerfile.test.dockerignore
-├── compose.yml               # Serwis fone + wolumen fone-data
+├── pyproject.toml            # Pakiet `fone`; własny pytest (marker `integration`)
+├── ruff.toml                 # Własne reguły ruff dla FONE (korzeń ma osobne)
+├── Dockerfile                # Multi-stage, non-root; ONE z lokalnego źródła
+├── Dockerfile.test           # Obraz testów: runtime + pytest (kontekst = korzeń)
+├── compose.yml               # Serwis fone + wolumen fone-data (build.context: ../..)
 ├── .env.example              # Szablon env (bez sekretów)
-├── .dockerignore
 ├── config.json               # Domyślna konfiguracja (env ma priorytet)
 ├── docs/
-│   ├── DEPLOY.md             # Wdrożenie, TLS, backup, upgrade
-│   └── RUNBOOK.md            # Awarie i procedury operacyjne
+│   ├── DEPLOY.md             # Wdrożenie, TLS, backup, upgrade, rollback
+│   ├── RUNBOOK.md            # Awarie i procedury operacyjne
+│   ├── RPC_USAGE.md          # Kontrakt RPC ONE–FONE i brama wersji
+│   ├── MIGRATION_BASELINE.md # Baseline „przed” migracją do monorepo
+│   └── baseline/             # openapi-1.0.2.json (diff weryfikacyjny)
 ├── scripts/
 │   ├── docker_smoke.sh       # Smoke obrazu: health/ready + 20 jobów
 │   ├── docker_integration.sh # Izolowane testy integracyjne w Dockerze
@@ -48,6 +56,7 @@ Najważniejsze cechy:
 │   ├── redact.py             # Redakcja sekretów w logach
 │   ├── models.py             # Modele Pydantic i limity payloadów
 │   ├── sessions.py           # SessionRegistry + workspace'y
+│   ├── version_gate.py       # Startowa brama wersji procesu one (FONE_ONE_VERSION)
 │   ├── worker.py             # SessionWorker (proces one, restart, evict)
 │   ├── jobs.py               # JobManager, kolejki, wallclock, idempotencja
 │   ├── store.py              # SQLiteStore, migracje, ping()
@@ -60,7 +69,7 @@ Najważniejsze cechy:
 │   ├── api_legacy.py         # /prompt, /prompt/stream (deprecated)
 │   └── migrations/           # 001..003 SQL
 ├── tests/                    # pytest; `integration` domyślnie deselected
-└── venv/                     # Lokalne środowisko Python 3.12
+└── .venv/                    # Lokalne środowisko Python 3.12 (ignorowane)
 ```
 
 Dane runtime (poza repozytorium, domyślnie `./data`):
@@ -78,8 +87,10 @@ data/
 ## Requirements
 
 - Python 3.12+
-- `one` CLI na `$PATH` (`which one`); obraz Docker pinuje `one-agent==0.1.162`
-- Lokalne venv: `./venv/bin/python`
+- `one` CLI na `$PATH` (`which one`); obraz Docker buduje `one-agent` z kodu tego
+  samego commitu, a `ARG ONE_AGENT_VERSION` jest pinem kompatybilności równym
+  `VERSION` w `one/config.py` (assert w buildzie i w `tests/test_one_version.py`)
+- Lokalne venv FONE: `./.venv/bin/python` (korzeń repo ma osobny `.venv/`)
 - Docker + Compose v2+ (opcjonalnie, do wdrożenia kontenerowego)
 
 ---
@@ -87,8 +98,8 @@ data/
 ## Quick Start (local)
 
 ```bash
-# Z katalogu repozytorium
-./venv/bin/python -m fone.main
+# Z katalogu services/fone/
+ONE_CODING_AGENT_DIR="$PWD/data/one-home" ./.venv/bin/python -m fone.main
 ```
 
 Domyślnie: `127.0.0.1:8080`, dane w `./data`, logi JSON na stdout.
@@ -104,7 +115,8 @@ curl -s http://127.0.0.1:8080/ready
 Czytelne logi lokalnie:
 
 ```bash
-FONE_LOG_FORMAT=text FONE_LOG_LEVEL=DEBUG ./venv/bin/python -m fone.main
+FONE_LOG_FORMAT=text FONE_LOG_LEVEL=DEBUG ONE_CODING_AGENT_DIR="$PWD/data/one-home" \
+  ./.venv/bin/python -m fone.main
 ```
 
 ---
@@ -235,7 +247,10 @@ curl -sf http://127.0.0.1:8080/health
 docker compose logs -f fone
 ```
 
-- Obraz: `python:3.12-slim`, non-root `appuser` (UID/GID 10001), `one-agent==0.1.162`.
+- Obraz: `python:3.12-slim`, non-root `appuser` (UID/GID 10001); `one-agent` z lokalnego
+  źródła tego commitu (`docker build -f services/fone/Dockerfile .` z korzenia).
+- Brama wersji workera: `FONE_ONE_VERSION` (compose ustawia go z `ONE_AGENT_VERSION`).
+  Niezgodna wersja = worker nie startuje, `/ready` melduje `process_pool: false`.
 - Wolumen: `fone-data:/data`; publikacja portu domyślnie tylko na `127.0.0.1`.
 - Healthcheck co 15 s; limity `cpus: 1.0`, `memory: 1g`.
 - Szczegóły wdrożenia, TLS, backup i upgrade: `docs/DEPLOY.md`.
@@ -246,14 +261,21 @@ docker compose logs -f fone
 ## Testing
 
 ```bash
-./venv/bin/python -m compileall -q fone tests
-./venv/bin/python -m pytest tests/ -q
+./.venv/bin/python -m compileall -q fone tests
+./.venv/bin/python -m pytest -q
+
+# Kontrakt RPC i brama wersji (bez sieci i providera):
+./.venv/bin/python -m pytest -q tests/test_rpc_contract.py tests/test_rpc_contract_commands.py \
+  tests/test_one_version.py
 
 # Testy integracyjne w izolowanym kontenerze (wymaga backendu modelu):
 FONE_TEST_LLAMA_URL=http://adres-backendu:8089 \
   bash scripts/docker_integration.sh
 
-# Pełny suite jednostkowy w obrazie testowym:
+# Pełny suite jednostkowy w obrazie testowym (build z KORZENIA repo):
+#   docker build -f services/fone/Dockerfile -t fone:local .
+#   docker build -f services/fone/Dockerfile.test --build-arg FONE_BASE_IMAGE=fone:local \
+#     -t fone:integration-test .
 docker run --rm -e HOME=/home/appuser fone:integration-test \
   -m "not integration" tests/ -q -p no:cacheprovider
 
@@ -261,7 +283,8 @@ docker run --rm -e HOME=/home/appuser fone:integration-test \
 bash scripts/docker_smoke.sh
 ```
 
-`pytest.ini` domyślnie deselectuje marker `integration`. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Provider wybiera `FONE_TEST_PROVIDER` (`llama.cpp`/`strata`); klucze przekazuj przez `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`, a timeout wolnego modelu przez `FONE_TEST_PROMPT_TIMEOUT`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
+Konfiguracja pytest FONE (`[tool.pytest.ini_options]` w `pyproject.toml`) domyślnie
+deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzenia. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Provider wybiera `FONE_TEST_PROVIDER` (`llama.cpp`/`strata`); klucze przekazuj przez `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`, a timeout wolnego modelu przez `FONE_TEST_PROMPT_TIMEOUT`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
 
 ---
 
@@ -272,7 +295,7 @@ bash scripts/docker_smoke.sh
 | `Configuration error: ...` przy starcie | Komunikat wskazuje zmienną/klucz; popraw env lub `config.json` |
 | `address already in use` | `ss -tlnp sport = :8080`; zmień `FONE_PORT` |
 | `/ready` 503, `checks.db=false` | Uprawnienia/pełny wolumen; `docker compose exec fone python -c "import sqlite3; sqlite3.connect('/data/fone.db').execute('select 1')"` |
-| `/ready` 503, `checks.process_pool=false` | Legacy most `one` nie wystartował; sprawdź logi i `one --version` |
+| `/ready` 503, `checks.process_pool=false` | Most `one` nie wystartował albo zablokowała go brama wersji; sprawdź logi (`one version gate`) oraz `one --version` vs `FONE_ONE_VERSION` |
 | Job wisi | `GET /v1/jobs?status=running`, logi po `job_id`, `POST /v1/jobs/{id}/abort` |
 | Worker crash-loop | Logi `fone.worker`, `one --version`, katalog `/data/one-home`, restart kontenera |
 | 401 | Ustaw `FONE_API_KEYS`; klucze są czytane per żądanie |
@@ -284,7 +307,13 @@ bash scripts/docker_smoke.sh
 
 ## Agent Notes
 
-- Pracuj z katalogu repozytorium; używaj `./venv/bin/python` do wszystkich operacji Python.
+- Pracuj z katalogu `services/fone/`; używaj `./.venv/bin/python` do operacji Python FONE.
+  Testy i buildy ONE (pakiet `one/`) uruchamiaj z korzenia repo, jego `.venv/` i
+  `scripts/test.sh` — patrz `AGENTS.md` w korzeniu.
+- Nie kolekcjonuj testów FONE testami korzenia i odwrotnie: pytest i ruff mają
+  osobne konfiguracje (`pyproject.toml` korzenia, `pyproject.toml` + `ruff.toml` FONE).
+- Zmiana `one/modes/rpc_mode.py` lub `one/core/**` wymaga uruchomienia testów FONE
+  (kontrakt + integracja) — patrz sekcja Testing i `docs/RPC_USAGE.md`.
 - **Nigdy** nie zapisuj sekretów (kluczy API, tokenów) do plików ani logów. Logi przechodzą przez `fone.redact`; nowe miejsca logowania też muszą.
 - Nie commituj `.env`, `data/`, `venv/`, `app.log`.
 - Zmiana konfiguracji wymaga restartu; błędne env zatrzymuje start (fail-fast).

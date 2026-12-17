@@ -81,6 +81,11 @@ Zmienne środowiskowe
 ``FONE_API_KEYS``
     Lista kluczy Bearer rozdzielona przecinkami; pusta = uwierzytelnianie
     wyłączone (tylko tryb development).
+``FONE_ONE_VERSION``
+    Oczekiwana wersja procesu `one` (brama startowa workera, ADR-M03). Puste
+    (domyślne) = brama wyłączona i zachowanie identyczne jak przed migracją.
+    Przy niezgodności worker nie startuje, a ``/ready`` zgłasza
+    ``process_pool: false``.
 
 Plik ``config.json``
 --------------------
@@ -95,9 +100,10 @@ from __future__ import annotations
 import json
 import math
 import os
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any
 
 #: Katalog projektu (rodzic katalogu pakietu ``fone``).
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -443,7 +449,7 @@ class TimeoutConfig:
         defaults: Mapping[str, Any] | None = None,
         env: Mapping[str, str] | None = None,
         file_prefix: str = "",
-    ) -> "TimeoutConfig":
+    ) -> TimeoutConfig:
         """Zbuduj konfigurację timeoutów (env > plik > defaults).
 
         Args:
@@ -550,7 +556,7 @@ class LimitsConfig:
         defaults: Mapping[str, Any] | None = None,
         env: Mapping[str, str] | None = None,
         file_prefix: str = "",
-    ) -> "LimitsConfig":
+    ) -> LimitsConfig:
         """Zbuduj limity (env > sekcja ``limits`` > defaults).
 
         Raises:
@@ -642,7 +648,7 @@ class HttpConfig:
         defaults: Mapping[str, Any] | None = None,
         env: Mapping[str, str] | None = None,
         file_prefix: str = "",
-    ) -> "HttpConfig":
+    ) -> HttpConfig:
         """Zbuduj konfigurację HTTP (env > sekcja ``http`` > defaults).
 
         Raises:
@@ -757,6 +763,7 @@ class AppConfig:
     rate_limit_prompts: int
     rate_limit_default: int
     rate_limit_window: float
+    one_version: str | None
 
     @classmethod
     def load(
@@ -764,7 +771,7 @@ class AppConfig:
         *,
         config_path: Path | None = None,
         env: Mapping[str, str] | None = None,
-    ) -> "AppConfig":
+    ) -> AppConfig:
         """Wczytaj i zwaliduj całą konfigurację.
 
         Args:
@@ -901,5 +908,16 @@ class AppConfig:
                 env=source,
                 minimum=1.0,
                 file_prefix="rate_limit.",
+            ),
+            # Domyślnie puste = brama wersji wyłączona (12-factor: pusty env znaczy
+            # "brak wartości", patrz _resolve). Nie ma wartości domyślnej, żeby
+            # FONE nie zakładał z góry wersji ONE innej niż ta w obrazie.
+            one_version=_resolve(
+                "str",
+                "FONE_ONE_VERSION",
+                "one_version",
+                file_config,
+                "",
+                env=source,
             ),
         )
