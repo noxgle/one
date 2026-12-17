@@ -1,0 +1,2 @@
+{"id": "p1", "type": "prompt", "message": "fail please"}
+{"id": "p1:barrier", "type": "wait_for_idle"}

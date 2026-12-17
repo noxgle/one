@@ -1,0 +1,2 @@
+{"type": "agent_start", "requestId": "{{request_id}}", "turnId": "turn-1"}
+{"type": "prompt_error", "requestId": "{{request_id}}", "error": "Model call failed: connection refused"}

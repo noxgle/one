@@ -1,0 +1,15 @@
+{"type": "agent_start", "requestId": "{{request_id}}", "turnId": "turn-1"}
+{"type": "message_start", "message": {"role": "user", "content": "przeczytaj README.md", "timestamp": 1790361012941}}
+{"type": "message_end", "message": {"role": "user", "content": "przeczytaj README.md", "timestamp": 1790361012941}}
+{"type": "turn_start", "attempt": 1}
+{"type": "thinking_delta", "delta": "The"}
+{"type": "thinking_delta", "delta": " answer"}
+{"type": "tool_call_start", "tool": "read", "toolCallId": "tc-1", "args": {"path": "README.md"}, "effectiveTimeout": 30}
+{"type": "tool_call_end", "tool": "read", "toolCallId": "tc-1", "ok": true, "result": {"ok": true, "tool": "read"}}
+{"type": "tool_call_start", "tool": "finish", "toolCallId": "tc-2", "args": {"summary": "Przeczytałem README", "goal_success": true}, "effectiveTimeout": 30}
+{"type": "tool_call_end", "tool": "finish", "toolCallId": "tc-2", "ok": true, "result": {"ok": true, "tool": "finish"}}
+{"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": "Plik zawiera: hello"}], "provider": "llama.cpp", "model": "qwen3.6-35ba3b", "timestamp": 1790361020187}}
+{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "Plik zawiera: hello"}}
+{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "Plik zawiera: hello"}], "provider": "llama.cpp", "model": "qwen3.6-35ba3b", "timestamp": 1790361020187}}
+{"type": "turn_end", "ok": true, "attempt": 1, "aborted": false, "reason": "completed", "message": {"role": "assistant", "content": [{"type": "text", "text": "Plik zawiera: hello"}]}, "requestId": "{{request_id}}"}
+{"type": "agent_end", "messages": [{"role": "user", "content": "przeczytaj README.md", "timestamp": 1790361012941}, {"role": "assistant", "content": [{"type": "text", "text": "Plik zawiera: hello"}], "timestamp": 1790361020187}], "requestId": "{{request_id}}"}

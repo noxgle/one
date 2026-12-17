@@ -1,0 +1,22 @@
+# Kontekst Dockera: tylko to, co potrzebne do zbudowania obrazu.
+venv/
+.pytest_cache/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+app.log
+data/
+.env
+.env.*
+!.env.example
+.git/
+.gitignore
+tests/
+scripts/
+TODO.md
+AGENTS.md
+CHANGELOG.md
+docs/
+compose.yml
+Dockerfile
+.dockerignore

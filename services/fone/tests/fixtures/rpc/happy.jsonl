@@ -1,0 +1,11 @@
+{"type": "agent_start", "requestId": "{{request_id}}", "turnId": "turn-1"}
+{"type": "message_start", "message": {"role": "user", "content": "odpowiedz jednym slowem: ok", "timestamp": 1790361012941}}
+{"type": "message_end", "message": {"role": "user", "content": "odpowiedz jednym slowem: ok", "timestamp": 1790361012941}}
+{"type": "turn_start", "attempt": 1}
+{"type": "thinking_delta", "delta": "The"}
+{"type": "thinking_delta", "delta": " answer"}
+{"type": "message_start", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "provider": "llama.cpp", "model": "qwen3.6-35ba3b", "timestamp": 1790361020187}}
+{"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "delta": "ok"}}
+{"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "provider": "llama.cpp", "model": "qwen3.6-35ba3b", "timestamp": 1790361020187}}
+{"type": "turn_end", "ok": true, "attempt": 1, "aborted": false, "reason": "completed", "message": {"role": "assistant", "content": [{"type": "text", "text": "ok"}]}, "requestId": "{{request_id}}"}
+{"type": "agent_end", "messages": [{"role": "user", "content": "odpowiedz jednym slowem: ok", "timestamp": 1790361012941}, {"role": "assistant", "content": [{"type": "text", "text": "ok"}], "timestamp": 1790361020187}], "requestId": "{{request_id}}"}

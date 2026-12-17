@@ -1,0 +1,36 @@
+{
+  "max_concurrent_tasks": 1,
+  "log_level": "INFO",
+  "log_format": "json",
+  "command_timeout": 120.0,
+  "idempotency_ttl": 86400.0,
+  "job_event_flush_interval": 1.0,
+  "timeouts": {
+    "accept_timeout": 10.0,
+    "text_fetch_timeout": 10.0,
+    "job_wallclock_max": 1800.0,
+    "idle_timeout": 900.0,
+    "evictor_interval": 30.0
+  },
+  "limits": {
+    "max_sessions": 8,
+    "max_queued_per_session": 10,
+    "max_running_jobs": 8,
+    "max_message_bytes": 32768,
+    "max_transcript_bytes": 5242880
+  },
+  "http": {
+    "host": "127.0.0.1",
+    "port": 8080,
+    "cors_origins": [],
+    "trusted_hosts": [],
+    "proxy_headers": false,
+    "forwarded_allow_ips": "127.0.0.1",
+    "max_body_bytes": 67108864
+  },
+  "rate_limit": {
+    "prompts": 30,
+    "default": 300,
+    "window": 60.0
+  }
+}
