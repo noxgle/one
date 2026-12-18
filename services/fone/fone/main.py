@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import __version__
 from .api_attachments import build_attachments_router
 from .api_jobs import build_jobs_router
 from .api_legacy import build_legacy_prompt_router
@@ -37,7 +38,7 @@ from .redact import redact
 from .rpc_bridge import RpcBridgeManager, RpcCommand
 from .sessions import SessionRegistry
 from .store import SQLiteJobStore, SQLiteSessionStore, SQLiteStore
-from .version_gate import last_version_failure
+from .version_gate import last_version_failure, version_gate_status
 
 logger = logging.getLogger(__name__)
 
@@ -66,11 +67,32 @@ _recovery_counters = {"jobs": 0}
 
 
 def _startup_metrics() -> list[str]:
-    """Linie Prometheusa z licznikami recovery (suma w tym procesie)."""
+    """Linie Prometheusa z licznikami recovery i wersjami (stałe w tym procesie).
+
+    Wersja FONE i wersja/pin `one` są raportowane osobno: `one` jest osobnym
+    pakietem z osobnym wersjonowaniem i nie wchodzi w skład fone. Format tekstowy
+    (nie OpenAPI), żeby monitoring nie rozszerzał publicznego kontraktu HTTP.
+    """
+    gate = version_gate_status()
+    expected = gate.get("expected") or "unset"
+    if not gate.get("enabled"):
+        gate_state = "disabled"
+    elif gate.get("actual") is None:
+        gate_state = "unchecked"
+    elif gate.get("ok"):
+        gate_state = "ok"
+    else:
+        gate_state = "mismatch"
     return [
         "# HELP fone_recovered_jobs_total Liczba jobów oznaczonych jako interrupted przy starcie.",
         "# TYPE fone_recovered_jobs_total counter",
         f"fone_recovered_jobs_total {_recovery_counters['jobs']}",
+        "# HELP fone_build_info Wersja fone i oczekiwana wersja procesu one (pin kompatybilności).",
+        "# TYPE fone_build_info gauge",
+        f'fone_build_info{{fone_version="{__version__}",one_expected_version="{expected}"}} 1',
+        "# HELP fone_one_version_gate_state Stan bramy wersji procesu one: ok|mismatch|unchecked|disabled.",
+        "# TYPE fone_one_version_gate_state gauge",
+        f'fone_one_version_gate_state{{state="{gate_state}"}} 1',
     ]
 
 
@@ -150,7 +172,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(
     title="One RPC Bridge",
     description="FastAPI proxy HTTP ↔ JSON-lines stdio for `one --mode rpc`",
-    version="1.0.2",
+    # Wersja FONE (nie wersja `one`): single-source w `fone/__init__.py`.
+    version=__version__,
     lifespan=lifespan,
 )
 

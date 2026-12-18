@@ -317,6 +317,15 @@ deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzen
 - **Nigdy** nie zapisuj sekretów (kluczy API, tokenów) do plików ani logów. Logi przechodzą przez `fone.redact`; nowe miejsca logowania też muszą.
 - Nie commituj `.env`, `data/`, `venv/`, `app.log`.
 - Zmiana konfiguracji wymaga restartu; błędne env zatrzymuje start (fail-fast).
+- Wersjonowanie jest osobne dla obu pakietów: wersja fone to
+  `fone/__init__.py:__version__` (`/health`, OpenAPI), wersja ONE to
+  `one/config.py:VERSION` w korzeniu repo. Pin `ONE_AGENT_VERSION` musi równać się
+  `VERSION`; pilnują tego assert buildu obrazu, `tests/test_rpc_contract.py` i
+  `tests/test_versioning.py`. Zmiana tylko testów/refactoru/comments w `services/fone`
+  nie podbija wersji ONE i nie wymaga wpisu w CHANGELOG korzenia; zmiana FONE
+  wymaga wpisu w `services/fone/CHANGELOG.md`.
+- Nie dodawaj `one-agent` do zależności FONE (`pyproject.toml`) ani instalacji
+  `one-agent==<pin>` z PyPI w `Dockerfile` — ONE jest procesem na `$PATH`.
 - Nie skaluj horyzontalnie: SQLite + wolumen = jedna replika.
 - Zachowaj kolejność warstw HTTP (rate limit → auth → hardening → request context) i nie loguj nagłówków `Authorization`.
 - Przed zmianą zachowania uruchom pełny suite; testy integracyjne tylko z realnym `one`.

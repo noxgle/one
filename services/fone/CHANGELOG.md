@@ -4,6 +4,45 @@ Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
 [Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
 zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
+## [Unreleased]
+
+### Added
+
+- **Migracja do monorepo `one`** — fone mieszka w `services/fone/`, a obraz buduje
+  `one-agent` z kodu tego samego commitu (`docker build -f services/fone/Dockerfile .`
+  z korzenia repo). `ARG ONE_AGENT_VERSION` jest teraz **pinem kompatybilności**,
+  który musi równać się `VERSION` w `one/config.py`; pilnują go assert buildu obrazu,
+  `tests/test_rpc_contract.py::test_pin_matches_one_version_in_monorepo`
+  i `tests/test_versioning.py`.
+- **Startowa brama wersji procesu `one`** (`fone/version_gate.py`,
+  `FONE_ONE_VERSION`): przy niezgodnej wersji worker nie spawnuje procesu, log ma
+  jeden zredagowany komunikat, `/ready` melduje `process_pool: false`. Brama jest
+  wyłączona przy pustym `FONE_ONE_VERSION` (kompatybilność w przód).
+- **Osobne wersjonowanie FONE i ONE** (`fone/__init__.py:__version__`): `/health`
+  i OpenAPI raportują wersję fone, a wersja/pin `one` jest raportowany osobno przez
+  `/metrics` (`fone_build_info`, `fone_one_version_gate_state`).
+- `scripts/test.sh fone` i `scripts/test.sh fone-rpc` — pulpity FONE uruchamiane
+  własnym venvem (`services/fone/.venv`, override `FONE_PYTHON`).
+- Selektor `scripts/test_changed.py` rozpoznaje granicę ONE–FONE: zmiana
+  `services/fone/**` wymaga suicie FONE (nie testów korzenia), a zmiana
+  `one/core/**` lub `one/modes/rpc_mode.py` dodatkowo kontraktu RPC FONE.
+- CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
+  oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
+  granicznych.
+
+### Changed
+
+- `Dockerfile.test` buduje obraz testowy z kontekstu korzenia repo; osobny
+  `Dockerfile.test.dockerignore` został usunięty na rzecz reguł w `.dockerignore`
+  korzenia.
+
+### Notes
+
+- Testy `integration` (marker) pozostają opt-in i wymagają osiągalnego backendu
+  modelu: `services/fone/scripts/docker_integration.sh`.
+- Publiczne kontrakty HTTP (`/health`, `/ready`, `/metrics`, `/v1/*`, legacy) bez
+  zmian poza opisanymi wyżej polami wersji w `/metrics`.
+
 ## [1.0.2] — 2026-12-09
 
 Aktualizacja agenta: `one-agent` 0.1.106 → 0.1.162 (PyPI, 2026-12-05).

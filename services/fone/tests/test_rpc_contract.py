@@ -140,6 +140,38 @@ def _require_pinned_one() -> None:
         )
 
 
+def _monorepo_root() -> Path | None:
+    """Korzeń monorepo (katalog z `one/config.py`) albo ``None`` w obrazie Docker."""
+    for candidate in (_REPO_ROOT, *_REPO_ROOT.parents):
+        if (candidate / "one" / "config.py").is_file():
+            return candidate
+    return None
+
+
+def test_pin_matches_one_version_in_monorepo() -> None:
+    """W monorepo pin kompatybilności musi równać się `VERSION` z `one/config.py`.
+
+    W obrazie Docker robi to assert buildu (`docker build` — instalacja z lokalnego
+    źródła); tutaj pilnujemy tego w repo, żeby podniesienie `VERSION` w ONE nie
+    przeszło bez aktualizacji pinu FONE (i odwrotnie). W obrazie testowym, gdzie
+    źródła ONE nie ma, test pomija się zamiast kłamać.
+    """
+    root = _monorepo_root()
+    if root is None:
+        pytest.skip("brak źródła ONE (korzeń monorepo) — sprawdzane przez assert buildu obrazu")
+
+    source = (root / "one" / "config.py").read_text(encoding="utf-8")
+    match = re.search(r'^VERSION\s*=\s*"([0-9.]+)"', source, flags=re.MULTILINE)
+    assert match, "one/config.py nie deklaruje VERSION w oczekiwanym formacie"
+    declared = match.group(1)
+    pinned = _pinned_version()
+    assert pinned == declared, (
+        f"pin ONE_AGENT_VERSION={pinned!r} (services/fone/Dockerfile) != "
+        f"one/config.py VERSION={declared!r}; zaktualizuj Dockerfile, compose.yml "
+        "i .env.example razem z podbiciem wersji ONE"
+    )
+
+
 # ── Fixture'y eventów ────────────────────────────────────────────────────
 
 

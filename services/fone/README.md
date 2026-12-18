@@ -334,6 +334,7 @@ Pełne opisy znajdują się w docstringu `fone/config.py`. Poniżej najważniejs
 | `FONE_IMAGE_TAG` | `local` | Tag obrazu (`fone:<tag>`) |
 | `FONE_VOLUME_NAME` | `fone-data` | Nazwa wolumenu danych |
 | `ONE_AGENT_VERSION` | `0.1.178` | Build arg i dokumentowany pin: wersja `one-agent` zbudowana z kodu tego commitu (musi równać się `VERSION` w `one/config.py`) |
+| `FONE_ONE_VERSION` | `0.1.178` (z obrazu/compose) | Startowa brama wersji procesu `one`: niezgodna wersja = worker nie startuje; puste = brama wyłączona |
 
 #### Aplikacja
 
@@ -632,6 +633,26 @@ docker compose up -d --force-recreate  # po zmianie .env
   niezdatna.
 - Metryki: `GET /metrics` — m.in. `fone_rpc_unparseable_total`,
   `fone_recovered_jobs_total`, głębokość kolejek.
+### Wersjonowanie FONE i ONE
+
+- Wersja **fone** (SemVer) ma jedno źródło: `fone/__init__.py:__version__`. Czytają
+  ją `pyproject.toml` (spójność pilnuje `tests/test_versioning.py`), OpenAPI
+  (`/openapi.json`) i `GET /health`.
+- Wersja **one** to osobny pakiet (`one-agent`, `one/config.py:VERSION` w korzeniu
+  repo). FONE **nie** zależy od niego — `one` jest procesem na `$PATH`, a pin
+  kompatybilności to `ONE_AGENT_VERSION` (równy `VERSION`) + `FONE_ONE_VERSION`
+  (brama wersji workera).
+- `/health` raportuje wersję fone. Wersję `one` i stan bramy wersji raportuje
+  `/metrics`: `fone_build_info{fone_version=…,one_expected_version=…}` oraz
+  `fone_one_version_gate_state{state="ok|mismatch|unchecked|disabled"}`.
+- **Zmiana tylko testów FONE nie podbija wersji ONE.** Testy-only / refactor-only /
+  comment-only zmiany w `services/fone` nie wymagają wpisu w CHANGELOG korzenia ani
+  podbicia `VERSION` ONE. Podbicie wersji fone wymaga wpisu w `services/fone/CHANGELOG.md`;
+  podbicie wersji ONE wymaga wpisu w CHANGELOG korzenia i aktualizacji pinu
+  (`Dockerfile`, `compose.yml`, `.env.example`) — `tests/test_rpc_contract.py` i
+  `tests/test_versioning.py` zatrzymują niezgodność.
+- Tagi release (`one-v*`, `fone-v*`) tylko na wyraźne żądanie użytkownika.
+
 - Upgrade `one-agent`: zmień pin, zbuduj obraz z osobnym tagiem, uruchom testy
   kontraktu i smoke, dopiero potem wdróż. Procedura:
   [`docs/DEPLOY.md`](docs/DEPLOY.md) (sekcja 8).
