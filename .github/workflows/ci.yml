@@ -59,7 +59,11 @@ jobs:
         run: |
           git fetch origin "${{ github.base_ref }}"
           . .venv/bin/activate
-          python scripts/test_changed.py --base "origin/${{ github.base_ref }}" --dry-run
+          # --no-fone: this job has no FONE venv and FONE suites are exercised by
+          # .github/workflows/fone.yml. The selection report still names the required
+          # FONE suites; only the command itself is skipped, so an informational step
+          # cannot fail on a missing interpreter.
+          python scripts/test_changed.py --base "origin/${{ github.base_ref }}" --dry-run --no-fone
 
       - name: Run full test suite
         env:
@@ -97,6 +101,15 @@ jobs:
           python -m venv .venv
           . .venv/bin/activate
           pip install -e .[dev]
+
+      # The selector requires a FONE interpreter whenever the change touches
+      # `services/fone/**` or the RPC boundary, and exits 2 when it cannot find one —
+      # pretending the service was untested is the intended loud failure. Here it is
+      # provided for real: the FONE suites selected below are its own venv's suites.
+      - name: Install the FONE package (own venv)
+        run: |
+          python -m venv services/fone/.venv
+          services/fone/.venv/bin/pip install -e "services/fone[dev]"
 
       - name: Run change-relevant tests
         env:

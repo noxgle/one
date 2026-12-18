@@ -5,10 +5,12 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
+from scripts import test_changed
 from scripts.test_changed import (
     FONE_CONTRACT_MODULES,
     FONE_RULES,
@@ -19,6 +21,37 @@ from scripts.test_changed import (
 )
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def fone_interpreter_stub(tmp_path: Path) -> Path:
+    """Executable stand-in for a FONE interpreter: only its path and existence matter.
+
+    The selector's FONE commands must be testable in any checkout. Asserting against the
+    host's `services/fone/.venv` would pass locally and fail in CI, which says nothing
+    about the change under test. The real FONE suites are run by `scripts/test.sh fone`.
+    """
+    stub = tmp_path / "fone-venv" / "bin" / "python"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+@pytest.fixture
+def fake_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Repo root whose FONE venv exists, for tests that check how it is resolved.
+
+    `fone_commands()` resolves the default interpreter from the module-level `REPO_ROOT`,
+    so only a fake root can prove the path it builds.
+    """
+    root = tmp_path / "repo"
+    stub = root / "services" / "fone" / ".venv" / "bin" / "python"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setattr(test_changed, "REPO_ROOT", root)
+    return root
 
 
 AVAILABLE = {
@@ -348,6 +381,26 @@ def test_fone_contract_modules_exist_in_the_service() -> None:
         assert (REPO_ROOT / "services" / "fone" / module).is_file(), module
 
 
+def test_selector_contract_modules_match_test_sh_fone_rpc() -> None:
+    """`scripts/test.sh fone-rpc` and the selector must run the same FONE contract set.
+
+    The suites in `scripts/test.sh` are hand-maintained lists. When a new FONE-side test
+    for the ONE-FONE boundary is added (e.g. `tests/test_protocol_handshake.py`), both
+    lists must be updated: otherwise a maintainer following `test-changed.sh` output
+    silently skips the test that CI runs, and the drift is invisible.
+    """
+    script = (REPO_ROOT / "scripts" / "test.sh").read_text(encoding="utf-8")
+    block = script.split("    fone-rpc)", 1)
+    assert len(block) == 2, "no `fone-rpc` suite in scripts/test.sh"
+    listed = block[1].split(";;", 1)[0]
+    from_script = set(re.findall(r"tests/test_[a-z0-9_]+\.py", listed))
+    assert from_script == set(FONE_CONTRACT_MODULES), (
+        "scripts/test.sh fone-rpc and FONE_CONTRACT_MODULES disagree: "
+        f"script-only={sorted(from_script - set(FONE_CONTRACT_MODULES))} "
+        f"selector-only={sorted(set(FONE_CONTRACT_MODULES) - from_script)}"
+    )
+
+
 def test_every_fone_rule_resolves_to_a_known_suite() -> None:
     for rule in FONE_RULES:
         assert rule.suites, rule.name
@@ -362,7 +415,9 @@ def test_fone_rule_path_patterns_are_repo_relative() -> None:
             assert pattern.startswith(("one/", "services/fone/", "pyproject.toml", ".dockerignore"))
 
 
-def test_fone_commands_use_the_service_venv_and_stay_in_the_service(monkeypatch) -> None:
+def test_fone_commands_use_the_service_venv_and_stay_in_the_service(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
     monkeypatch.delenv("FONE_PYTHON", raising=False)
     selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
     commands = fone_commands(selection)
@@ -373,7 +428,9 @@ def test_fone_commands_use_the_service_venv_and_stay_in_the_service(monkeypatch)
     assert not any(arg.startswith("tests/") for arg in args)
 
 
-def test_fone_commands_narrow_to_contract_modules_for_rpc_changes(monkeypatch) -> None:
+def test_fone_commands_narrow_to_contract_modules_for_rpc_changes(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
     monkeypatch.delenv("FONE_PYTHON", raising=False)
     selection = select_tests(["one/modes/rpc_mode.py"], available_tests=set(AVAILABLE))
     commands = fone_commands(selection)
@@ -381,7 +438,9 @@ def test_fone_commands_narrow_to_contract_modules_for_rpc_changes(monkeypatch) -
     assert set(FONE_CONTRACT_MODULES) <= set(commands[0])
 
 
-def test_missing_fone_interpreter_yields_no_commands(monkeypatch) -> None:
+def test_missing_fone_interpreter_yields_no_commands(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
     monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
     selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
     assert fone_commands(selection) == []
@@ -406,9 +465,12 @@ def test_fone_image_trigger_is_empty_for_service_only_changes() -> None:
     assert fone_image_trigger_paths(["services/fone/fone/jobs.py", "services/fone/tests/test_api_jobs.py"]) == ()
 
 
-def test_cli_reports_fone_suite_and_command(monkeypatch, capsys) -> None:
-    from scripts import test_changed
-
+def test_cli_reports_fone_suite_and_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fone_interpreter_stub: Path
+) -> None:
+    # The real root is kept: `main()` scans `tests/` for available test modules, and the
+    # interpreter is the stub so the command exists in a checkout without a FONE venv.
+    monkeypatch.setenv("FONE_PYTHON", str(fone_interpreter_stub))
     monkeypatch.setattr(
         test_changed,
         "detect_changed_files",
@@ -424,9 +486,9 @@ def test_cli_reports_fone_suite_and_command(monkeypatch, capsys) -> None:
     assert "fone command (cwd services/fone):" in out
 
 
-def test_cli_no_fone_flag_skips_fone_command(monkeypatch, capsys) -> None:
-    from scripts import test_changed
-
+def test_cli_no_fone_flag_skips_fone_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     monkeypatch.setattr(
         test_changed,
         "detect_changed_files",
@@ -441,9 +503,10 @@ def test_cli_no_fone_flag_skips_fone_command(monkeypatch, capsys) -> None:
     assert "tests/test_rpc_mode.py" in out
 
 
-def test_cli_fails_when_required_fone_suite_has_no_interpreter(monkeypatch, capsys) -> None:
-    from scripts import test_changed
-
+def test_cli_fails_when_required_fone_suite_has_no_interpreter(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An override that does not exist must win over any ambient venv in the checkout.
     monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
     monkeypatch.setattr(
         test_changed,
@@ -456,9 +519,10 @@ def test_cli_fails_when_required_fone_suite_has_no_interpreter(monkeypatch, caps
     assert "no FONE interpreter found" in capsys.readouterr().err
 
 
-def test_cli_fone_only_skips_root_command(monkeypatch, capsys) -> None:
-    from scripts import test_changed
-
+def test_cli_fone_only_skips_root_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fone_interpreter_stub: Path
+) -> None:
+    monkeypatch.setenv("FONE_PYTHON", str(fone_interpreter_stub))
     monkeypatch.setattr(
         test_changed,
         "detect_changed_files",
@@ -490,3 +554,44 @@ def test_dry_run_cli_reports_selection_without_running(monkeypatch, capsys) -> N
     assert "changed: one/tools/bash.py" in out
     assert "tests/test_tools.py" in out
     assert "command: python -m pytest -q tests/test_tools.py" in out
+
+
+def _env_entries(node: object, path: str) -> list[tuple[str, str, str]]:
+    """Collect (file-path, variable, value) for every `env:` mapping in a workflow tree."""
+    found: list[tuple[str, str, str]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "env" and isinstance(value, dict):
+                for name, raw in value.items():
+                    if isinstance(raw, str):
+                        found.append((path, name, raw))
+            else:
+                found.extend(_env_entries(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            found.extend(_env_entries(item, f"{path}[{index}]"))
+    return found
+
+
+def test_workflow_env_blocks_never_rely_on_shell_variable_expansion() -> None:
+    """`env:` values are literal: Actions does not expand `${PATH}`-style shell variables.
+
+    `PATH: ${{ github.workspace }}/.venv/bin:${PATH}` looked correct and silently replaced
+    PATH with the literal string `<workspace>/.venv/bin:${PATH}`, so every command in that
+    step failed (`dirname: not found`) and the FONE job reported a missing venv. A value
+    may use `${{ }}` expressions; a shell `$VAR`/`${VAR}` belongs in the `run:` block, where
+    the shell actually evaluates it.
+    """
+    import yaml
+
+    offenders: list[str] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        tree = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        for path, name, raw in _env_entries(tree, workflow.name):
+            stripped = raw.replace("${{", "").replace("}}", "")
+            if "$" in stripped:
+                offenders.append(f"{workflow.name}: {path} env {name}={raw!r}")
+    assert not offenders, (
+        "workflow env values must not contain shell variables (Actions treats them "
+        f"literally): {offenders}"
+    )

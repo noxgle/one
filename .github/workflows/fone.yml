@@ -135,8 +135,14 @@ jobs:
       - name: Run the FONE RPC contract and version-pin checks
         env:
           ONE_CODING_AGENT_DIR: ${{ runner.temp }}/fone-agent-dir
-          PATH: ${{ github.workspace }}/.venv/bin:${PATH}
-        run: scripts/test.sh fone-rpc
+        run: |
+          # `one` must be on PATH: the contract and version-pin tests resolve it with
+          # `shutil.which("one")`. PATH cannot be set in this step's `env:` block —
+          # Actions does not expand `${PATH}` there, so PATH would become the literal
+          # string "<workspace>/.venv/bin:${PATH}" and every command in the step would
+          # fail (`dirname: not found`), reported as a missing FONE venv.
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          scripts/test.sh fone-rpc
 
   # Build the FONE image from this commit and smoke it. Runs only when the
   # image/packaging boundary changed (see the `changes` job).

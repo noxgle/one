@@ -548,6 +548,7 @@ FONE_CONTRACT_MODULES: tuple[str, ...] = (
     "tests/test_rpc_contract.py",
     "tests/test_rpc_contract_commands.py",
     "tests/test_protocol_models.py",
+    "tests/test_protocol_handshake.py",
     "tests/test_one_version.py",
 )
 

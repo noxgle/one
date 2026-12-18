@@ -71,6 +71,13 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   modelu: `services/fone/scripts/docker_integration.sh`.
 - Publiczne kontrakty HTTP (`/health`, `/ready`, `/metrics`, `/v1/*`, legacy) bez
   zmian poza opisanymi wyżej polami wersji w `/metrics`.
+- Review T043/T063 naprawił CI po stronie FONE: w jobsie `fone-rpc-contract`
+  executable `one` jest eksportowany przez `PATH` w bloku `run:` (wartość `env:`
+  Actions traktuje dosłownie, więc `${PATH}` nie był rozwijany i jobs raportował
+  brak venvu FONE). `scripts/test_changed.py` dołącza `tests/test_protocol_handshake.py`
+  do zestawu kontraktów FONE, a macierz `test-changed` w `.github/workflows/ci.yml`
+  instaluje FONE własnym venvem — bez interpretera selektor wychodzi z kodem 2 zamiast
+  udawać, że serwis był testowany.
 
 ## [1.0.2] — 2026-12-09
 

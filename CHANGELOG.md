@@ -176,6 +176,23 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **FONE CI and the change-aware selector after the T043/T063 review** — the
+  `fone-rpc-contract` job set `PATH` in a step `env:` block
+  (`PATH: ${{ github.workspace }}/.venv/bin:${PATH}`); Actions treats `env:` values
+  literally, so PATH became that string with an unexpanded `${PATH}` and every command
+  in the step failed (`dirname: not found`) while reporting a missing FONE venv. The
+  `one` executable is now exported inside the `run:` block, which is where the
+  contract and version-pin tests need it (`shutil.which("one")`). The `test-changed`
+  matrix jobs install the FONE package in its own venv, because `scripts/test_changed.py`
+  exits 2 for an RPC-boundary change when no FONE interpreter exists; the informational
+  selection step in `test-base` passes `--no-fone` instead. `FONE_CONTRACT_MODULES`
+  now includes `services/fone/tests/test_protocol_handshake.py`, so a `one/core/**` or
+  `one/modes/rpc_mode.py` change selects the same FONE contract set that
+  `scripts/test.sh fone-rpc` runs, and a new test fails if the two lists drift apart.
+  Selector tests stopped depending on the checkout's own `services/fone/.venv`
+  (interpreter stubs), and a regression test rejects shell `$VAR`/`${VAR}` in any
+  workflow `env:` block.
+
 - **Long-session TUI CPU saturation and lost tail-follow** — the legacy
   transcript renderer no longer serializes `TuiSessionView.snapshot` on hot paths
   (`_trim_stream`, spinner tick, history rendering); it reads the detached
