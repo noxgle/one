@@ -41,6 +41,8 @@ FONE_COMMAND_CATALOG = (
     "steer",
     "follow_up",
     "abort",
+    # T043: addytywny handshake protokołu, wysyłany best-effort przy starcie workera.
+    "get_protocol_info",
 )
 
 
@@ -180,6 +182,34 @@ def test_get_pending_questions_returns_questions_list(tmp_path: Path) -> None:
     _assert_response_frame(frame, command="get_pending_questions")
     assert isinstance(frame["data"], dict) and "questions" in frame["data"], (
         f"{_DRIFT}: get_pending_questions nie zwraca data.questions: {frame['data']!r}"
+    )
+
+
+def test_get_protocol_info_is_correlated_and_reports_versions(tmp_path: Path) -> None:
+    """Handshake protokołu (T043): ramka `response` z `protocolVersion` i `capabilities`."""
+
+    async def run() -> dict[str, Any]:
+        bridge = await _bridge(_cmd("happy"), tmp_path)
+        try:
+            return await _command(bridge, "proto1", "get_protocol_info")
+        finally:
+            await bridge.stop()
+
+    frame = asyncio.run(run())
+    _assert_response_frame(frame, command="get_protocol_info")
+    assert frame["success"] is True, f"{_DRIFT}: handshake odrzucony: {frame}"
+    data = frame["data"]
+    for key in ("protocolVersion", "minProtocolVersion", "maxProtocolVersion", "oneVersion", "capabilities"):
+        assert key in data, f"{_DRIFT}: brak pola {key!r} w data: {sorted(data)}"
+    assert isinstance(data["protocolVersion"], int), f"{_DRIFT}: protocolVersion nie jest int"
+    assert isinstance(data["capabilities"], list), f"{_DRIFT}: capabilities nie jest listą"
+    assert data["protocolVersion"] == 1, (
+        f"{_DRIFT}: oczekiwano protocolVersion=1 (ramka bez zmian), jest {data['protocolVersion']}"
+    )
+    assert data["minProtocolVersion"] <= data["protocolVersion"] <= data["maxProtocolVersion"]
+    assert set(FONE_COMMAND_CATALOG) <= set(data["capabilities"]), (
+        f"{_DRIFT}: capabilities nie obejmuje komend, które FONE wysyła: "
+        f"{sorted(set(FONE_COMMAND_CATALOG) - set(data['capabilities']))}"
     )
 
 

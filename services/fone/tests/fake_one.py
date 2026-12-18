@@ -66,6 +66,23 @@ SCENARIOS = {
     "error": "error.jsonl",
 }
 
+#: Komendy, które ten fake realnie obsługuje (dispatch poniżej) — katalog FONE
+#: (T005) plus `get_protocol_info` (T043). `get_messages` jest tu dlatego, że
+#: fake też go obsługuje; `--protocol-capabilities` pozwala zgłosić inną listę,
+#: żeby testować niedopasowanie declarations-vs-realność.
+FAKE_ADVERTISED_COMMANDS = (
+    "prompt",
+    "wait_for_idle",
+    "get_last_assistant_text",
+    "get_state",
+    "get_messages",
+    "get_pending_questions",
+    "steer",
+    "follow_up",
+    "abort",
+    "get_protocol_info",
+)
+
 RESULT_TEXTS = {
     "happy": "ok",
     "tool": "Plik zawiera: hello",
@@ -163,8 +180,40 @@ def main() -> None:
         default=None,
         help="Zapisz listę attachments z ostatniego promptu jako JSON do PATH.",
     )
+    parser.add_argument(
+        "--protocol-version",
+        type=int,
+        default=1,
+        help="Zgłoś tę wersję protokołu w get_protocol_info (testy niedopasowania).",
+    )
+    parser.add_argument(
+        "--protocol-max-version",
+        type=int,
+        default=None,
+        help="maxProtocolVersion w get_protocol_info (domyślnie = --protocol-version).",
+    )
+    parser.add_argument(
+        "--protocol-capabilities",
+        type=str,
+        default=None,
+        help="Lista capabilities get_protocol_info po przecinku (testy brakujących komend).",
+    )
+    parser.add_argument(
+        "--no-protocol-info",
+        action="store_true",
+        default=False,
+        help="Udostępnij build ONE sprzed T043: get_protocol_info to nieznana komenda.",
+    )
     args = parser.parse_args()
     fail_command = args.fail_command
+
+    #: Komendy, które ten fake rozpoznaje — katalog FONE (T005) plus handshake.
+    #: `--protocol-capabilities` nadpisuje listę bez zmiany realnego dispatchu.
+    advertised_capabilities = FAKE_ADVERTISED_COMMANDS
+    if args.protocol_capabilities is not None:
+        advertised_capabilities = tuple(
+            item.strip() for item in args.protocol_capabilities.split(",") if item.strip()
+        )
 
     # --exit-now: natychmiastowy exit bez odpowiedzi
     if args.exit_now:
@@ -511,6 +560,33 @@ def main() -> None:
                         "success": True,
                         "data": {"questions": ([{"questionId": "q1", "question": args.pending_question}]
                                                if args.pending_question is not None else [])},
+                    },
+                    ensure_ascii=False,
+                )
+            )
+
+        elif cmd_type == "get_protocol_info" and not args.no_protocol_info:
+            # Handshake protokołu (T043). `--no-protocol-info` symuluje build
+            # ONE sprzed T043: odpowiedź idzie do gałęzi „nieznana komenda”.
+            max_version = (
+                args.protocol_max_version
+                if args.protocol_max_version is not None
+                else args.protocol_version
+            )
+            emit(
+                json.dumps(
+                    {
+                        "id": cmd_id,
+                        "type": "response",
+                        "command": "get_protocol_info",
+                        "success": True,
+                        "data": {
+                            "protocolVersion": args.protocol_version,
+                            "minProtocolVersion": args.protocol_version,
+                            "maxProtocolVersion": max_version,
+                            "oneVersion": fake_one_version(),
+                            "capabilities": sorted(advertised_capabilities),
+                        },
                     },
                     ensure_ascii=False,
                 )

@@ -215,7 +215,8 @@ case "$suite" in
         cd "$ROOT_DIR/services/fone"
         exec "$FONE_PYTHON" -m pytest -q -p no:cacheprovider \
             tests/test_rpc_contract.py tests/test_rpc_contract_commands.py \
-            tests/test_protocol_models.py tests/test_one_version.py "$@"
+            tests/test_protocol_models.py tests/test_protocol_handshake.py \
+            tests/test_one_version.py "$@"
         ;;
     failed|last)
         set -- --lf "$@"

@@ -33,6 +33,7 @@ from .models import (
     StatusResponse,
     set_max_message_bytes,
 )
+from .protocol_handshake import protocol_handshake_metric_lines, protocol_handshake_status
 from .ratelimit import RateLimiter, build_metrics_router, install_rate_limit
 from .redact import redact
 from .rpc_bridge import RpcBridgeManager, RpcCommand
@@ -127,6 +128,9 @@ def _extra_metrics() -> list[str]:
     return [
         *_startup_metrics(),
         *_dynamic_metrics(),
+        # Handshake protokołu (T043): stan strony `one` meldowany przy scrapie,
+        # wyłącznie z zapamiętanego werdyktu — /metrics nie wykonuje RPC.
+        *protocol_handshake_metric_lines(),
         *metrics_registry.render_lines(),
     ]
 
@@ -263,6 +267,10 @@ async def status():
     """Status legacy mostu RPC oraz kolejki.
 
     Deprecated: do monitoringu używaj ``/ready`` i ``/metrics``.
+
+    Pole ``protocol`` (addytywne, T043) melduje stan handshake'u
+    ``get_protocol_info`` zapamiętany przez workerów — bez żadnego RPC i bez
+    subprocessa. Niedopasowanie nie zmienia ``running`` ani nie blokuje workera.
     """
     bridge = _get_bridge()
     info = bridge.status()
@@ -273,6 +281,7 @@ async def status():
         queue_size=info.get("queue_size", 0),
         active_tasks=info.get("active_tasks", 0),
         max_concurrent=info.get("max_concurrent", 1),
+        protocol=protocol_handshake_status(),
     )
 
 

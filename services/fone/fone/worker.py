@@ -21,6 +21,7 @@ from typing import Any
 
 from fone.metrics import worker_restarts_total
 from fone.models import RpcCommand
+from fone.protocol_handshake import record_protocol_handshake
 from fone.redact import redact
 from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
 from fone.sessions import SessionNotFoundError, SessionRegistry
@@ -357,6 +358,9 @@ class SessionWorker:
             self._ping(timeout=self._accept_timeout),
             timeout=self._accept_timeout,
         )
+        # Handshake protokołu (T043) dopiero po pingu liveness: most odpowiada,
+        # więc odpowiedź ma sens, a jej brak nie może uniemożliwić startu.
+        await self._query_protocol_info()
 
     async def ensure_ready(self, timeout: float = 30.0) -> None:
         """Zapewnij, że worker jest gotowy (READY).
@@ -660,6 +664,31 @@ class SessionWorker:
         result = await self._bridge.send_command(cmd, timeout=timeout)
         self._refresh_session_info(result)
         return result
+
+    async def _query_protocol_info(self) -> None:
+        """Best-effort handshake protokołu (T043) — loguje i raportuje, nie blokuje.
+
+        ``get_protocol_info`` jest addytywne (ONE odpowiada na nie nie znaną
+        komendą jak na każdą inną), więc każdy wynik jest akceptowalny:
+        timeout, śmierć procesu, ``success=false`` i brak ``data`` są oceniane
+        przez ``fone/protocol_handshake.py`` i meldowane w logu, ``/status``
+        oraz ``/metrics``. Metoda NIE podnosi wyjątku i NIE zmienia stanu
+        workera: niedopasowanie protokołu nie zastępuje bramy wersji (ADR-M03).
+        """
+        bridge = self._bridge
+        if bridge is None:
+            return
+        cmd = RpcCommand(id=f"{self._session_id}:protocol", type="get_protocol_info")
+        try:
+            result = await bridge.send_command(cmd, timeout=self._accept_timeout)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            record_protocol_handshake(
+                {"success": False, "error": f"{exc.__class__.__name__}: {exc}"}
+            )
+            return
+        record_protocol_handshake(result)
 
     # ── Stop ────────────────────────────────────────────────────────────
 

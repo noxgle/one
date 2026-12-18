@@ -189,6 +189,14 @@ class StatusResponse(BaseModel):
     queue_size: int = Field(default=0, description="Liczba zadań w kolejce oczekujących.")
     active_tasks: int = Field(default=0, description="Liczba zadań właśnie wykonywanych.")
     max_concurrent: int = Field(default=1, description="Maksymalna liczba jednoczesnych zadań z config.json.")
+    protocol: dict[str, Any] = Field(
+        default_factory=dict,
+        description=(
+            "Stan handshake'u protokołu RPC (T043): stan (`ok|mismatch|unsupported|unknown`), "
+            "wersja protokołu fone i `one`, liczba zadeklarowanych capabilities, brakujące "
+            "komendy i zredagowany komunikat. Nigdy nie blokuje workera."
+        ),
+    )
 
 
 class QuestionRequest(BaseModel):
