@@ -212,6 +212,15 @@ def _normalize_event(obj: dict[str, Any]) -> dict[str, Any]:
         # cannot be a golden value.
         if "prefixHash" in cleaned:
             cleaned["prefixHash"] = "<prefix-hash>"
+    if cleaned.get("command") == "get_protocol_info" and isinstance(cleaned.get("data"), dict):
+        # The handshake snapshot is a protocol contract: protocolVersion and the
+        # capability list stay golden.  `oneVersion` is the application release
+        # and changes on every release, so pinning it here would force a snapshot
+        # diff for an unrelated version bump.
+        data = dict(cleaned["data"])
+        if "oneVersion" in data:
+            data["oneVersion"] = "<one-version>"
+        cleaned["data"] = data
     return cleaned
 
 
@@ -290,3 +299,52 @@ async def test_rpc_conversation_snapshot_error(
     assert prompt_resp and prompt_resp[0]["success"] is True
 
     _check_snapshot("conversation_error", _snapshot_text(raw))
+
+
+@pytest.mark.asyncio
+async def test_rpc_protocol_info_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Golden frame for the `get_protocol_info` handshake (T043).
+
+    The snapshot is the additive protocol contract: the frame shape plus the
+    advertised `protocolVersion`/capability list.  `oneVersion` is normalized to
+    `<one-version>` because it is the application release, not the protocol.
+    Only handshake commands are fed here: `get_state` carries a per-session UUID
+    and cannot be golden (the existing conversation snapshots already cover the
+    other frame shapes).  The second line has no `id`, which pins the unchanged
+    correlation framing.
+    """
+    session = _mk_session(tmp_path)
+    _responses, raw = await _run_rpc(
+        monkeypatch, capsys, session,
+        [
+            json.dumps({"type": "get_protocol_info", "id": "h1"}),
+            json.dumps({"type": "get_protocol_info"}),
+        ],
+    )
+    _check_snapshot("protocol_info", _snapshot_text(raw))
+
+
+def test_rpc_protocol_info_snapshot_matches_rpc_commands() -> None:
+    """The golden capability list must equal what the handshake advertises today."""
+    import inspect
+    import re
+
+    from one.modes import rpc_mode
+
+    golden = SNAPSHOT_DIR / "protocol_info.jsonl"
+    if not golden.exists():
+        pytest.fail(f"missing snapshot {golden} — run with ONE_UPDATE_SNAPSHOTS=1 to create it")
+    frame = json.loads(golden.read_text(encoding="utf-8").splitlines()[0])
+    assert frame.get("command") == "get_protocol_info"
+    assert frame.get("success") is True
+    data = frame["data"]
+    assert data["protocolVersion"] == rpc_mode.PROTOCOL_VERSION
+    assert data["capabilities"] == sorted(rpc_mode.RPC_COMMANDS)
+    # The golden file is the drift witness for the framing itself.
+    source = inspect.getsource(rpc_mode.run_rpc_mode)
+    recognized = set(re.findall(r'ctype\s*==\s*"([A-Za-z0-9_]+)"', source))
+    for group in re.findall(r'ctype\s+in\s*\{([^}]*)\}', source):
+        recognized.update(re.findall(r'"([A-Za-z0-9_]+)"', group))
+    assert sorted(recognized | {rpc_mode.RPC_COMMAND_CAPABILITY}) == data["capabilities"]

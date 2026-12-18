@@ -5,13 +5,53 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from scripts.test_changed import RULES, select_tests
+from scripts import test_changed
+from scripts.test_changed import (
+    FONE_CONTRACT_MODULES,
+    FONE_RULES,
+    RULES,
+    fone_commands,
+    fone_image_trigger_paths,
+    select_tests,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+@pytest.fixture
+def fone_interpreter_stub(tmp_path: Path) -> Path:
+    """Executable stand-in for a FONE interpreter: only its path and existence matter.
+
+    The selector's FONE commands must be testable in any checkout. Asserting against the
+    host's `services/fone/.venv` would pass locally and fail in CI, which says nothing
+    about the change under test. The real FONE suites are run by `scripts/test.sh fone`.
+    """
+    stub = tmp_path / "fone-venv" / "bin" / "python"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    return stub
+
+
+@pytest.fixture
+def fake_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Repo root whose FONE venv exists, for tests that check how it is resolved.
+
+    `fone_commands()` resolves the default interpreter from the module-level `REPO_ROOT`,
+    so only a fake root can prove the path it builds.
+    """
+    root = tmp_path / "repo"
+    stub = root / "services" / "fone" / ".venv" / "bin" / "python"
+    stub.parent.mkdir(parents=True)
+    stub.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setattr(test_changed, "REPO_ROOT", root)
+    return root
 
 
 AVAILABLE = {
@@ -248,6 +288,254 @@ def test_rule_path_patterns_are_repo_relative() -> None:
             assert pattern.startswith(("one/", "tests/")), pattern
 
 
+# ── services/fone boundary (monorepo migration) ──────────────────────────
+
+
+def test_fone_service_change_selects_fone_suites_not_root_tests() -> None:
+    selection = _select(["services/fone/fone/worker.py"])
+    assert not selection.full
+    # No root test module can cover the separate FONE package.
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+    assert not selection.fone_full  # mapped by an explicit rule, not a fallback
+    assert any(rule.startswith("fone-service") for rule in selection.fone_rules)
+
+
+def test_fone_test_module_change_also_requires_the_fone_contract_suite() -> None:
+    selection = _select(["services/fone/tests/test_recovery.py"])
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+
+
+def test_fone_unmapped_path_is_conservative_inside_fone_only() -> None:
+    selection = _select(["services/fone/config.json"])
+    # The root suite cannot cover the FONE package, so it is not scheduled here;
+    # the FONE side falls back to the whole FONE unit suite instead.
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+    assert selection.fone_full
+    assert "no FONE component mapping" in " ".join(selection.fone_rules)
+
+
+def test_rpc_mode_change_requires_root_rpc_tests_and_fone_contract() -> None:
+    selection = _select(["one/modes/rpc_mode.py"])
+    assert not selection.full
+    assert "tests/test_rpc_mode.py" in selection.tests
+    # The RPC contract is the ONE-FONE process boundary.
+    assert selection.fone_suites == ("contract",)
+    assert not selection.fone_full
+    assert any(rule.startswith("one-rpc-boundary") for rule in selection.fone_rules)
+
+
+def test_agent_core_change_requires_fone_contract() -> None:
+    selection = _select(["one/core/agent_session.py"])
+    assert not selection.full
+    assert "tests/test_event_snapshots.py" in selection.tests
+    assert selection.fone_suites == ("contract",)
+    assert any(rule.startswith("one-rpc-boundary") for rule in selection.fone_rules)
+
+
+def test_one_version_change_pins_both_suites() -> None:
+    # one/config.py is a root full-suite trigger and a FONE packaging boundary.
+    selection = _select(["one/config.py"])
+    assert selection.full
+    assert selection.fallback_reason
+    assert selection.fone_suites == ("contract", "unit")
+    assert any(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
+
+
+def test_fone_image_and_compose_changes_require_fone_suites() -> None:
+    selection = _select(["services/fone/Dockerfile", "services/fone/compose.yml"])
+    assert selection.fone_suites == ("contract", "unit")
+    assert all(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
+
+
+def test_fone_documentation_change_selects_no_python_tests() -> None:
+    selection = _select(
+        ["services/fone/README.md", "services/fone/docs/DEPLOY.md", "services/fone/AGENTS.md"]
+    )
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ()
+    assert selection.fone_ignored
+    assert selection.documentation_only
+
+
+def test_website_change_never_selects_fone_suites() -> None:
+    selection = _select(["website/src/content/docs/guides/quickstart.md"])
+    assert not selection.full
+    assert selection.fone_suites == ()
+    assert selection.fone_rules == ()
+
+
+def test_documentation_only_fone_change_does_not_hide_code_change() -> None:
+    selection = _select(["services/fone/docs/RUNBOOK.md", "services/fone/fone/jobs.py"])
+    assert selection.fone_suites == ("contract", "unit")
+    assert selection.documentation_only
+
+
+def test_fone_contract_modules_exist_in_the_service() -> None:
+    for module in FONE_CONTRACT_MODULES:
+        assert (REPO_ROOT / "services" / "fone" / module).is_file(), module
+
+
+def test_selector_contract_modules_match_test_sh_fone_rpc() -> None:
+    """`scripts/test.sh fone-rpc` and the selector must run the same FONE contract set.
+
+    The suites in `scripts/test.sh` are hand-maintained lists. When a new FONE-side test
+    for the ONE-FONE boundary is added (e.g. `tests/test_protocol_handshake.py`), both
+    lists must be updated: otherwise a maintainer following `test-changed.sh` output
+    silently skips the test that CI runs, and the drift is invisible.
+    """
+    script = (REPO_ROOT / "scripts" / "test.sh").read_text(encoding="utf-8")
+    block = script.split("    fone-rpc)", 1)
+    assert len(block) == 2, "no `fone-rpc` suite in scripts/test.sh"
+    listed = block[1].split(";;", 1)[0]
+    from_script = set(re.findall(r"tests/test_[a-z0-9_]+\.py", listed))
+    assert from_script == set(FONE_CONTRACT_MODULES), (
+        "scripts/test.sh fone-rpc and FONE_CONTRACT_MODULES disagree: "
+        f"script-only={sorted(from_script - set(FONE_CONTRACT_MODULES))} "
+        f"selector-only={sorted(set(FONE_CONTRACT_MODULES) - from_script)}"
+    )
+
+
+def test_every_fone_rule_resolves_to_a_known_suite() -> None:
+    for rule in FONE_RULES:
+        assert rule.suites, rule.name
+        assert set(rule.suites) <= {"unit", "contract"}, rule.name
+        assert rule.path_patterns, rule.name
+
+
+def test_fone_rule_path_patterns_are_repo_relative() -> None:
+    for rule in FONE_RULES:
+        for pattern in rule.path_patterns:
+            assert not pattern.startswith("/")
+            assert pattern.startswith(("one/", "services/fone/", "pyproject.toml", ".dockerignore"))
+
+
+def test_fone_commands_use_the_service_venv_and_stay_in_the_service(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
+    monkeypatch.delenv("FONE_PYTHON", raising=False)
+    selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
+    commands = fone_commands(selection)
+    assert len(commands) == 1
+    executable, *args = commands[0]
+    assert executable.endswith("services/fone/.venv/bin/python")
+    # No root test path is ever handed to the FONE interpreter.
+    assert not any(arg.startswith("tests/") for arg in args)
+
+
+def test_fone_commands_narrow_to_contract_modules_for_rpc_changes(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
+    monkeypatch.delenv("FONE_PYTHON", raising=False)
+    selection = select_tests(["one/modes/rpc_mode.py"], available_tests=set(AVAILABLE))
+    commands = fone_commands(selection)
+    assert len(commands) == 1
+    assert set(FONE_CONTRACT_MODULES) <= set(commands[0])
+
+
+def test_missing_fone_interpreter_yields_no_commands(
+    monkeypatch: pytest.MonkeyPatch, fake_repo_root: Path
+) -> None:
+    monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
+    selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
+    assert fone_commands(selection) == []
+
+
+def test_fone_image_trigger_paths_are_the_packaging_boundary() -> None:
+    changed = [
+        "services/fone/Dockerfile",
+        "services/fone/compose.yml",
+        "one/config.py",
+        "services/fone/fone/jobs.py",
+        "website/src/content/docs/guides/quickstart.md",
+    ]
+    assert fone_image_trigger_paths(changed) == (
+        "services/fone/Dockerfile",
+        "services/fone/compose.yml",
+        "one/config.py",
+    )
+
+
+def test_fone_image_trigger_is_empty_for_service_only_changes() -> None:
+    assert fone_image_trigger_paths(["services/fone/fone/jobs.py", "services/fone/tests/test_api_jobs.py"]) == ()
+
+
+def test_cli_reports_fone_suite_and_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fone_interpreter_stub: Path
+) -> None:
+    # The real root is kept: `main()` scans `tests/` for available test modules, and the
+    # interpreter is the stub so the command exists in a checkout without a FONE venv.
+    monkeypatch.setenv("FONE_PYTHON", str(fone_interpreter_stub))
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/modes/rpc_mode.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone rules applied:" in out
+    assert "one-rpc-boundary (one/modes/rpc_mode.py)" in out
+    assert "fone suites required: contract" in out
+    assert "fone command (cwd services/fone):" in out
+
+
+def test_cli_no_fone_flag_skips_fone_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/modes/rpc_mode.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--no-fone", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone command" not in out
+    assert "command: python -m pytest -q" in out
+    assert "tests/test_rpc_mode.py" in out
+
+
+def test_cli_fails_when_required_fone_suite_has_no_interpreter(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # An override that does not exist must win over any ambient venv in the checkout.
+    monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["services/fone/fone/jobs.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--base", "main"])
+    assert code == 2
+    assert "no FONE interpreter found" in capsys.readouterr().err
+
+
+def test_cli_fone_only_skips_root_command(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fone_interpreter_stub: Path
+) -> None:
+    monkeypatch.setenv("FONE_PYTHON", str(fone_interpreter_stub))
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["services/fone/fone/jobs.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--fone-only", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone command (cwd services/fone):" in out
+    assert "command: python -m pytest" not in out
+
+
 def test_dry_run_cli_reports_selection_without_running(monkeypatch, capsys) -> None:
     from scripts import test_changed
 
@@ -266,3 +554,98 @@ def test_dry_run_cli_reports_selection_without_running(monkeypatch, capsys) -> N
     assert "changed: one/tools/bash.py" in out
     assert "tests/test_tools.py" in out
     assert "command: python -m pytest -q tests/test_tools.py" in out
+
+
+def _env_entries(node: object, path: str) -> list[tuple[str, str, str]]:
+    """Collect (file-path, variable, value) for every `env:` mapping in a workflow tree."""
+    found: list[tuple[str, str, str]] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key == "env" and isinstance(value, dict):
+                for name, raw in value.items():
+                    if isinstance(raw, str):
+                        found.append((path, name, raw))
+            else:
+                found.extend(_env_entries(value, f"{path}.{key}"))
+    elif isinstance(node, list):
+        for index, item in enumerate(node):
+            found.extend(_env_entries(item, f"{path}[{index}]"))
+    return found
+
+
+def test_workflow_env_blocks_never_rely_on_shell_variable_expansion() -> None:
+    """`env:` values are literal: Actions does not expand `${PATH}`-style shell variables.
+
+    `PATH: ${{ github.workspace }}/.venv/bin:${PATH}` looked correct and silently replaced
+    PATH with the literal string `<workspace>/.venv/bin:${PATH}`, so every command in that
+    step failed (`dirname: not found`) and the FONE job reported a missing venv. A value
+    may use `${{ }}` expressions; a shell `$VAR`/`${VAR}` belongs in the `run:` block, where
+    the shell actually evaluates it.
+    """
+    import yaml
+
+    offenders: list[str] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        tree = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        for path, name, raw in _env_entries(tree, workflow.name):
+            stripped = raw.replace("${{", "").replace("}}", "")
+            if "$" in stripped:
+                offenders.append(f"{workflow.name}: {path} env {name}={raw!r}")
+    assert not offenders, (
+        "workflow env values must not contain shell variables (Actions treats them "
+        f"literally): {offenders}"
+    )
+
+
+def test_workflow_job_outputs_are_actually_exported() -> None:
+    """A job output is only real if a step writes it to `$GITHUB_OUTPUT`.
+
+    `fone.yml` gates the image job on `needs.changes.outputs.image`, produced by
+    `steps.detect.outputs.image`. The detect step printed `image=true` and nothing else,
+    so the output stayed empty, the condition was never true and `fone-image` was skipped
+    on every run while the workflow reported success. Printing is not an export.
+
+    The check is lexical on purpose: the step body must mention both the output name
+    (`<name>=`) and `$GITHUB_OUTPUT`/`GITHUB_OUTPUT`. A `print(f"image=…")` alone, or a
+    write to some other file, is not an export.
+    """
+    import yaml
+
+    offenders: list[str] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        tree = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        jobs = tree.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
+        for job_name, job in jobs.items():
+            outputs = job.get("outputs") if isinstance(job, dict) else None
+            if not isinstance(outputs, dict):
+                continue
+            for output_name, expression in outputs.items():
+                if not isinstance(expression, str):
+                    continue
+                if "steps." not in expression:
+                    continue
+                step_id = expression.split("steps.")[1].split(".")[0]
+                bodies = [
+                    step.get("run", "")
+                    for step in job.get("steps", [])
+                    if isinstance(step, dict) and step.get("id") == step_id
+                ]
+                if not bodies:
+                    offenders.append(
+                        f"{workflow.name}: job {job_name!r} output {output_name!r} reads "
+                        f"step {step_id!r}, which does not exist"
+                    )
+                    continue
+                if not any(
+                    f"{output_name}=" in body and "GITHUB_OUTPUT" in body for body in bodies
+                ):
+                    offenders.append(
+                        f"{workflow.name}: job {job_name!r} output {output_name!r} comes "
+                        f"from step {step_id!r}, which never writes it to GITHUB_OUTPUT"
+                    )
+    assert not offenders, (
+        "every job output read from `steps.<id>.outputs` must be written by that step "
+        f"into $GITHUB_OUTPUT: {offenders}"
+    )

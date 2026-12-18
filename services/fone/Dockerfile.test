@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1.7
+# Obraz testów integracyjnych: runtime fone + pytest.
+#
+# Budowany z KORZENIA repo (ten sam kontekst co obraz produkcyjny):
+#   docker build -f services/fone/Dockerfile -t fone:local .
+#   docker build -f services/fone/Dockerfile.test \
+#     --build-arg FONE_BASE_IMAGE=fone:local -t fone:integration-test .
+#
+# Bazuje na obrazie produkcyjnym, więc testy używają dokładnie tej samej
+# wersji `one`, zależności i konfiguracji co wdrożenie. Testy działają
+# w izolowanym kontenerze: własny HOME, własny one-home, własny /tmp.
+#
+# Zalecane uruchomienie: services/fone/scripts/docker_integration.sh
+#
+# Kontekst buildu dla tego pliku: services/fone/Dockerfile.test.dockerignore
+# (nazwa pliku jest konwencją Dockera; plik leży w services/fone/).
+
+ARG FONE_BASE_IMAGE=fone:local
+FROM ${FONE_BASE_IMAGE} AS test
+
+ARG PYTEST_VERSION=9.1.1
+
+USER root
+ENV PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+RUN pip install "pytest==${PYTEST_VERSION}"
+
+# Ścieżki względem korzenia repo — konfiguracja pytest jest w [tool.pytest.ini_options]
+# w services/fone/pyproject.toml (marker `integration`, addopts deselectujące testy
+# integracyjne), więc rootdir /app ją picksuje.
+COPY --chown=appuser:appuser services/fone/tests /app/tests
+COPY --chown=appuser:appuser services/fone/pyproject.toml /app/pyproject.toml
+# Testy porównują wersję `one` z pinem w Dockerfile, compose i .env.example.
+COPY --chown=appuser:appuser services/fone/Dockerfile /app/Dockerfile
+COPY --chown=appuser:appuser services/fone/compose.yml /app/compose.yml
+COPY --chown=appuser:appuser services/fone/.env.example /app/.env.example
+# Loopback fake provider z repo (testy `test_rpc_live_contract.py` ładują go
+# dokładnie z tej ścieżki, gdy nie podano FONE_TEST_LLAMA_URL).
+COPY --chown=appuser:appuser scripts/fake_openai_provider.py /app/scripts/fake_openai_provider.py
+
+USER appuser
+WORKDIR /app
+
+ENTRYPOINT ["python", "-m", "pytest"]
+CMD ["-m", "integration", "tests/", "-q", "-p", "no:cacheprovider"]

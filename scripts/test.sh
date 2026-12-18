@@ -38,10 +38,17 @@ Suites:
   doctor      Doctor setup, readiness, migration, and repair tests
   failed, last Alias for previously failing tests (pytest --lf)
   all, full   Complete suite (equivalent to: .venv/bin/python -m pytest -q)
+  fone        services/fone unit suite, run with the FONE venv
+  fone-rpc    services/fone RPC contract and version-pin consistency only
 
 The repository virtual environment is used when available; otherwise python is
 used. Additional arguments are passed directly to pytest. failed and last use
 pytest --lf and may run all tests when no last-failure cache exists.
+
+The `fone` suites belong to the separate `services/fone` package: they run with
+services/fone/.venv (or FONE_PYTHON) and the FONE pytest configuration, and are
+never collected by the root suite. Integration-marked FONE tests stay opt-in:
+services/fone/scripts/docker_integration.sh.
 
 These lists are maintained by hand and are not a complete dependency graph.
 A test missing from a suite must be named explicitly, or run the full suite.
@@ -189,6 +196,27 @@ case "$suite" in
             tests/test_doctor_settings_write.py tests/test_doctor_settings_write_extra.py \
             tests/test_doctor_settings_write_metadata.py tests/test_doctor_settings_write_recovery.py \
             tests/test_doctor_setup.py tests/test_doctor_startup.py "$@"
+        ;;
+    fone)
+        FONE_PYTHON=${FONE_PYTHON:-"$ROOT_DIR/services/fone/.venv/bin/python"}
+        if [ ! -x "$FONE_PYTHON" ]; then
+            echo "FONE venv missing: cd services/fone && python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' (or set FONE_PYTHON)" >&2
+            exit 2
+        fi
+        cd "$ROOT_DIR/services/fone"
+        exec "$FONE_PYTHON" -m pytest -q -p no:cacheprovider "$@"
+        ;;
+    fone-rpc)
+        FONE_PYTHON=${FONE_PYTHON:-"$ROOT_DIR/services/fone/.venv/bin/python"}
+        if [ ! -x "$FONE_PYTHON" ]; then
+            echo "FONE venv missing: cd services/fone && python3 -m venv .venv && .venv/bin/pip install -e '.[dev]' (or set FONE_PYTHON)" >&2
+            exit 2
+        fi
+        cd "$ROOT_DIR/services/fone"
+        exec "$FONE_PYTHON" -m pytest -q -p no:cacheprovider \
+            tests/test_rpc_contract.py tests/test_rpc_contract_commands.py \
+            tests/test_protocol_models.py tests/test_protocol_handshake.py \
+            tests/test_one_version.py "$@"
         ;;
     failed|last)
         set -- --lf "$@"

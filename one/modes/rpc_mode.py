@@ -9,10 +9,142 @@ import json
 from collections import deque
 from typing import Any
 
+from one.config import VERSION
 from one.core.provider_login import _redact_credentials, validate_and_fetch
 from one.core.sdk import cancel_run, run_tree_page
 
 from .rpc_types import RpcResponse
+
+# ---------------------------------------------------------------------------
+# Protocol handshake (T043)
+#
+# `get_protocol_info` is the explicit, additive counterpart of the implicit
+# JSON-lines framing that RPC clients already rely on.  It changes no existing
+# command, no existing payload and no event contract, so a client that predates
+# it keeps working unchanged: the cost of not knowing the command is exactly the
+# cost it already pays for any unknown command (one `success: false` frame).
+# ---------------------------------------------------------------------------
+
+#: Version of the RPC framing itself (JSON-lines frames, `id`/`command`/
+#: `success`/`data`/`error` responses, uncorrelated session events, stdin
+#: commands, stdout-only protocol).  Independent of the application release:
+#: `oneVersion` reports the application, `protocolVersion` reports the framing.
+#: Bump only for a breaking change of the framing or of the command set.
+PROTOCOL_VERSION = 1
+
+#: Lowest protocol version this build still speaks.  Reserved for a future
+#: transitional build that must keep serving older clients; today the framing
+#: has a single version.
+MIN_PROTOCOL_VERSION = 1
+
+#: Highest protocol version this build speaks.
+MAX_PROTOCOL_VERSION = 1
+
+#: The command that carries the handshake.  It is part of the advertised
+#: capability list, so a client can detect the handshake with the handshake.
+RPC_COMMAND_CAPABILITY = "get_protocol_info"
+
+#: Command names this build recognizes, exactly as advertised by
+#: `get_protocol_info`.  This literal is the advertised capability set; the
+#: catalog test in `tests/test_rpc_mode.py` derives the set the dispatch chain
+#: actually recognizes and fails if the two drift apart, so the handshake cannot
+#: quietly advertise a command that does not exist (or hide one that does).
+RPC_COMMANDS: frozenset[str] = frozenset(
+    {
+        "abort",
+        "abort_bash",
+        "abort_retry",
+        "answer_question",
+        "approval_resolve",
+        "bash",
+        "cancel_run",
+        "cancel_run_subtree",
+        "clear_extension_ui",
+        "compact",
+        "cycle_model",
+        "cycle_thinking_level",
+        "export_html",
+        "export_jsonl",
+        "follow_up",
+        "fork",
+        "get_agent_autonomy",
+        "get_agents_files",
+        "get_available_models",
+        "get_branch",
+        "get_commands",
+        "get_context_usage",
+        "get_extension_ui",
+        "get_extensions",
+        "get_fork_messages",
+        "get_last_assistant_text",
+        "get_messages",
+        "get_pending_approvals",
+        "get_pending_questions",
+        "get_protocol_info",
+        "get_prompts",
+        "get_queue",
+        "get_retry_settings",
+        "get_session_stats",
+        "get_settings",
+        "get_skills",
+        "get_state",
+        "get_theme",
+        "get_themes",
+        "get_tool_approval",
+        "get_tools",
+        "get_tree",
+        "import_session",
+        "inspect_subagent_timeout",
+        "invoke_skill",
+        "list_presets",
+        "login",
+        "logout",
+        "navigate",
+        "new_session",
+        "prompt",
+        "reload_resources",
+        "request_extension_ui",
+        "respond_extension_ui",
+        "run_tree_page",
+        "set_agent_autonomy",
+        "set_auto_compaction",
+        "set_auto_retry",
+        "set_config_value",
+        "set_follow_up_mode",
+        "set_model",
+        "set_preset",
+        "set_sampling",
+        "set_session_name",
+        "set_steering_mode",
+        "set_temperature",
+        "set_theme",
+        "set_thinking_level",
+        "set_tool_approval",
+        "steer",
+        "switch_session",
+        "wait_for_idle",
+    }
+)
+
+
+def protocol_info() -> dict[str, Any]:
+    """Handshake payload for `get_protocol_info` (protocol version + capabilities).
+
+    `protocolVersion` describes the framing (JSON-lines, correlated responses,
+    uncorrelated session events), never the application release: `oneVersion`
+    is `one/config.py:VERSION` and changes on every release.  A client that
+    needs to know whether this build answers `get_protocol_info` at all can
+    only learn it by asking: an older build replies `success: false` with
+    `Unknown command`, which is the same frame it returns for any unknown
+    command and is why the handshake is backward compatible.
+    """
+    return {
+        "protocolVersion": PROTOCOL_VERSION,
+        "minProtocolVersion": MIN_PROTOCOL_VERSION,
+        "maxProtocolVersion": MAX_PROTOCOL_VERSION,
+        "oneVersion": VERSION,
+        "capabilities": sorted(RPC_COMMANDS),
+    }
 
 
 async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] | None = None) -> None:
@@ -311,6 +443,11 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                     output(success(cid, ctype, {"available": False, "diagnostic": {}}))
                 else:
                     output(success(cid, ctype, {"available": True, "diagnostic": diag}))
+            elif ctype == "get_protocol_info":
+                # Protocol handshake (T043).  Read-only, session-independent and
+                # answered before any session state is consulted, so it works at
+                # startup, while a prompt is running, and on a resumed session.
+                output(success(cid, ctype, protocol_info()))
             elif ctype == "get_state":
                 output(
                     success(

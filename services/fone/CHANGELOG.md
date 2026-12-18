@@ -1,0 +1,245 @@
+# Changelog
+
+Wszystkie istotne zmiany w projekcie `fone`. Format oparty na
+[Keep a Changelog](https://keepachangelog.com/pl/1.1.0/), wersjonowanie
+zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
+
+## [Unreleased]
+
+### Added
+
+- **Migracja do monorepo `one`** — fone mieszka w `services/fone/`, a obraz buduje
+  `one-agent` z kodu tego samego commitu (`docker build -f services/fone/Dockerfile .`
+  z korzenia repo). `ARG ONE_AGENT_VERSION` jest teraz **pinem kompatybilności**,
+  który musi równać się `VERSION` w `one/config.py`; pilnują go assert buildu obrazu,
+  `tests/test_rpc_contract.py::test_pin_matches_one_version_in_monorepo`
+  i `tests/test_versioning.py`.
+- **Startowa brama wersji procesu `one`** (`fone/version_gate.py`,
+  `FONE_ONE_VERSION`): przy niezgodnej wersji worker nie spawnuje procesu, log ma
+  jeden zredagowany komunikat, `/ready` melduje `process_pool: false`. Brama jest
+  wyłączona przy pustym `FONE_ONE_VERSION` (kompatybilność w przód).
+- **Osobne wersjonowanie FONE i ONE** (`fone/__init__.py:__version__`): `/health`
+  i OpenAPI raportują wersję fone, a wersja/pin `one` jest raportowany osobno przez
+  `/metrics` (`fone_build_info`, `fone_one_version_gate_state`).
+- `scripts/test.sh fone` i `scripts/test.sh fone-rpc` — pulpity FONE uruchamiane
+  własnym venvem (`services/fone/.venv`, override `FONE_PYTHON`).
+- Selektor `scripts/test_changed.py` rozpoznaje granicę ONE–FONE: zmiana
+  `services/fone/**` wymaga suicie FONE (nie testów korzenia), a zmiana
+  `one/core/**` lub `one/modes/rpc_mode.py` dodatkowo kontraktu RPC FONE.
+- **Handshake protokołu RPC (T043)** — `fone/protocol_handshake.py` plus a
+  best-effort `get_protocol_info` query in `fone/worker.py` (once per worker, after
+  the liveness ping, never in the `prompt` stream). The verdict
+  (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) is reported in the
+  `fone.protocol_handshake` log, in the new additive `protocol` object of legacy
+  `GET /status` and in `/metrics` (`fone_protocol_handshake_info`,
+  `fone_one_protocol_state`, `fone_protocol_handshake_total{state=…}`,
+  `fone_one_protocol_version` and `fone_protocol_handshake_age_seconds`; the last two
+  appear only once the query actually ran). No verdict blocks the worker, `/ready` or
+  `/v1/*`; the `FONE_ONE_VERSION` gate stays the only start-blocking check.
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query entirely (verdict `disabled`, zero
+  RPC); `FONE_PROTOCOL_TIMEOUT` (default 10 s, range 0.1–60) is a deadline for the whole
+  handshake, including the write of the command. `/status.protocol` describes the last
+  evaluated worker, while `fone_protocol_handshake_total` accumulates every evaluation
+  in the process lifetime. Review fixes: `not_queried`/`disabled` became real states
+  instead of one `unknown`, a `protocolVersion` outside FONE's range reported `ok` when
+  `maxProtocolVersion` was absent, and a handshake whose process died marked the worker
+  READY on a dead bridge. Guide: `services/fone/docs/RPC_USAGE.md`.
+- CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
+  oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
+  granicznych.
+- `tests/test_openapi_baseline.py` (T063) — kontrakt OpenAPI względem zamrożonego
+  baseline'u `docs/baseline/openapi-1.0.2.json` (T004): brak usuniętych ścieżek,
+  metod, kodów odpowiedzi i pól schematów; dodania i zmiany wyłącznie w jawnej
+  allow-listcie z numerem tasku (dziś: addytywne pole `protocol` w `StatusResponse`
+  i opis `GET /status` z T043). Test FAILuje również na martwym wpisie allow-listy.
+
+### Changed
+
+- `Dockerfile.test` buduje obraz testowy z kontekstu korzenia repo; osobny
+  `Dockerfile.test.dockerignore` został usunięty na rzecz reguł w `.dockerignore`
+  korzenia.
+- `services/fone/.dockerignore` został usunięty (T063) jako konfiguracja martwa:
+  oba obrazy FONE są budowane z kontekstu korzenia repo (`compose.yml:
+  context: ../..`, `docker build -f services/fone/Dockerfile … <korzeń>`), a
+  deny-all `.dockerignore` korzenia nie dopuszcza tego pliku do kontekstu.
+  `services/fone/.gitignore` pozostaje (pilnuje `data/`, `backups/`, `venv/`,
+  `.env.*`). Selektor `scripts/test_changed.py` nie mapuje już tej ścieżki.
+
+### Notes
+
+- Testy `integration` (marker) pozostają opt-in i wymagają osiągalnego backendu
+  modelu: `services/fone/scripts/docker_integration.sh`.
+- Publiczne kontrakty HTTP (`/health`, `/ready`, `/metrics`, `/v1/*`, legacy) bez
+  zmian poza opisanymi wyżej polami wersji w `/metrics`.
+- Review T043/T063 naprawił CI po stronie FONE: w jobsie `fone-rpc-contract`
+  executable `one` jest eksportowany przez `PATH` w bloku `run:` (wartość `env:`
+  Actions traktuje dosłownie, więc `${PATH}` nie był rozwijany i jobs raportował
+  brak venvu FONE). `scripts/test_changed.py` dołącza `tests/test_protocol_handshake.py`
+  do zestawu kontraktów FONE, a macierz `test-changed` w `.github/workflows/ci.yml`
+  instaluje FONE własnym venvem — bez interpretera selektor wychodzi z kodem 2 zamiast
+  udawać, że serwis był testowany.
+- Testy liczące procesy przez `/proc` (`test_recovery.py`, `test_eviction_resume.py`,
+  `test_worker_supervision.py`) mają `@pytest.mark.skipif` dla platform innych niż
+  Linux: bez `/proc` ich jedynym wynikiem był `FileNotFoundError` (sygnał macierzy
+  test-changed na macOS), a zwracanie stąd `0` udawałoby brak wycieku procesów.
+  Na Linuksie biegają jak wcześniej.
+- Bariera `get_state` w `tests/test_rpc_contract_commands.py` czeka na konkretne
+  zdarzenie (predykat zamiast samego typu) i FAILuje komunikatem kontraktowym, gdy
+  zdarzenie nie dołączyło do strumienia. Wcześniej `queue_update` wysłany przez
+  `steer` spełniał oczekiwanie postawione przez `follow_up` i maskował faktyczny
+  brak zdarzenia.
+- Job `fone-image` (build obrazu z korzenia + smoke) był pomijany w każdym runie:
+  krok `changes`/`detect` w `.github/workflows/fone.yml` drukował `image=true` tylko
+  na stdout, a warunek `fone-image` czyta `steps.detect.outputs.image`, czyli wyłącznie
+  `$GITHUB_OUTPUT`. Decyzja jest teraz zapisywana do `$GITHUB_OUTPUT` (test
+  `tests/test_test_changed.py::test_workflow_job_outputs_are_actually_exported`
+  pilnuje, że każdy output joba jest faktycznie eksportowany).
+
+## [1.0.2] — 2026-12-09
+
+Aktualizacja agenta: `one-agent` 0.1.106 → 0.1.162 (PyPI, 2026-12-05).
+
+### Changed
+
+- Pin `one-agent` w `Dockerfile`, `compose.yml` i `.env.example` podniesiony
+  do **0.1.162**; wersja fone podniesiona do **1.0.2**.
+- Protokół RPC fone pozostaje kompatybilny: kontrakt live przechodzi na
+  0.1.162, a nowe elementy (`topP`/`topK` w `get_state`, `set_sampling`,
+  `sampling_change`, kompakcja V2) są addytywne i niewymagane przez fone.
+- `scripts/docker_integration.sh` obsługuje provider `strata`
+  (`FONE_TEST_PROVIDER`), klucze `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`
+  przekazywane jako env oraz `FONE_TEST_PROMPT_TIMEOUT` dla wolnych modeli.
+- `tests/integration_support.py` wykrywa backendy wszystkich providerów
+  z `models.json` (wcześniej tylko `llama.cpp`), dzięki czemu Strata nie jest
+  pomijana.
+
+### Added
+
+- `Dockerfile.test` i `scripts/docker_integration.sh`: testy integracyjne
+  w izolowanym kontenerze (własny `HOME`, tymczasowy `one-home`, brak
+  zależności od hostowego `~/.config/one`).
+- Test abortu czeka na event `agent_start`, zanim wyśle abort — `one` 0.1.106
+  resetuje `_abort_requested` na starcie tury, więc abort wysłany w luce
+  między `202 Accepted` a startem tury był gubiony.
+
+### Fixed
+
+- Startupowy ping workera używa `accept_timeout` (zamiast `command_timeout`).
+  `send_command` przyjmuje opcjonalny `timeout`; dotyczy to `_spawn_and_ping`
+  i weryfikacji liveness w `ensure_ready`.
+- Anulowanie `SessionWorker.start()` w trakcie spawnu (np. przez
+  `job_wallclock_max`) nie zostawia żywego procesu w stanie `STOPPED`;
+  worker przechodzi w `READY`, więc kolejny job nie tworzy duplikatu procesu.
+- Test wallclocka rozgrzewa workera, aby mierzyć zawieszoną turę, a nie czas
+  startu procesu w Dockerze.
+
+### Verified
+
+- `pytest tests/test_rpc_contract.py -q` z `one` 0.1.162 w `PATH`:
+  **14 passed** (live replay komend RPC).
+- Host: **377 passed, 2 skipped, 7 deselected**.
+- Docker (`fone:integration-test`): **378 passed, 8 deselected**.
+- Docker + realny `one` 0.1.162 + Strata: **8 passed** testów integracyjnych
+  (`scripts/docker_integration.sh`, `FONE_TEST_PROMPT_TIMEOUT=600`), w tym
+  local-provider E2E, abort, steer, załączniki i eviction→resume.
+- Docker smoke (fake `one`): **SMOKE OK**; `/ready` 200, 20/20 jobów
+  `succeeded`, brak wzrostu liczby procesów.
+
+## [1.0.1] — 2026-10-31
+
+Aktualizacja zależności agenta: `one-agent` 0.1.85 → 0.1.106.
+
+### Changed
+
+- Pin `one-agent` w `Dockerfile`, `compose.yml` i `.env.example` podniesiony
+  do **0.1.106** (wydanie z 2026-10-26).
+- Protokół RPC używany przez fone pozostaje kompatybilny wstecz: ramki
+  `turn_end`/`agent_end`/`message_*`/`tool_call_*` nie zmieniły kształtu.
+  Nowe wydanie dodaje addytywnie pole `preset` w odpowiedzi `get_state`
+  oraz komendy `list_presets`/`set_preset`; fone ich nie wymaga, ale
+  kontrakt live je weryfikuje.
+- Obraz zawiera nowe zależności runtime `one` (`beautifulsoup4`, `lxml`,
+  `markdownify`) używane przez narzędzie `web_connect`.
+
+### Verified
+
+- `pytest tests/test_rpc_contract.py -q` z `one` 0.1.106 w `PATH`:
+  **14 passed** (live `get_state`, `get_messages`,
+  `get_pending_questions`, `list_presets`).
+- E2E: fone + realny `one` 0.1.106 + lokalny OpenAI-compatible backend
+  (bez zewnętrznego modelu): dwa prompty w jednej sesji → `succeeded`,
+  `result_text=ok`, transkrypt z `turn_end`/`agent_end`, historia
+  wiadomości dostępna przez API.
+
+## [1.0.0] — 2026-10-31
+
+Pierwsze wydanie v1: serwis HTTP/SSE przed agentem `one` w trybie RPC.
+Wydanie zamyka fazy 0–8 z `TODO.md` i jest punktem cutover z legacy mostu
+RPC na API jobów.
+
+### Added
+
+- API v1 sesji: `POST/GET /v1/sessions`, `GET/DELETE /v1/sessions/{id}`.
+- Joby promptów: `POST /v1/sessions/{id}/prompts` (202) + polling
+  `GET /v1/jobs/{id}` i `GET /v1/jobs`; transkrypty przez
+  `?include_transcript=true`.
+- Idempotencja `POST` przez nagłówek `Idempotency-Key` (retencja
+  `FONE_IDEMPOTENCY_TTL`).
+- Sterowanie sesją: `steer`, `follow-up`, `abort`, `messages`,
+  `pending-questions`.
+- Upload załączników PNG/JPEG/WebP (`multipart files[]`) i przekazywanie
+  ich w promptach przez `attachments`.
+- Trwałość SQLite (WAL): sesje, joby, eventy, transkrypty i klucze
+  idempotencji; recovery po restarcie (joby `running` → `interrupted`).
+- Pula procesów `one`: jeden worker na sesję, restart z backoffem, idle
+  eviction i wznawianie historii przez `--session`.
+- `GET /health` (liveness, publiczny), `GET /ready` (readiness: DB, proces
+  `one`, best-effort model), `GET /metrics` (Prometheus) i `GET /status`
+  (legacy most RPC).
+- Logi JSON z korelacją `request_id` / `session_id` / `job_id` i redakcją
+  sekretów; `FONE_LOG_FORMAT=text` tylko do pracy lokalnej.
+- Bezpieczeństwo HTTP: Bearer auth, rate limit, CORS allow-lista,
+  trusted hosts, limit body, nagłówki bezpieczeństwa.
+- Obraz Docker non-root (UID/GID 10001) z pinem `one-agent`, compose z
+  wolumenem `fone-data` i healthcheckiem; `scripts/docker_smoke.sh`.
+
+### Changed
+
+- **Breaking:** w trybie produkcyjnym wymagany jest `FONE_API_KEYS`.
+  Wszystkie endpointy poza `GET/HEAD /health` zwracają 401 bez ważnego
+  nagłówka `Authorization: Bearer <klucz>`.
+- **Breaking:** legacy `POST /prompt` jest teraz shimem nad kolejką jobów.
+  Pole `events` zawiera znormalizowane ramki protokołu (`SessionEvent`),
+  a nie surowe linie RPC; odpowiedź dostaje `job_id`, `session_id`,
+  `job_status` i `event_count`. Status `awaiting_input` jest mapowany na
+  legacy `completed`.
+- **Breaking:** błędy mają jednolity kształt
+  `{"success": false, "error": {"code": "...", "message": "..."}}`.
+  Kody: `unauthorized`, `forbidden`, `not_found`, `conflict`,
+  `session_limit`, `queue_full`, `rate_limited`, `validation`, `timeout`,
+  `upstream_error`, `internal`.
+- **Breaking:** `POST /prompt/stream` nie strumieniuje zdarzeń na żywo.
+  Zachowany jest buforowany replay SSE po zakończeniu tury (event
+  `complete`); nowe integracje powinny używać jobów v1.
+- Domyślne logi są w formacie JSON; format tekstowy jest opt-in.
+- Konfiguracja jest walidowana fail-fast: `FONE_*` env > `config.json` >
+  defaults; błędna wartość zatrzymuje start komunikatem
+  `Configuration error: ...`.
+
+### Deprecated
+
+- `POST /prompt`, `POST /prompt/stream`, `POST /abort` i `GET /status` są
+  oznaczone jako `deprecated` w OpenAPI i mają tag `legacy`. Pozostają
+  dostępne w serii 1.x jako okres przejściowy; planowane usunięcie w 2.0.
+- Nowe integracje powinny korzystać wyłącznie z `/v1/*`, `/health`,
+  `/ready` i `/metrics`.
+
+### Fixed
+
+- Parser RPC odrzuca poprawny JSON, który nie jest obiektem, czytelnym
+  `ValueError` zamiast `AttributeError`.
+- `HEAD /health` działa bez duplikatu `operationId` w OpenAPI.
+- Recovery nie duplikuje jobów przy powtórzonym `Idempotency-Key` po
+  restarcie.
+- `kill -9` procesu `one` kończy job jako `interrupted`, restartuje workera
+  i pozwala przyjąć kolejny prompt.

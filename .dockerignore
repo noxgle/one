@@ -1,13 +1,51 @@
-# Only files required to install the package are sent to the builder.
+# Build contexts for BOTH images are the repository root:
+#   docker build -f Dockerfile .                       -> one-agent image
+#   docker build -f services/fone/Dockerfile .         -> fone image (T030)
+# Deny everything, then allow only the files the two build backends read.
+# Never allow runtime data, credentials, virtual environments or local state here.
 **
 !pyproject.toml
 !README.md
 !LICENSE
+!MANIFEST.in
 !docker/
 !docker/constraints.txt
+# scripts/fake_openai_provider.py is COPYed by services/fone/Dockerfile.test as the
+# loopback fake provider for the live RPC contract tests (T041). Only this one
+# script enters the context; the rest of scripts/ stays excluded.
+!scripts/fake_openai_provider.py
 !one/
 !one/**
 one/**/__pycache__/
 one/**/*.pyc
 tmp/**
 tests_prompts/**
+
+# FONE package files needed by services/fone/Dockerfile (and Dockerfile.test).
+!services/
+!services/fone/
+!services/fone/pyproject.toml
+!services/fone/README.md
+!services/fone/config.json
+!services/fone/Dockerfile
+!services/fone/Dockerfile.test
+!services/fone/compose.yml
+!services/fone/fone/
+!services/fone/fone/**
+!services/fone/tests/
+!services/fone/tests/**
+!services/fone/scripts/
+!services/fone/scripts/**
+!services/fone/.env.example
+# FONE runtime data, local venvs, caches, secrets and logs never enter the context.
+services/fone/data/
+services/fone/backups/
+services/fone/.venv/
+services/fone/**/__pycache__/
+services/fone/**/*.py[cod]
+services/fone/*.egg-info/
+services/fone/.env
+services/fone/.env.*
+!services/fone/.env.example
+services/fone/*.log
+services/fone/docs/**

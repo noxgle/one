@@ -10,6 +10,16 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **`services/fone` is now part of this repository** as a separate package (HTTP/SSE
+  service driving `one --mode rpc` as a child process). Its image installs `one-agent`
+  from the same commit instead of PyPI, `ARG ONE_AGENT_VERSION` is a compatibility pin
+  asserted at build time, and the service has its own versioning
+  (`services/fone/fone/__init__.py`) reported by `/health`, while the ONE version and
+  gate state are reported by `/metrics`. Maintainer commands: `scripts/test.sh fone`,
+  `scripts/test.sh fone-rpc`, and path-based CI in `.github/workflows/fone.yml`.
+  Portal entry: *The FONE service* (`library/fone-service`). No effect on the `one`
+  CLI, its dependencies, or existing storage.
+
 - **TUI transcript journal (opt-in) and long-session streaming fixes** — the TUI
   transcript now has a disk-backed display journal (`one/core/transcript_journal.py`,
   private SQLite sidecar, sanitized/allow-listed rows, bounded pages with cursors,
@@ -144,7 +154,47 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   provider in `auth.json`, never in `models.json` or the UI, and cannot be read
   back after saving.
 
+- **RPC protocol handshake (`get_protocol_info`)** — the RPC mode answers this new
+  command with `data.protocolVersion` (integer, `1`), `minProtocolVersion`,
+  `maxProtocolVersion`, `oneVersion` and the sorted `capabilities` list of command
+  names this build recognizes. `protocolVersion` describes the framing only
+  (JSON-lines commands, one `response` frame correlated by `id`, session events,
+  the `Unknown command` error frame) and is independent of the application
+  release: it bumps only on a breaking change of the framing, required fields, or
+  the command set, so existing RPC clients are unaffected. Builds that predate the
+  command answer it with the ordinary `Unknown command: get_protocol_info` error
+  frame. `services/fone` queries it once per worker, best effort, and reports the
+  verdict (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) in the log, the
+  new additive `protocol` object of legacy `GET /status`, and `/metrics`
+  (`fone_protocol_handshake_info`, `fone_one_protocol_state`,
+  `fone_protocol_handshake_total{state=…}`, `fone_one_protocol_version`,
+  `fone_protocol_handshake_age_seconds`).
+  No handshake verdict blocks a worker, `/ready`, `/v1/*`, or the version gate;
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query and `FONE_PROTOCOL_TIMEOUT` bounds
+  it. Guide:
+  *Automation with RPC* → *Protocol handshake*.
+
 ### Fixed
+
+- **FONE CI and the change-aware selector after the T043/T063 review** — the
+  `fone-rpc-contract` job set `PATH` in a step `env:` block
+  (`PATH: ${{ github.workspace }}/.venv/bin:${PATH}`); Actions treats `env:` values
+  literally, so PATH became that string with an unexpanded `${PATH}` and every command
+  in the step failed (`dirname: not found`) while reporting a missing FONE venv. The
+  `one` executable is now exported inside the `run:` block, which is where the
+  contract and version-pin tests need it (`shutil.which("one")`). The `test-changed`
+  matrix jobs install the FONE package in its own venv, because `scripts/test_changed.py`
+  exits 2 for an RPC-boundary change when no FONE interpreter exists; the informational
+  selection step in `test-base` passes `--no-fone` instead. `FONE_CONTRACT_MODULES`
+  now includes `services/fone/tests/test_protocol_handshake.py`, so a `one/core/**` or
+  `one/modes/rpc_mode.py` change selects the same FONE contract set that
+  `scripts/test.sh fone-rpc` runs, and a new test fails if the two lists drift apart.
+  Selector tests stopped depending on the checkout's own `services/fone/.venv`
+  (interpreter stubs), and a regression test rejects shell `$VAR`/`${VAR}` in any
+  workflow `env:` block. The `fone-image` job (FONE image build from the repo root plus
+  smoke) was always skipped: its `changes`/`detect` step printed `image=true` to stdout
+  only, while `steps.detect.outputs.image` reads `$GITHUB_OUTPUT`, so the condition never
+  saw a value. The step now writes the decision to `$GITHUB_OUTPUT`.
 
 - **Long-session TUI CPU saturation and lost tail-follow** — the legacy
   transcript renderer no longer serializes `TuiSessionView.snapshot` on hot paths

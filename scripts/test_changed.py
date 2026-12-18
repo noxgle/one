@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import os
 import subprocess
 import sys
 from dataclasses import dataclass, field
@@ -60,6 +61,82 @@ DOCUMENTATION_PATTERNS: tuple[str, ...] = (
     "LICENSE",
 )
 
+# ---------------------------------------------------------------------------
+# The FONE service (``services/fone``) is a separate package with its own
+# virtualenv, pytest configuration, and test suite (its tests live in
+# ``services/fone/tests``, never in the root ``tests/``). Changes to it are
+# therefore never mapped onto root test modules, and root test modules never
+# cover it. The boundary rules below say which *FONE* suites a change requires;
+# ``scripts/test.sh fone`` is the entry point that runs them with the FONE venv.
+# ---------------------------------------------------------------------------
+
+FONE_DIR = "services/fone"
+
+# FONE documentation files carry no Python behavior for the selector. They are
+# reported as documentation-only, exactly like the root documentation patterns.
+FONE_DOCUMENTATION_PATTERNS: tuple[str, ...] = (
+    "services/fone/README.md",
+    "services/fone/AGENTS.md",
+    "services/fone/CHANGELOG.md",
+    "services/fone/TODO.md",
+    "services/fone/LICENSE",
+    "services/fone/docs/**",
+)
+
+
+@dataclass(frozen=True)
+class FoneRule:
+    name: str
+    path_patterns: tuple[str, ...]
+    #: Suites understood by ``fone_command``: "unit" (the FONE unit suite with
+    #: the integration marker deselected) and "contract" (RPC contract and
+    #: version-pin consistency). Integration suites stay opt-in: they need a
+    #: reachable model backend and are run by services/fone/scripts/docker_integration.sh.
+    suites: tuple[str, ...]
+
+
+FONE_RULES: tuple[FoneRule, ...] = (
+    FoneRule(
+        "fone-service",
+        ("services/fone/fone/**", "services/fone/tests/**"),
+        ("unit", "contract"),
+    ),
+    FoneRule(
+        # The RPC contract is the ONE-FONE process boundary: a change to the RPC
+        # mode or the agent loop must be checked against the frozen FONE fixtures.
+        "one-rpc-boundary",
+        (
+            "one/modes/rpc_mode.py",
+            "one/modes/rpc_types.py",
+            "one/core/**",
+        ),
+        ("contract",),
+    ),
+    FoneRule(
+        # Packaging and image boundaries: the FONE image installs one-agent from
+        # this repository, so the version pin must stay consistent on both sides.
+        "fone-packaging-boundary",
+        (
+            "one/config.py",
+            "pyproject.toml",
+            ".dockerignore",
+            "services/fone/Dockerfile",
+            "services/fone/Dockerfile.test",
+            "services/fone/compose.yml",
+            "services/fone/pyproject.toml",
+            "services/fone/ruff.toml",
+            "services/fone/requirements*.txt",
+            "services/fone/scripts/**",
+        ),
+        ("unit", "contract"),
+    ),
+)
+
+FONE_INTEGRATION_HINT = (
+    "integration suites are opt-in: "
+    "services/fone/scripts/docker_integration.sh (needs a reachable model backend)"
+)
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -76,6 +153,15 @@ class Selection:
     fallback_reason: str | None = None
     documentation_only: bool = False
     ignored: tuple[str, ...] = field(default_factory=tuple)
+    #: FONE suites required by the same change ("unit", "contract"). The FONE
+    #: service is a separate package: its tests are never root test modules and
+    #: root test modules never cover it. See ``FoneRule`` and ``fone_commands``.
+    fone_suites: tuple[str, ...] = ()
+    fone_rules: tuple[str, ...] = ()
+    #: True when the FONE selection was a conservative "whole FONE unit suite".
+    fone_full: bool = False
+    #: FONE documentation-only paths (reported, never executed as Python tests).
+    fone_ignored: tuple[str, ...] = ()
 
 
 # Explicit component mapping. Test patterns may be globs, resolved against the
@@ -455,6 +541,111 @@ def _expand(patterns: tuple[str, ...], available_tests: set[str]) -> set[str]:
     return selected
 
 
+# Contract modules inside services/fone (paths relative to that directory). The
+# RPC contract fixtures and the version-pin consistency checks are the cheapest
+# way to prove the ONE-FONE process boundary still holds.
+FONE_CONTRACT_MODULES: tuple[str, ...] = (
+    "tests/test_rpc_contract.py",
+    "tests/test_rpc_contract_commands.py",
+    "tests/test_protocol_models.py",
+    "tests/test_protocol_handshake.py",
+    "tests/test_one_version.py",
+)
+
+
+def select_fone_suites(
+    changed: list[str] | tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[str, ...]]:
+    """Map changed repository paths onto the FONE suites they require.
+
+    Returns ``(suites, rules, whole_fone_unit_suite, documentation_only_paths)``.
+    ``suites`` is drawn from ``{"unit", "contract"}``: ``unit`` is the whole FONE
+    unit suite (the integration marker stays deselected by the FONE pytest
+    configuration) and already covers the contract modules; ``contract`` is the
+    narrow RPC/version-pin set. A path under ``services/fone`` that no rule maps
+    conservatively selects the whole FONE unit suite, because no root test module
+    can cover the FONE package.
+    """
+    suites: set[str] = set()
+    applied: list[str] = []
+    ignored: list[str] = []
+    whole_suite = False
+
+    for path in changed:
+        if any(_matches(path, pattern) for pattern in FONE_DOCUMENTATION_PATTERNS):
+            ignored.append(path)
+            continue
+        matched = False
+        for rule in FONE_RULES:
+            if not any(_matches(path, pattern) for pattern in rule.path_patterns):
+                continue
+            matched = True
+            suites.update(rule.suites)
+            marker = f"{rule.name} ({path})"
+            if marker not in applied:
+                applied.append(marker)
+        if not matched and _matches(path, f"{FONE_DIR}/**"):
+            # Inside the FONE service but no rule maps it: the whole FONE unit
+            # suite is the only honest coverage, because no root test module can
+            # import or exercise the FONE package.
+            suites.update({"unit", "contract"})
+            whole_suite = True
+            marker = f"{path}: no FONE component mapping; using the whole FONE unit suite"
+            if marker not in applied:
+                applied.append(marker)
+
+    return tuple(sorted(suites)), tuple(applied), whole_suite, tuple(ignored)
+
+
+#: Name of the rule whose paths also require building the FONE image in CI.
+FONE_IMAGE_RULE_NAME = "fone-packaging-boundary"
+
+
+def fone_image_trigger_paths(changed: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    """Paths whose change requires building (and smoke-testing) the FONE image.
+
+    Derived from the ``fone-packaging-boundary`` rule so CI and the selector
+    never disagree about which files define the image/version-pin boundary.
+    """
+    rule = next((r for r in FONE_RULES if r.name == FONE_IMAGE_RULE_NAME), None)
+    if rule is None:  # pragma: no cover - the rule is defined above
+        return ()
+    return tuple(
+        path
+        for raw in changed
+        if any(_matches(_normalize(raw), pattern) for pattern in rule.path_patterns)
+        for path in [_normalize(raw)]
+    )
+
+
+def fone_python() -> Path | None:
+    """Interpreter for the FONE suite: the service venv, or a ``FONE_PYTHON`` override."""
+    override = os.environ.get("FONE_PYTHON")
+    if override:
+        candidate = Path(override).expanduser()
+        return candidate if candidate.exists() else None
+    candidate = REPO_ROOT / FONE_DIR / ".venv" / "bin" / "python"
+    return candidate if candidate.exists() else None
+
+
+def fone_commands(selection: Selection) -> list[list[str]]:
+    """pytest commands for the selected FONE suites, run with cwd ``services/fone``.
+
+    Empty when the FONE venv is absent: the caller reports that instead of
+    silently pretending the service was tested.
+    """
+    python = fone_python()
+    if python is None:
+        return []
+    executable = str(python)
+    base = [executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    if "unit" in selection.fone_suites:
+        return [base]
+    if "contract" in selection.fone_suites:
+        return [base + list(FONE_CONTRACT_MODULES)]
+    return []
+
+
 def select_tests(
     changed_files: list[str] | tuple[str, ...],
     available_tests: set[str] | None = None,
@@ -479,6 +670,20 @@ def select_tests(
     documentation_only = False
 
     for path in changed:
+        if _matches(path, f"{FONE_DIR}/**"):
+            # The FONE service has its own package, venv, and test suite: a change
+            # here is covered by the FONE suites computed below, never by a root
+            # test module. Documentation-only FONE files are reported as such.
+            if any(_matches(path, pattern) for pattern in FONE_DOCUMENTATION_PATTERNS):
+                ignored.append(path)
+                documentation_only = True
+                continue
+            # Mapped or unmapped, the FONE suites computed below are the only
+            # coverage that exists for this path: running the root suite here
+            # would burn time without covering the FONE package. select_fone_suites
+            # is conservative for unmapped paths (whole FONE unit suite).
+            continue
+
         if path.startswith("tests/") and path.endswith(".py") and "/fixtures/" not in path:
             if path in available_tests:
                 if path not in selected:
@@ -519,6 +724,14 @@ def select_tests(
             full_reason = f"{path}: no component mapping; using the full suite"
             break
 
+    fone_suites, fone_rules, fone_full, fone_ignored = select_fone_suites(changed)
+    fone_kwargs = {
+        "fone_suites": fone_suites,
+        "fone_rules": fone_rules,
+        "fone_full": fone_full,
+        "fone_ignored": fone_ignored,
+    }
+
     if full_reason:
         return Selection(
             full=True,
@@ -527,6 +740,7 @@ def select_tests(
             fallback_reason=full_reason,
             documentation_only=False,
             ignored=tuple(ignored),
+            **fone_kwargs,
         )
 
     if not selected:
@@ -537,10 +751,11 @@ def select_tests(
                 rules=(),
                 documentation_only=True,
                 ignored=tuple(ignored),
+                **fone_kwargs,
             )
         # No changes or only ignorable files: nothing to run, but do not claim
         # coverage for unknown paths (those already triggered the fallback).
-        return Selection(full=False, tests=(), rules=())
+        return Selection(full=False, tests=(), rules=(), **fone_kwargs)
 
     return Selection(
         full=False,
@@ -548,6 +763,7 @@ def select_tests(
         rules=tuple(applied),
         documentation_only=documentation_only,
         ignored=tuple(ignored),
+        **fone_kwargs,
     )
 
 
@@ -610,6 +826,19 @@ def _report(selection: Selection, changed: list[str], base_desc: str) -> None:
         print("documentation-only files:")
         for path in selection.ignored:
             print(f"  - {path}")
+    if selection.fone_rules:
+        print("fone rules applied:")
+        for rule in selection.fone_rules:
+            print(f"  - {rule}")
+    if selection.fone_ignored:
+        print("fone documentation-only files:")
+        for path in selection.fone_ignored:
+            print(f"  - {path}")
+    if selection.fone_suites:
+        suites = " + ".join(selection.fone_suites)
+        note = "whole FONE unit suite" if selection.fone_full else suites
+        print(f"fone suites required: {note} ({FONE_DIR}, own venv)")
+        print(f"  {FONE_INTEGRATION_HINT}")
     if selection.full:
         print(f"fallback: FULL SUITE ({selection.fallback_reason})")
     elif selection.documentation_only and not selection.tests:
@@ -640,6 +869,16 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="alias for --dry-run",
     )
+    parser.add_argument(
+        "--fone-only",
+        action="store_true",
+        help="run only the selected FONE suites (no root tests)",
+    )
+    parser.add_argument(
+        "--no-fone",
+        action="store_true",
+        help="skip the selected FONE suites (root tests only)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -652,26 +891,53 @@ def main(argv: list[str] | None = None) -> int:
     selection = select_tests(changed)
     _report(selection, changed, f"merge-base {merge_base}")
 
+    fone_cmds: list[list[str]] = [] if args.no_fone else fone_commands(selection)
+    if selection.fone_suites and not args.no_fone and not fone_cmds:
+        print(
+            f"test-changed: FONE suites required but no FONE interpreter found "
+            f"(expected {FONE_DIR}/.venv/bin/python or FONE_PYTHON)",
+            file=sys.stderr,
+        )
+        return 2
+
     if args.dry_run or args.list:
-        if selection.full:
+        if args.fone_only:
+            pass
+        elif selection.full:
             print("command: python -m pytest -q")
         elif selection.tests:
             print("command: python -m pytest -q " + " ".join(selection.tests))
         else:
             print("command: (nothing to run)")
+        for cmd in fone_cmds:
+            print(f"fone command (cwd {FONE_DIR}): " + " ".join(cmd))
         return 0
 
-    if not selection.full and not selection.tests:
+    if args.fone_only:
+        root_cmds: list[list[str]] = []
+    elif selection.full:
+        python = REPO_ROOT / ".venv" / "bin" / "python"
+        executable = str(python) if python.exists() else sys.executable
+        root_cmds = [[executable, "-m", "pytest", "-q"]]
+    elif selection.tests:
+        python = REPO_ROOT / ".venv" / "bin" / "python"
+        executable = str(python) if python.exists() else sys.executable
+        root_cmds = [[executable, "-m", "pytest", "-q", *selection.tests]]
+    else:
+        root_cmds = []
+
+    if not root_cmds and not fone_cmds:
         print("test-changed: nothing to run")
         return 0
 
-    python = REPO_ROOT / ".venv" / "bin" / "python"
-    executable = str(python) if python.exists() else sys.executable
-    command = [executable, "-m", "pytest", "-q"]
-    if not selection.full:
-        command.extend(selection.tests)
-    print("test-changed: " + " ".join(command))
-    return subprocess.run(command, cwd=REPO_ROOT).returncode
+    exit_code = 0
+    for command in root_cmds:
+        print("test-changed: " + " ".join(command))
+        exit_code = subprocess.run(command, cwd=REPO_ROOT).returncode or exit_code
+    for command in fone_cmds:
+        print(f"test-changed (cwd {FONE_DIR}): " + " ".join(command))
+        exit_code = subprocess.run(command, cwd=REPO_ROOT / FONE_DIR).returncode or exit_code
+    return exit_code
 
 
 if __name__ == "__main__":

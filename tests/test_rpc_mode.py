@@ -1366,3 +1366,147 @@ async def test_rpc_answer_question_can_cancel_a_form(
     payload = json.loads((await task)["output"])
     assert payload["cancelled"] is True
     assert payload["reason"] == "client closed"
+
+
+# ---------------------------------------------------------------------------
+# Protocol handshake (T043): `get_protocol_info`
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_rpc_get_protocol_info_handshake(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The handshake reports the framing version, the app version and the command set."""
+    from one.config import VERSION
+    from one.modes.rpc_mode import MAX_PROTOCOL_VERSION, MIN_PROTOCOL_VERSION, PROTOCOL_VERSION
+
+    session = _mk_session(tmp_path)
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps({"type": "get_protocol_info", "id": "h1"})])
+
+    r = _resp(responses, "get_protocol_info", "h1")
+    assert r["success"] is True
+    assert r["type"] == "response"
+    data = r["data"]
+    assert data["protocolVersion"] == PROTOCOL_VERSION == 1
+    assert data["minProtocolVersion"] == MIN_PROTOCOL_VERSION
+    assert data["maxProtocolVersion"] == MAX_PROTOCOL_VERSION
+    assert data["minProtocolVersion"] <= data["protocolVersion"] <= data["maxProtocolVersion"]
+    # `oneVersion` is the application release, never the framing version.
+    assert data["oneVersion"] == VERSION
+    assert data["protocolVersion"] != data["oneVersion"]
+    capabilities = data["capabilities"]
+    assert isinstance(capabilities, list)
+    assert capabilities == sorted(capabilities), "capabilities must be sorted and deterministic"
+    assert len(capabilities) == len(set(capabilities)), "capabilities must not repeat"
+    assert "get_protocol_info" in capabilities, "the handshake must advertise itself"
+    for required in ("prompt", "wait_for_idle", "get_state", "abort", "answer_question"):
+        assert required in capabilities
+
+
+@pytest.mark.asyncio
+async def test_rpc_protocol_info_matches_the_dispatch_chain() -> None:
+    """The advertised capability list cannot drift from what the dispatcher recognizes.
+
+    `RPC_COMMANDS` is what the handshake advertises.  The set below is what the
+    dispatch chain actually recognizes (`ctype ==`/`ctype in` branches plus the
+    terminal `Unknown command`).  A command added to one place only fails here
+    with the two diffs spelled out, instead of shipping a handshake that lies.
+
+    The recognizer rule lives in `tests/support/rpc_dispatch.py`: the FONE side
+    (`services/fone/tests/test_protocol_handshake.py`) must ask the identical
+    question, and two copies of these regexes would drift.
+    """
+    import inspect
+
+    from one.modes import rpc_mode
+    from tests.support.rpc_dispatch import (
+        assert_recognizer_is_not_empty,
+        recognized_rpc_commands,
+        unknown_command_rejection,
+    )
+
+    source = inspect.getsource(rpc_mode.run_rpc_mode)
+    recognized = recognized_rpc_commands(source)
+    assert_recognizer_is_not_empty(recognized)
+    assert unknown_command_rejection(source), "the dispatcher no longer rejects unknown commands"
+
+    advertised = set(rpc_mode.RPC_COMMANDS)
+    # The handshake itself is recognized only by its own branch; count it once.
+    assert rpc_mode.RPC_COMMAND_CAPABILITY in advertised
+    missing = recognized - advertised
+    extra = advertised - recognized - {rpc_mode.RPC_COMMAND_CAPABILITY}
+    assert not missing, f"dispatched but not advertised by get_protocol_info: {sorted(missing)}"
+    assert not extra, f"advertised by get_protocol_info but never dispatched: {sorted(extra)}"
+
+
+@pytest.mark.asyncio
+async def test_rpc_get_protocol_info_is_additive_and_session_independent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Existing commands keep their behavior; the handshake does not touch the session."""
+    from one.modes.rpc_mode import protocol_info
+
+    session = _mk_session(tmp_path)
+    before_messages = list(session.messages)
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "get_protocol_info", "id": "h1"}),
+            json.dumps({"type": "get_state", "id": "s1"}),
+            json.dumps({"type": "get_protocol_info"}),
+        ],
+    )
+
+    handshake = _resp(responses, "get_protocol_info", "h1")
+    assert handshake["data"] == protocol_info(), "the payload must be the module's handshake payload"
+    state = _resp(responses, "get_state", "s1")
+    assert state["success"] is True
+    assert isinstance(state["data"].get("sessionId"), str) and state["data"]["sessionId"]
+    # A handshake without `id` is answered without an id (same framing as every
+    # other command); the correlation contract is unchanged.
+    anonymous = [r for r in responses if r.get("command") == "get_protocol_info" and r.get("id") is None]
+    assert anonymous, "handshake without an id must still be answered"
+    assert anonymous[-1]["success"] is True
+    # Read-only: no message was appended and no pending work was created.
+    assert session.messages == before_messages
+    assert session.pending_message_count == 0
+
+
+@pytest.mark.asyncio
+async def test_rpc_get_protocol_info_while_a_prompt_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A client can handshake after sending a prompt, without waiting for idle."""
+    session = _mk_session(tmp_path)
+    session.model_registry.set_stored_api_key("openai", "dummy")
+    session.providers = {"openai": _NeverProvider()}
+    responses = await _run_rpc(
+        monkeypatch,
+        capsys,
+        session,
+        [
+            json.dumps({"type": "prompt", "id": "p1", "message": "do something"}),
+            json.dumps({"type": "get_protocol_info", "id": "h1"}),
+            json.dumps({"type": "abort", "id": "a1"}),
+            json.dumps({"type": "wait_for_idle", "id": "w1"}),
+        ],
+    )
+
+    assert _resp(responses, "prompt", "p1")["success"] is True
+    handshake = _resp(responses, "get_protocol_info", "h1")
+    assert handshake["success"] is True
+    assert handshake["data"]["protocolVersion"] == 1
+    assert _resp(responses, "wait_for_idle", "w1")["success"] is True
+
+
+class _NeverProvider:
+    """Provider that blocks, so the handshake is proven to be non-blocking."""
+
+    async def chat(self, *args: object, **kwargs: object) -> object:  # noqa: ANN401
+        import asyncio
+
+        await asyncio.sleep(30)
+        raise AssertionError("unreachable in this test")

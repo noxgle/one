@@ -1,0 +1,101 @@
+name: fone
+
+# Compose file for the FONE service inside the ONE monorepo (migration task T031).
+#
+# Build context is the repository ROOT and the Dockerfile is services/fone/Dockerfile,
+# so the image installs `one-agent` from the local source of the same commit.
+# ONE_AGENT_VERSION is no longer an installation source: it is a documented
+# compatibility pin that `tests/test_one_version.py` and the Dockerfile build assert
+# against `VERSION` in `one/config.py`.
+services:
+  fone:
+    build:
+      context: ../..
+      dockerfile: services/fone/Dockerfile
+      args:
+        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.178}
+    image: fone:${FONE_IMAGE_TAG:-local}
+    container_name: ${FONE_CONTAINER_NAME:-fone}
+    # .env is optional: defaults come from config.json and the image.
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # In the container data must live on the volume and the listener must be
+      # reachable inside the Docker network (externally we publish loopback only).
+      FONE_DATA_DIR: /data
+      FONE_HOST: 0.0.0.0
+      FONE_PORT: "8080"
+      # Startup version gate (T042): the worker refuses to start when the `one`
+      # binary reports a different version. Empty disables the gate.
+      FONE_ONE_VERSION: ${ONE_AGENT_VERSION:-0.1.178}
+    ports:
+      - "${FONE_PUBLISH_ADDR:-127.0.0.1}:${FONE_PUBLISH_PORT:-8080}:8080"
+    volumes:
+      - fone-data:/data
+    restart: unless-stopped
+    stop_grace_period: 30s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"
+      interval: 15s
+      timeout: 3s
+      start_period: 10s
+      retries: 3
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+        reservations:
+          cpus: "0.25"
+          memory: 256m
+    # Optional hardening (uncomment deliberately):
+    # security_opt:
+    #   - no-new-privileges:true
+    # read_only: true  # requires a tmpfs for /tmp; /data stays a volume
+
+volumes:
+  fone-data:
+    name: ${FONE_VOLUME_NAME:-fone-data}
+
+# ── Reverse proxy with TLS (example, inactive) ───────────────────────────────
+# Publish fone only on loopback (default FONE_PUBLISH_ADDR=127.0.0.1) and put
+# nginx/Caddy/Traefik with TLS in front. Example nginx:
+#
+#   server {
+#       listen 443 ssl;
+#       server_name fone.example.com;
+#       ssl_certificate     /etc/letsencrypt/live/fone.example.com/fullchain.pem;
+#       ssl_certificate_key /etc/letsencrypt/live/fone.example.com/privkey.pem;
+#
+#       location / {
+#           proxy_pass http://127.0.0.1:8080;
+#           proxy_http_version 1.1;
+#           proxy_set_header Host $host;
+#           proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+#           proxy_set_header X-Forwarded-Proto $scheme;
+#       }
+#
+#       # Legacy SSE (buffered replay): disable proxy buffering.
+#       # v1 jobs are polled with GET /v1/jobs/{id}.
+#       location = /prompt/stream {
+#           proxy_pass http://127.0.0.1:8080;
+#           proxy_buffering off;
+#           proxy_cache off;
+#           proxy_read_timeout 3600s;
+#       }
+#   }
+#
+# Then set in .env:
+#   FONE_PROXY_HEADERS=true
+#   FONE_FORWARDED_ALLOW_IPS=127.0.0.1
+#   # 127.0.0.1/localhost are needed for the HEALTHCHECK.
+#   FONE_TRUSTED_HOSTS=fone.example.com,127.0.0.1,localhost
+#   FONE_CORS_ORIGINS=https://your-app.example.com
+#   FONE_API_KEYS=<key1>,<key2>   # never commit values
+#
+# Never publish the port on 0.0.0.0 without TLS and without FONE_API_KEYS.

@@ -1,0 +1,3 @@
+{"id": "p1", "type": "prompt", "message": "odpowiedz jednym slowem: ok"}
+{"id": "p1:barrier", "type": "wait_for_idle"}
+{"id": "p1:text", "type": "get_last_assistant_text"}
