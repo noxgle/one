@@ -39,12 +39,23 @@ Two versions exist and they are independent:
 | ONE version (`one-agent`) | `one/config.py:VERSION` | `one --version` |
 | Compatibility pin | `ONE_AGENT_VERSION` in `services/fone/Dockerfile` / `compose.yml` (must equal `VERSION`) | build assert, `fone_build_info` metric |
 | Worker version gate | `FONE_ONE_VERSION` env (image default = the pin) | `fone_one_version_gate_state`, `/ready` |
+| RPC protocol handshake | `get_protocol_info` on the RPC pipe (`protocolVersion`, `capabilities`) | `fone_one_protocol_state`, `/status.protocol` |
 
-RPC has no version handshake, so FONE verifies compatibility additively before it
-spawns a worker: `<spawned executable> --version` in a short, time-limited
-subprocess. On a mismatch the worker does not spawn, the log carries one redacted
-line, and `/ready` reports `process_pool: false`. An empty `FONE_ONE_VERSION`
-disables the gate.
+FONE verifies the application release additively before it spawns a worker:
+`<spawned executable> --version` in a short, time-limited subprocess. On a
+mismatch the worker does not spawn, the log carries one redacted line, and
+`/ready` reports `process_pool: false`. An empty `FONE_ONE_VERSION` disables the
+gate. This gate is the only start-blocking check.
+
+The RPC framing itself is reported by the `get_protocol_info` command
+(`protocolVersion`, `minProtocolVersion`/`maxProtocolVersion`, `oneVersion`,
+`capabilities` — see [Automation with RPC](../guides/automation-rpc.md)). FONE
+asks it once per worker, best effort, and records the verdict (`ok`, `mismatch`,
+`unsupported`, `not_queried`, `disabled`) in the log, `GET /status.protocol` and
+`/metrics`. A mismatch or an absent command never blocks a worker, `/ready`, or
+`/v1/*`: the framing version only bumps on a breaking change, so a handshake
+disagreement is a signal for operators, not a startup failure. `FONE_PROTOCOL_HANDSHAKE=false`
+skips the query.
 
 Changing only FONE tests, refactors, or comments does **not** bump the ONE version;
 changing ONE requires updating the pin together with `one/config.py:VERSION`.

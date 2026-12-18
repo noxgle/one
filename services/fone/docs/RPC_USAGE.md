@@ -37,6 +37,7 @@ nieparsowalne.
 | `steer` | `id`, `message` | `response{command:"steer", success}` | `queue_update{steering:[...], followUp:[...]}` | `worker.steer` → `POST /v1/sessions/{id}/steer` | `::test_steer_and_follow_up_answer_and_emit_queue_update` |
 | `follow_up` | `id`, `message` | `response{command:"follow_up", success}` | `queue_update` | `worker.follow_up` → `POST /v1/sessions/{id}/follow-up` | j.w. |
 | `abort` | `id` | `response{command:"abort", success}` | `turn_end{aborted:true}` | `rpc_bridge.send_abort_nowait`, `worker.abort` | `::test_abort_is_answered_and_correlated`, `test_worker.py` |
+| `get_protocol_info` | `id` tylko | `response{data:{protocolVersion, minProtocolVersion, maxProtocolVersion, oneVersion, capabilities:[...]}}` | — | `worker._query_protocol_info` (best-effort po pingu liveness) → log, `GET /status.protocol`, `GET /metrics` | `test_protocol_handshake.py` (T043) |
 
 ## Komendy zbriefowane w planie, których FONE nie wysyła
 
@@ -62,6 +63,38 @@ nieparsowalne.
 | EOF na stdin | zamknięcie procesu, `exit_event` ustawiony | `::test_eof_closes_the_bridge_without_hanging` |
 | linia nieparsowalna | licznik `fone_rpc_unparseable_total`, `unparseable_count` | `test_unparseable_line.py`, `scripts/docker_smoke.sh` |
 | wersja `one` spoza pinu | worker nie startuje, `/ready.process_pool=false`, jeden zredagowany log | `test_one_version.py` (ADR-M03, T042) |
+| `get_protocol_info`: build bez komendy | werdykt `unsupported` (log, `/status.protocol`, `/metrics`); **endpointy bez zmian**, worker startuje | `test_protocol_handshake.py::test_worker_survives_one_without_handshake` |
+| `get_protocol_info`: wersja poza zakresem | werdykt `mismatch` (j.w.); worker startuje | `::test_worker_survives_protocol_version_mismatch` |
+| `get_protocol_info`: `success:false`, timeout, brak `data` | werdykt `unsupported` (j.w.) | `::test_worker_handshake_without_usable_answer_does_not_break_startup`, `::test_worker_handshake_timeout_is_swallowed` |
+
+## Handshake protokołu (T043, addytywny)
+
+`get_protocol_info` (bez pól poza `id`) zwraca `data.protocolVersion` (int, dziś
+`1`), `minProtocolVersion`/`maxProtocolVersion`, `oneVersion` (release ONE) i
+`capabilities` (posortowany zbiór nazw komend). FONE odpytuje ją **raz**,
+best-effort, po pingu liveness (`get_state` + `wait_for_idle`) i przed bramą
+`--version`, nigdy w strumieniu `prompt`:
+
+- werdykty (`fone/protocol_handshake.py`): `ok`, `mismatch` (niedopasowany zakres
+  wersji lub brak wymaganej komendy), `unsupported` (brak komendy albo odpowiedź
+  bez wartości), `not_queried` (nic nie odpytano), `disabled`
+  (`FONE_PROTOCOL_HANDSHAKE=false`);
+- raportowanie: log `fone.protocol_handshake` (raz na werdykt, `WARNING` dla
+  `mismatch`/`unsupported`), pole `protocol` w legacy `GET /status`, linie
+  `/metrics`: `fone_one_protocol_state`, `fone_protocol_handshake_total`,
+  `fone_protocol_version_supported`, `fone_protocol_version_remote`,
+  `fone_protocol_min_version_remote`, `fone_protocol_commands_total`,
+  `fone_protocol_missing_commands_total`, `fone_protocol_handshake_age_seconds`;
+- **brak blokady**: żaden werdykt nie zmienia startu workera, `/ready`, endpointów
+  `/v1/*` ani kolejności komend FONE; o starcie decyduje nadal brama `--version`
+  (ADR-M03/T042, bez zmian). `/metrics` tylko renderuje zapamiętany werdykt — nie
+  wykonuje żadnego RPC.
+
+`FONE_PROTOCOL_HANDSHAKE=false` wyłącza odpytywanie (werdykt `disabled`);
+`FONE_PROTOCOL_TIMEOUT` (domyślnie 10 s, zakres 0.1–60) to limit czasowy jednej
+komendy handshake; `FONE_SUPPORTED_PROTOCOL_VERSION` (dziś `1`) i
+`FONE_REQUIRED_COMMANDS` to wspierana wersja ramki oraz minimalny zbiór komend,
+bez których FONE nie może działać.
 
 ## Weryfikacja spójności tego dokumentu
 

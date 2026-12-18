@@ -151,6 +151,15 @@ w `one/modes/rpc_mode.py` — zero wyników. `get_tools` (510) zwraca `capabilit
 narzędzi, nie protokołu. Dlatego ADR-M03: addytywny startowy check wersji workera
 (T042) zamiast handshake; jawny handshake to T043 (Blocked).
 
+> **Status po T043 (zrealizowane, addytywne):** ten akapit opisuje stan „przed”.
+> ONE ma dziś komendę `get_protocol_info` (`PROTOCOL_VERSION = 1`,
+> `minProtocolVersion`/`maxProtocolVersion`, `oneVersion`, `capabilities`), a FONE
+> odpytuje ją best-effort przy starcie workera i raportuje wynik w logu,
+> `/status.protocol` oraz `/metrics` (`fone_one_protocol_state`,
+> `fone_protocol_handshake_total`), bez blokady workera. Brama `--version`
+> (ADR-M03/T042) pozostała bez zmian i nadal decyduje o starcie. Szczegóły:
+> `docs/RPC_USAGE.md` i `fone/protocol_handshake.py`.
+
 ## Wnioski do wykorzystania w późniejszych fazach
 
 1. Pin PyPI (`0.1.162`) i `VERSION` repo (`0.1.178`) są rozjechane — T030/T032 to domykają.

@@ -26,6 +26,19 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 - Selektor `scripts/test_changed.py` rozpoznaje granicę ONE–FONE: zmiana
   `services/fone/**` wymaga suicie FONE (nie testów korzenia), a zmiana
   `one/core/**` lub `one/modes/rpc_mode.py` dodatkowo kontraktu RPC FONE.
+- **Handshake protokołu RPC (T043)** — `fone/protocol_handshake.py` plus a
+  best-effort `get_protocol_info` query in `fone/worker.py` (once per worker, after
+  the liveness ping, never in the `prompt` stream). The verdict
+  (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) is reported in the
+  `fone.protocol_handshake` log, in the new additive `protocol` object of legacy
+  `GET /status` and in `/metrics` (`fone_one_protocol_state`,
+  `fone_protocol_handshake_total`, `fone_protocol_version_supported`,
+  `fone_protocol_version_remote`, `fone_protocol_min_version_remote`,
+  `fone_protocol_commands_total`, `fone_protocol_missing_commands_total`,
+  `fone_protocol_handshake_age_seconds`). No verdict blocks the worker, `/ready` or
+  `/v1/*`; the `FONE_ONE_VERSION` gate stays the only start-blocking check.
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query; `FONE_PROTOCOL_TIMEOUT`
+  (default 10 s) limits the single handshake command.
 - CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
   oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
   granicznych.
