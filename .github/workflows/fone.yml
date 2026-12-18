@@ -64,6 +64,7 @@ jobs:
           python3 - <<'PY'
           import subprocess
           import sys
+          import os
 
           sys.path.insert(0, ".")
           from scripts.test_changed import fone_image_trigger_paths
@@ -88,7 +89,12 @@ jobs:
           # A push whose changed set is unknown (single-commit branch) still builds:
           # the paths filter guarantees at least one boundary file moved.
           build = bool(triggered) or not base
-          print(f"image={'true' if build else 'false'}")
+          value = "true" if build else "false"
+          # stdout alone is not an output: `steps.detect.outputs.image` reads only
+          # $GITHUB_OUTPUT, so printing left `fone-image` permanently skipped.
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as handle:
+              handle.write(f"image={value}\n")
+          print(f"image={value} (exported to GITHUB_OUTPUT)")
           PY
 
   fone-unit:

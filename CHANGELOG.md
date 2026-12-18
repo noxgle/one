@@ -191,7 +191,10 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `scripts/test.sh fone-rpc` runs, and a new test fails if the two lists drift apart.
   Selector tests stopped depending on the checkout's own `services/fone/.venv`
   (interpreter stubs), and a regression test rejects shell `$VAR`/`${VAR}` in any
-  workflow `env:` block.
+  workflow `env:` block. The `fone-image` job (FONE image build from the repo root plus
+  smoke) was always skipped: its `changes`/`detect` step printed `image=true` to stdout
+  only, while `steps.detect.outputs.image` reads `$GITHUB_OUTPUT`, so the condition never
+  saw a value. The step now writes the decision to `$GITHUB_OUTPUT`.
 
 - **Long-session TUI CPU saturation and lost tail-follow** — the legacy
   transcript renderer no longer serializes `TuiSessionView.snapshot` on hot paths

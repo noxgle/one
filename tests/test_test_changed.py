@@ -595,3 +595,57 @@ def test_workflow_env_blocks_never_rely_on_shell_variable_expansion() -> None:
         "workflow env values must not contain shell variables (Actions treats them "
         f"literally): {offenders}"
     )
+
+
+def test_workflow_job_outputs_are_actually_exported() -> None:
+    """A job output is only real if a step writes it to `$GITHUB_OUTPUT`.
+
+    `fone.yml` gates the image job on `needs.changes.outputs.image`, produced by
+    `steps.detect.outputs.image`. The detect step printed `image=true` and nothing else,
+    so the output stayed empty, the condition was never true and `fone-image` was skipped
+    on every run while the workflow reported success. Printing is not an export.
+
+    The check is lexical on purpose: the step body must mention both the output name
+    (`<name>=`) and `$GITHUB_OUTPUT`/`GITHUB_OUTPUT`. A `print(f"image=…")` alone, or a
+    write to some other file, is not an export.
+    """
+    import yaml
+
+    offenders: list[str] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        tree = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        jobs = tree.get("jobs")
+        if not isinstance(jobs, dict):
+            continue
+        for job_name, job in jobs.items():
+            outputs = job.get("outputs") if isinstance(job, dict) else None
+            if not isinstance(outputs, dict):
+                continue
+            for output_name, expression in outputs.items():
+                if not isinstance(expression, str):
+                    continue
+                if "steps." not in expression:
+                    continue
+                step_id = expression.split("steps.")[1].split(".")[0]
+                bodies = [
+                    step.get("run", "")
+                    for step in job.get("steps", [])
+                    if isinstance(step, dict) and step.get("id") == step_id
+                ]
+                if not bodies:
+                    offenders.append(
+                        f"{workflow.name}: job {job_name!r} output {output_name!r} reads "
+                        f"step {step_id!r}, which does not exist"
+                    )
+                    continue
+                if not any(
+                    f"{output_name}=" in body and "GITHUB_OUTPUT" in body for body in bodies
+                ):
+                    offenders.append(
+                        f"{workflow.name}: job {job_name!r} output {output_name!r} comes "
+                        f"from step {step_id!r}, which never writes it to GITHUB_OUTPUT"
+                    )
+    assert not offenders, (
+        "every job output read from `steps.<id>.outputs` must be written by that step "
+        f"into $GITHUB_OUTPUT: {offenders}"
+    )

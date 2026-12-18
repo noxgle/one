@@ -88,6 +88,12 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   zdarzenie nie dołączyło do strumienia. Wcześniej `queue_update` wysłany przez
   `steer` spełniał oczekiwanie postawione przez `follow_up` i maskował faktyczny
   brak zdarzenia.
+- Job `fone-image` (build obrazu z korzenia + smoke) był pomijany w każdym runie:
+  krok `changes`/`detect` w `.github/workflows/fone.yml` drukował `image=true` tylko
+  na stdout, a warunek `fone-image` czyta `steps.detect.outputs.image`, czyli wyłącznie
+  `$GITHUB_OUTPUT`. Decyzja jest teraz zapisywana do `$GITHUB_OUTPUT` (test
+  `tests/test_test_changed.py::test_workflow_job_outputs_are_actually_exported`
+  pilnuje, że każdy output joba jest faktycznie eksportowany).
 
 ## [1.0.2] — 2026-12-09
 
