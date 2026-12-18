@@ -23,6 +23,7 @@ from .worker import (
     SessionWorker,
     WorkerDeadError,
     WorkerNotRunningError,
+    WorkerState,
 )
 
 logger = logging.getLogger(__name__)
@@ -472,6 +473,51 @@ class JobManager:
                 "%s: failed to persist session_path", session_id, exc_info=True
             )
 
+    async def _worker_for_job(self, info: SessionInfo) -> SessionWorker:
+        """Zwróć workera sesji na potrzeby joba, zastępując workera DEAD.
+
+        Worker, który wyczerpał próby restartu, zostaje w stanie ``DEAD`` na
+        zawsze: ``ensure_ready()`` zgłasza ``WorkerDeadError`` i nigdy więcej
+        nie spawnuje procesu. Jeśli taki obiekt pozostaje w mapie workerów,
+        każdy następny job tej sesji kończy się ``upstream_error``
+        (``Worker dead after N attempts``) aż do restartu procesu FONE, więc
+        sesja jest bezpowrotnie martwa nawet po naprawieniu jej pliku JSONL.
+
+        Martwy wpis zostaje tu zastąpiony świeżym workerem (ten sam
+        ``session_path`` z rejestru), a stary obiekt zatrzymany. Podmiana jest
+        bezpieczna, bo ``_consume`` serwuje joby jednej sesji po jednym, a
+        globalny semafor ogranicza liczbę jobów — w tym miejscu nie ma aktywnego
+        joba tej sesji, który właśnie pracowałby na starym workerze.
+
+        Raises:
+            SessionNotFoundError: Sesja zniknęła z rejestru.
+        """
+        worker = self._workers.get(info.session_id)
+        if worker is None:
+            worker = self._make_worker(info)
+            self._workers[info.session_id] = worker
+            return worker
+        if worker.state is not WorkerState.DEAD:
+            return worker
+
+        dead_worker = worker
+        replacement = self._make_worker(info)
+        self._workers[info.session_id] = replacement
+        logger.info(
+            "%s: dead worker replaced (restart_attempts=%d); spawning a fresh worker",
+            info.session_id,
+            dead_worker.restart_count,
+        )
+        try:
+            await dead_worker.stop()
+        except Exception:
+            logger.warning(
+                "%s: failed to stop the replaced dead worker",
+                info.session_id,
+                exc_info=True,
+            )
+        return replacement
+
     def _make_worker(self, info: SessionInfo) -> SessionWorker:
         if self.worker_factory is not None:
             return self.worker_factory(info)
@@ -567,10 +613,7 @@ class JobManager:
                 info = self.registry.get(job.session_id)
                 if info is None:
                     raise JobInterruptedError(job.session_id, job.job_id, SessionNotFoundError(job.session_id))
-                worker = self._workers.get(job.session_id)
-                if worker is None:
-                    worker = self._make_worker(info)
-                    self._workers[job.session_id] = worker
+                worker = await self._worker_for_job(info)
                 self.registry.set_state(job.session_id, SessionState.RUNNING)
 
                 def record_event(event: dict[str, Any]) -> None:
