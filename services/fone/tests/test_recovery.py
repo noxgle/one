@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -35,7 +36,13 @@ def _query(db_path: Path, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
 
 
 def _fake_process_count() -> int:
-    """Liczba żywych procesów fake `one` (nasłuch po cmdline)."""
+    """Liczba żywych procesów fake `one` (nasłuch po cmdline).
+
+    Licznik czyta `/proc/*/cmdline`, czyli jest mierzalny tylko na Linuksie.
+    Testy, które go używają, mają `@pytest.mark.skipif` poniżej: bez tej adnotacji
+    `FileNotFoundError` byłby jedynym wynikiem na macOS, a podmiana na zwracanie 0
+    udawałoby sukces.
+    """
     count = 0
     needle = str(FAKE_ONE)
     for entry in os.listdir("/proc"):
@@ -192,6 +199,14 @@ def _wait_session_paths(
 # ── Magazyn sesji ─────────────────────────────────────────────────────────
 
 
+#: Procesowy licznik tego pliku wymaga `/proc` (Linux). Pozostałe testy pliku
+#: nie zależą od platformy i biegają wszędzie, gdzie biega suicie FONE.
+_REQUIRES_PROC = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="process counting reads /proc/*/cmdline (Linux only); no portable equivalent here",
+)
+
+
 def test_session_store_roundtrip_and_recover(tmp_path: Path) -> None:
     sqlite_store = SQLiteStore(tmp_path)
     sqlite_store.migrate()
@@ -253,6 +268,7 @@ def test_session_delete_cascades_jobs_and_events(tmp_path: Path) -> None:
 # ── Recovery po restarcie ─────────────────────────────────────────────────
 
 
+@_REQUIRES_PROC
 def test_restart_interrupts_hung_jobs_and_evicts_sessions(tmp_path: Path) -> None:
     with _client(tmp_path, recover=False) as (client, _, _, sqlite_store):
         first_session = _create_session(client, "hang-1")

@@ -393,6 +393,15 @@ def test_ensure_ready_lazy_start(tmp_path: Path) -> None:
 # ── Test 8: restart failed attempts no leak (M1) ────────────────────────
 
 
+#: Sprawdzenie wycieku procesu czyta `/proc/<pid>` (Linux). Na innej platformie
+#: test jest pomijany zamiast udawać, że procesy zostały zreapowane.
+_REQUIRES_PROC = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="process-leak check reads /proc/<pid> (Linux only); no portable equivalent here",
+)
+
+
+@_REQUIRES_PROC
 def test_restart_failed_attempts_no_leak(tmp_path: Path) -> None:
     """Proces żyje, ale NIE odpowiada na ping (accept_timeout=0.15);
     worker po max_restarts restartach → DEAD; bridge=None;

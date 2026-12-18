@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -85,6 +86,37 @@ def _assert_response_frame(frame: dict[str, Any], *, command: str) -> None:
     assert frame["type"] == "response", f"{_DRIFT}: type != 'response': {frame}"
     assert frame["command"] == command, f"{_DRIFT}: command={frame['command']!r} != {command!r}"
     assert isinstance(frame["success"], bool), f"{_DRIFT}: success nie jest bool: {frame}"
+
+
+async def _drain_events(
+    bridge: OneRPCBridge,
+    seen: list[dict[str, Any]],
+    until: Callable[[dict[str, Any]], bool],
+) -> None:
+    """Poczekaj, aż strumień zdarzeń dołączy do ramek `response`.
+
+    Ramka `response` rozwiązuje future w `_route_line`, a zdarzenie bez `id` trafia do
+    `bridge._event_listener` — oba w kolejności stdout, ale w dwóch różnych taskach.
+    Bez bariery asercja tuż po odpowiedzi może nie zobaczyć zdarzeń, gdy task czytający
+    jest wygłodzony (obsłużone zostały tylko ramki `response`), a `bridge.stop()` ten task
+    anuluje — dlatego brak `queue_update` w CI był flake'em zależnym od czasu, nie zmianą
+    protokołu. `get_state` jest obsłużony przez fake'a dopiero po komendach już
+    zapisanych do jego stdin, więc jego odpowiedź jest deterministyczną barierą
+    porządku; pętla czeka wyłącznie na lokalne callbacki, nie na proces.
+
+    `until` musi opisywać zdarzenie, na które czekamy — `queue_update` od `steer`
+    istnieje od razu, więc samo "jakkolwiek queue_update" nie jest barierą. Brak
+    trafienia po bariarze to nadal FAIL z komunikatem kontraktowym.
+    """
+    await _command(bridge, "drain-1", "get_state")
+    for _ in range(50):
+        if any(until(event) for event in seen):
+            return
+        await asyncio.sleep(0.02)
+    raise AssertionError(
+        f"{_DRIFT}: oczekiwane zdarzenie nie dołączyło do strumienia po barierze "
+        f"get_state; widziane typy: {[event.get('type') for event in seen]}"
+    )
 
 
 # ── Kształt ramek na zamrożonych fixture'ach (bez subprocessa) ────────────
@@ -223,6 +255,15 @@ def test_steer_and_follow_up_answer_and_emit_queue_update(tmp_path: Path) -> Non
         try:
             steer = await _command(bridge, "st1", "steer", message="nowa instrukcja")
             follow = await _command(bridge, "fu1", "follow_up", message="nastepna tura")
+            # `follow_up` odpowiada ramką `response` PRZED swoim `queue_update`, więc bez
+            # bariery asercja potrafiła przeoczyć to zdarzenie i dostać ostatni
+            # `queue_update` od `steer` (z pustym `followUp`) — flake widoczny tylko w CI.
+            await _drain_events(
+                bridge,
+                seen,
+                lambda event: event.get("type") == "queue_update"
+                and "nastepna tura" in event.get("followUp", []),
+            )
             return steer, follow, seen
         finally:
             await bridge.stop()

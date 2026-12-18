@@ -78,6 +78,16 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   do zestawu kontraktów FONE, a macierz `test-changed` w `.github/workflows/ci.yml`
   instaluje FONE własnym venvem — bez interpretera selektor wychodzi z kodem 2 zamiast
   udawać, że serwis był testowany.
+- Testy liczące procesy przez `/proc` (`test_recovery.py`, `test_eviction_resume.py`,
+  `test_worker_supervision.py`) mają `@pytest.mark.skipif` dla platform innych niż
+  Linux: bez `/proc` ich jedynym wynikiem był `FileNotFoundError` (sygnał macierzy
+  test-changed na macOS), a zwracanie stąd `0` udawałoby brak wycieku procesów.
+  Na Linuksie biegają jak wcześniej.
+- Bariera `get_state` w `tests/test_rpc_contract_commands.py` czeka na konkretne
+  zdarzenie (predykat zamiast samego typu) i FAILuje komunikatem kontraktowym, gdy
+  zdarzenie nie dołączyło do strumienia. Wcześniej `queue_update` wysłany przez
+  `steer` spełniał oczekiwanie postawione przez `follow_up` i maskował faktyczny
+  brak zdarzenia.
 
 ## [1.0.2] — 2026-12-09
 

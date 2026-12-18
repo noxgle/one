@@ -37,7 +37,12 @@ def _read_session_jsonl(path: str | Path) -> list[dict]:
 
 
 def _fake_process_count(fake_path: Path) -> int:
-    """Liczba żywych procesów, których cmdline zawiera ścieżkę fake'a."""
+    """Liczba żywych procesów, których cmdline zawiera ścieżkę fake'a.
+
+    Licznik czyta `/proc/*/cmdline`, więc jest mierzalny tylko na Linuksie; test
+    poniżej ma `@pytest.mark.skipif`, bo zwracanie stąd `0` udawałoby brak wycieku
+    procesów na innej platformie.
+    """
     count = 0
     needle = str(fake_path)
     for entry in os.listdir("/proc"):
@@ -461,9 +466,18 @@ def test_evictor_skips_recent_and_busy_workers(tmp_path: Path) -> None:
     asyncio.run(run())
 
 
+#: Cykle ewikcji tego pliku liczą procesy przez `/proc` (Linux). Pozostałe testy
+#: pliku nie zależą od platformy.
+_REQUIRES_PROC = pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="process counting reads /proc/*/cmdline (Linux only); no portable equivalent here",
+)
+
+
 # ── Test 8: evict/resume cycles — no process leak ─────────────────────────
 
 
+@_REQUIRES_PROC
 def test_evict_resume_cycles_no_process_leak(tmp_path: Path) -> None:
     """start; 5 przeplatanych cykli: prompt → scan_once (idle_timeout=0.0) → STOPPED i 0 procesów → kolejny prompt wznawia (--session, ten sam plik); po cyklach 10 wpisów; stop → 0 procesów."""
     cwd = tmp_path / "ws"
