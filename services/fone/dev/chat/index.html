@@ -1,0 +1,394 @@
+<!doctype html>
+<!--
+  Dev-only test chat for FONE (services/fone). NOT production UI.
+
+  Talks to the FONE HTTP API v1 only:
+    POST   /v1/sessions                        -> create chat session
+    GET    /v1/sessions                        -> list sessions (resume)
+    POST   /v1/sessions/{id}/prompts           -> 202 + job_id
+    GET    /v1/jobs/{id}                       -> polling until a terminal state
+    POST   /v1/jobs/{id}/abort                 -> abort a job
+    POST   /v1/sessions/{id}/steer             -> steer the current turn (text only)
+    POST   /v1/sessions/{id}/follow-up         -> queue after the current turn
+    GET    /v1/sessions/{id}/messages          -> session history from `one`
+    GET    /v1/jobs/{id}?include_transcript=1  -> raw RPC events of a job
+
+  FONE v1 has no live token streaming, so the UI polls the job and shows the
+  final assistant text plus a live status line.
+
+  See dev/README.md for how to run it.
+-->
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FONE chat (dev)</title>
+<style>
+  :root {
+    --bg: #111418;
+    --panel: #1b1f26;
+    --line: #2b3139;
+    --text: #e6e9ef;
+    --muted: #9aa4b2;
+    --user: #23405c;
+    --bot: #22282f;
+    --err: #5c2226;
+    --ok: #1f4d32;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--line);
+    position: sticky;
+    top: 0;
+    background: var(--bg);
+  }
+  header h1 { font-size: 15px; margin: 0 10px 0 0; }
+  header .sp { flex: 1; }
+  input, select, button, textarea {
+    font: inherit;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 6px 8px;
+  }
+  input[type=url], input[type=password] { width: 210px; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  main { padding: 14px; max-width: 980px; margin: 0 auto; }
+  #chat { display: flex; flex-direction: column; gap: 8px; }
+  .msg {
+    padding: 8px 10px;
+    border-radius: 8px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    border: 1px solid var(--line);
+  }
+  .msg .who { color: var(--muted); font-size: 11px; letter-spacing: .04em; text-transform: uppercase; }
+  .user { background: var(--user); }
+  .bot { background: var(--bot); }
+  .err { background: var(--err); }
+  .sys { background: var(--panel); color: var(--muted); font-size: 12px; }
+  .bar {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    margin-top: 14px;
+  }
+  textarea { width: 100%; min-height: 92px; resize: vertical; }
+  .tools { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  details { margin-top: 14px; }
+  pre {
+    background: var(--panel);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    padding: 10px;
+    max-height: 320px;
+    overflow: auto;
+    white-space: pre-wrap;
+  }
+  .status { color: var(--muted); font-size: 12px; }
+  .live { color: #ffd479; }
+  .done { color: #86d49c; }
+</style>
+</head>
+<body>
+<header>
+  <h1>FONE chat (dev)</h1>
+  <input id="base" type="url" value="http://127.0.0.1:8080" title="Base URL FONE">
+  <input id="key" type="password" placeholder="Bearer key (puste = auth off)" title="Bearer key">
+  <select id="session" title="Istniejące sesje"></select>
+  <button id="reload">Sesje</button>
+  <button id="new">Nowa sesja</button>
+  <span class="sp"></span>
+  <span id="status" class="status">niezalogowany</span>
+</header>
+
+<main>
+  <div id="chat"></div>
+
+  <div class="bar"><textarea id="msg" placeholder="Wiadomość do agenta (Enter = wyślij, Shift+Enter = nowa linia)"></textarea></div>
+  <div class="tools">
+    <button id="send">Wyślij</button>
+    <button id="followup" disabled>Follow-up</button>
+    <button id="steer" disabled>Steer</button>
+    <button id="abort" disabled>Abort</button>
+    <button id="history">Historia sesji</button>
+  </div>
+
+  <details>
+    <summary>Surowe odpowiedzi API / transkrypt joba</summary>
+    <pre id="out">—</pre>
+  </details>
+</main>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const chat = $('chat'), statusEl = $('status'), out = $('out');
+  const TERMINAL = new Set(['succeeded', 'failed', 'timeout', 'aborted', 'interrupted', 'awaiting_input']);
+  const LS = { base: 'fone.chat.base', key: 'fone.chat.key', sid: 'fone.chat.sid' };
+
+  let sid = localStorage.getItem(LS.sid) || null;
+  let jid = null;
+  let polling = false;
+
+  // ── helpers ────────────────────────────────────────────────────────────
+  function base() {
+    let b = $('base').value.trim();
+    while (b.endsWith('/')) b = b.slice(0, -1);
+    localStorage.setItem(LS.base, b);
+    return b;
+  }
+
+  function setStatus(text, cls) {
+    statusEl.textContent = text;
+    statusEl.className = 'status ' + (cls || '');
+  }
+
+  function add(cls, who, text) {
+    const box = document.createElement('div');
+    box.className = 'msg ' + cls;
+    const label = document.createElement('div');
+    label.className = 'who';
+    label.textContent = who;
+    const body = document.createElement('div');
+    body.textContent = String(text ?? '');
+    box.append(label, body);
+    chat.append(box);
+    box.scrollIntoView({ block: 'end' });
+    // Zwracamy element z treścią — caller może go aktualizować (linie statusu).
+    return body;
+  }
+
+  function dump(obj) {
+    out.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+  }
+
+  async function api(path, opts = {}) {
+    const headers = { Accept: 'application/json' };
+    const key = $('key').value.trim();
+    localStorage.setItem(LS.key, key);
+    if (key) headers.Authorization = 'Bearer ' + key;
+    Object.assign(headers, opts.headers || {});
+
+    // FastAPI parsuje ciało tylko gdy Content-Type jest JSON-owy.
+    const body = opts.body === undefined ? undefined : JSON.stringify(opts.body);
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    let resp;
+    try {
+      // `body` po `...opts`: nadpisuje surowy obiekt z opts — bez tego fetch
+      // wysyła String(object), czyli "[object Object]".
+      resp = await fetch(base() + path, { ...opts, headers, body });
+    } catch (e) {
+      throw new Error(`Fetch do ${base() + path} nieudany: ${e.message} (CORS? FONE_CORS_ORIGINS?)`);
+    }
+
+    const text = await resp.text();
+    let data = text;
+    try { data = JSON.parse(text); } catch { /* keep raw text */ }
+    if (!resp.ok) {
+      const detail = typeof data === 'string' ? data : JSON.stringify(data);
+      throw new Error(`HTTP ${resp.status} ${path}: ${detail}`);
+    }
+    return data;
+  }
+
+  // ── sessions ───────────────────────────────────────────────────────────
+  function setSession(id) {
+    sid = id || null;
+    if (sid) localStorage.setItem(LS.sid, sid); else localStorage.removeItem(LS.sid);
+    setStatus(sid ? `sesja ${sid.slice(0, 8)}…` : 'brak sesji');
+  }
+
+  async function createSession(name) {
+    const s = await api('/v1/sessions', { method: 'POST', body: { name: name || 'dev-chat' } });
+    setSession(s.session_id);
+    add('sys', 'system', `nowa sesja: ${s.session_id}\nworkspace: ${s.cwd}`);
+    await loadSessions();
+    return s;
+  }
+
+  async function loadSessions() {
+    const sel = $('session');
+    sel.innerHTML = '';
+    const opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = sid ? '— bieżąca —' : '— wybierz sesję —';
+    sel.append(opt0);
+
+    const resp = await api('/v1/sessions');
+    const sessions = (resp && resp.sessions) || [];
+    for (const s of sessions) {
+      const o = document.createElement('option');
+      o.value = s.session_id;
+      const name = s.name ? s.name + ' · ' : '';
+      o.textContent = `${name}${s.session_id.slice(0, 8)}… · ${s.state}`;
+      if (s.session_id === sid) o.selected = true;
+      sel.append(o);
+    }
+    if (!sid && sessions.length) setSession(sessions[sessions.length - 1].session_id);
+    return sessions.length;
+  }
+
+  // ── job polling ────────────────────────────────────────────────────────
+  async function pollJob() {
+    polling = true;
+    let live = null;
+    while (jid) {
+      const j = await api('/v1/jobs/' + jid);
+      dump(j);
+      if (!TERMINAL.has(j.status)) {
+        const line = `status: ${j.status} · events: ${j.events_count}`;
+        if (live) live.textContent = line;
+        else live = add('sys', 'status', line);
+        setStatus(j.status, 'live');
+        await new Promise((r) => setTimeout(r, 1000));
+        continue;
+      }
+      if (j.status === 'succeeded') {
+        add('bot', 'agent', j.result_text || '(pusta odpowiedź agenta)');
+        setStatus('succeeded', 'done');
+      } else if (j.status === 'awaiting_input') {
+        add('bot', 'agent (pytanie)', j.question || 'agent czeka na odpowiedź — wyślij wiadomość');
+        setStatus('awaiting_input', 'done');
+      } else {
+        const e = j.error || {};
+        add('err', 'błąd', `${j.status}: ${e.code || ''} ${e.message || ''}`.trim());
+        setStatus(j.status, 'done');
+      }
+      if (live) live.textContent = `${live.textContent} → ${j.status}`;
+      jid = null;
+      break;
+    }
+    polling = false;
+    syncButtons();
+  }
+
+  async function send() {
+    const message = $('msg').value.trim();
+    if (!message || polling) return;
+    try {
+      if (!sid) await createSession();
+      add('user', 'ty', message);
+      $('msg').value = '';
+      const j = await api(`/v1/sessions/${sid}/prompts`, {
+        method: 'POST',
+        body: { message },
+        headers: { 'Idempotency-Key': crypto.randomUUID() },
+      });
+      jid = j.job_id;
+      setStatus(`job ${jid.slice(0, 8)}… ${j.status}`, 'live');
+      syncButtons();
+      await pollJob();
+    } catch (e) {
+      add('err', 'błąd', String(e.message || e));
+      dump(String(e.message || e));
+      jid = null;
+      polling = false;
+      syncButtons();
+    }
+  }
+
+  async function control(path) {
+    const message = $('msg').value.trim();
+    if (!sid || !message) return;
+    try {
+      const r = await api(`/v1/sessions/${sid}${path}`, { method: 'POST', body: { message } });
+      add('sys', 'system', `${path}: accepted=${r.accepted}`);
+      $('msg').value = '';
+      dump(r);
+    } catch (e) {
+      add('err', 'błąd', String(e.message || e));
+      dump(String(e.message || e));
+    }
+  }
+
+  async function abort() {
+    try {
+      if (jid) {
+        const r = await api(`/v1/jobs/${jid}/abort`, { method: 'POST' });
+        add('sys', 'system', `abort job ${r.job_id}: ${r.status}`);
+        dump(r);
+      } else if (sid) {
+        const r = await api(`/v1/sessions/${sid}/abort`, { method: 'POST' });
+        add('sys', 'system', `abort sesji: accepted=${r.accepted}`);
+        dump(r);
+      }
+    } catch (e) {
+      add('err', 'błąd', String(e.message || e));
+      dump(String(e.message || e));
+    }
+  }
+
+  async function history() {
+    if (!sid) return;
+    try {
+      const r = await api(`/v1/sessions/${sid}/messages`);
+      dump(r);
+      const msgs = (r && r.messages) || [];
+      add('sys', 'system', `historia sesji: ${msgs.length} wiadomości`);
+      for (const m of msgs.slice(-8)) {
+        // FONE history zwraca {role, message}; pola OpenAI-like (content) też bywają.
+        const raw = m.message ?? m.content ?? m.text ?? '';
+        const text = typeof raw === 'string'
+          ? raw
+          : (Array.isArray(raw) ? raw.map((c) => c.text || c.type).join('\n') : JSON.stringify(raw));
+        add(m.role === 'assistant' ? 'bot' : m.role === 'user' ? 'user' : 'sys', m.role, text);
+      }
+    } catch (e) {
+      add('err', 'błąd', String(e.message || e));
+    }
+  }
+
+  function syncButtons() {
+    $('send').disabled = polling;
+    $('followup').disabled = !sid || polling;
+    $('steer').disabled = !sid || !polling;
+    $('abort').disabled = !sid || !polling;
+  }
+
+  // ── wiring ─────────────────────────────────────────────────────────────
+  $('base').value = localStorage.getItem(LS.base) || 'http://127.0.0.1:8080';
+  $('key').value = localStorage.getItem(LS.key) || '';
+
+  $('send').onclick = send;
+  $('followup').onclick = () => control('/follow-up');
+  $('steer').onclick = () => control('/steer');
+  $('abort').onclick = abort;
+  $('history').onclick = history;
+  $('reload').onclick = () => loadSessions().catch((e) => add('err', 'błąd', String(e.message || e)));
+  $('new').onclick = () => createSession().catch((e) => add('err', 'błąd', String(e.message || e)));
+  $('session').onchange = (ev) => {
+    if (ev.target.value) { setSession(ev.target.value); add('sys', 'system', `sesja: ${ev.target.value}`); }
+  };
+  $('msg').addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter' && !ev.shiftKey) { ev.preventDefault(); send(); }
+  });
+
+  (async () => {
+    try {
+      const h = await api('/health');
+      setStatus(`FONE ${h.version}` + (sid ? ` · sesja ${sid.slice(0, 8)}…` : ''), 'done');
+      const n = await loadSessions();
+      add('sys', 'system', `FONE ${h.version} · sesji w rejestrze: ${n}`);
+    } catch (e) {
+      add('err', 'błąd', String(e.message || e));
+    }
+    syncButtons();
+  })();
+})();
+</script>
+</body>
+</html>
