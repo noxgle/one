@@ -42,12 +42,23 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 - CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
   oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
   granicznych.
+- `tests/test_openapi_baseline.py` (T063) — kontrakt OpenAPI względem zamrożonego
+  baseline'u `docs/baseline/openapi-1.0.2.json` (T004): brak usuniętych ścieżek,
+  metod, kodów odpowiedzi i pól schematów; dodania i zmiany wyłącznie w jawnej
+  allow-listcie z numerem tasku (dziś: addytywne pole `protocol` w `StatusResponse`
+  i opis `GET /status` z T043). Test FAILuje również na martwym wpisie allow-listy.
 
 ### Changed
 
 - `Dockerfile.test` buduje obraz testowy z kontekstu korzenia repo; osobny
   `Dockerfile.test.dockerignore` został usunięty na rzecz reguł w `.dockerignore`
   korzenia.
+- `services/fone/.dockerignore` został usunięty (T063) jako konfiguracja martwa:
+  oba obrazy FONE są budowane z kontekstu korzenia repo (`compose.yml:
+  context: ../..`, `docker build -f services/fone/Dockerfile … <korzeń>`), a
+  deny-all `.dockerignore` korzenia nie dopuszcza tego pliku do kontekstu.
+  `services/fone/.gitignore` pozostaje (pilnuje `data/`, `backups/`, `venv/`,
+  `.env.*`). Selektor `scripts/test_changed.py` nie mapuje już tej ścieżki.
 
 ### Notes
 

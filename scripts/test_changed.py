@@ -127,7 +127,6 @@ FONE_RULES: tuple[FoneRule, ...] = (
             "services/fone/ruff.toml",
             "services/fone/requirements*.txt",
             "services/fone/scripts/**",
-            "services/fone/.dockerignore",
         ),
         ("unit", "contract"),
     ),

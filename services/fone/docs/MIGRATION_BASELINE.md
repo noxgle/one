@@ -60,6 +60,15 @@ OpenAPI `info`: `One RPC Bridge` / `FastAPI proxy HTTP ↔ JSON-lines stdio for
 one --mode rpc` / wersja `1.0.2`; 25 schematów. Zapis specyfikacji:
 `/tmp/fone_openapi_baseline.json` (do diffu w T060).
 
+> **Status po T063 (2026-12-18):** baseline jest w repo jako
+> `docs/baseline/openapi-1.0.2.json` i jest pilnowany przez test
+> `tests/test_openapi_baseline.py` (pełny rekurencyjny diff: brak usuniętych
+> ścieżek, metod, kodów odpowiedzi i pól schematów; dodania i zmiany tylko w
+> jawnej allow-listcie). Jedyna delta po migracji: addytywne pole `protocol` w
+> `StatusResponse` (T043) oraz rozszerzony opis `GET /status` — obie
+> udokumentowane w allow-listcie tego testu. Zmiana kontraktu wymagająca usunięcia
+> lub zmiany pola musi najpierw trafić do allow-listy z numerem tasku i decyzją.
+
 | Metoda | Ścieżka | Kody | Deprecated |
 |---|---|---|---|
 | GET | `/health` | 200 | nie |
