@@ -154,6 +154,25 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   provider in `auth.json`, never in `models.json` or the UI, and cannot be read
   back after saving.
 
+- **RPC protocol handshake (`get_protocol_info`)** — the RPC mode answers this new
+  command with `data.protocolVersion` (integer, `1`), `minProtocolVersion`,
+  `maxProtocolVersion`, `oneVersion` and the sorted `capabilities` list of command
+  names this build recognizes. `protocolVersion` describes the framing only
+  (JSON-lines commands, one `response` frame correlated by `id`, session events,
+  the `Unknown command` error frame) and is independent of the application
+  release: it bumps only on a breaking change of the framing, required fields, or
+  the command set, so existing RPC clients are unaffected. Builds that predate the
+  command answer it with the ordinary `Unknown command: get_protocol_info` error
+  frame. `services/fone` queries it once per worker, best effort, and reports the
+  verdict (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) in the log, the
+  new additive `protocol` object of legacy `GET /status`, and `/metrics`
+  (`fone_one_protocol_state`, `fone_protocol_handshake_total`,
+  `fone_protocol_version_remote`, `fone_protocol_commands_total`,
+  `fone_protocol_missing_commands_total`, `fone_protocol_handshake_age_seconds`).
+  No handshake verdict blocks a worker, `/ready`, `/v1/*`, or the version gate;
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query. Guide:
+  *Automation with RPC* → *Protocol handshake*.
+
 ### Fixed
 
 - **Long-session TUI CPU saturation and lost tail-follow** — the legacy

@@ -34,6 +34,45 @@ an ID. Keep reading stdout while writing commands. For command-specific fields,
 error cases and events consult `one/modes/rpc_mode.py` and
 `tests/test_rpc_mode.py`; this guide does not claim a complete protocol schema.
 
+## Protocol handshake
+
+`get_protocol_info` reports the framing and the command set. It takes no fields
+and is answered with `data`:
+
+```json
+{"id":"h1","type":"response","command":"get_protocol_info","success":true,
+ "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
+         "oneVersion":"0.1.178","capabilities":["abort","prompt","wait_for_idle","..."]}}
+```
+
+- `protocolVersion` is the **framing** version: JSON-lines commands on stdin,
+  one `type:"response"` per command correlated by `id`, uncorrelated session
+  events with `requestId` where present, and a `success:false` frame for an
+  unknown command. It is an integer and is independent of the application
+  release. `minProtocolVersion`/`maxProtocolVersion` is the range this build
+  speaks (both `1` today).
+- `oneVersion` is `one/config.py:VERSION`, the application release. Never
+  compare it with `protocolVersion`: it changes on every release, including
+  releases that do not touch the protocol.
+- `capabilities` is the sorted list of command names this build recognizes,
+  including `get_protocol_info` itself. It is a capability list, not a promise
+  about tool availability (`get_tools` reports tools) or about a preset's
+  policy ceiling.
+
+Compatibility policy (agreed for this handshake):
+
+- Additive changes — new commands, new optional fields, new event fields — do
+  not raise `protocolVersion`. Clients must ignore unknown fields and must treat
+  an unknown `command` response as "this build does not have it".
+- `protocolVersion` increases only for a breaking change of the framing, of
+  required fields, or of the command set.
+- Removing a command, or changing what an existing command means, requires a
+  documented deprecation first: at least 6 months and at least 2 stable
+  releases after the announcement, whichever ends later, then a version bump.
+- Ask the handshake only when you need it. A build that predates it answers
+  with the ordinary `Unknown command: get_protocol_info` error frame, so
+  detecting the handshake needs no out-of-band version negotiation.
+
 ## Human interaction in RPC
 
 `ask_user` availability follows `agent.autonomous`, not tool approval. Two
