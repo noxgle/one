@@ -54,9 +54,18 @@ of a specific change.
 
 The suites (`quick`, `mcp`, `tui`, `providers`, `tools`, `auth`, `extensions`,
 `cli`, `rpc`, `core`, `sessions`, `presets`, `compaction`, `runs`, `doctor`,
-`failed`/`last`, `full`/`all`) are hand-maintained file lists. They are not a
-complete dependency graph; a test missing from a suite must be named explicitly
-or covered by the full run. `scripts/test.sh --help` lists the current set.
+`fone`, `fone-rpc`, `failed`/`last`, `full`/`all`) are hand-maintained file
+lists. They are not a complete dependency graph; a test missing from a suite
+must be named explicitly or covered by the full run. `scripts/test.sh --help`
+lists the current set.
+
+`fone` and `fone-rpc` are different from every other suite: they run the
+`services/fone` package in **its own virtualenv**
+(`services/fone/.venv/bin/python`, overridable with `FONE_PYTHON`) and with the
+FONE pytest configuration, from `services/fone` as the working directory. The
+root suite never collects FONE tests and the FONE suite never imports `one`;
+the two packages are only connected through the RPC process boundary. Without a
+FONE venv these two suites exit with code 2 rather than silently passing.
 
 ## Markers
 
@@ -80,6 +89,30 @@ coverage from CI.
   Python 3.12/3.13 with per-environment `--durations=30` reports.
 - `build` and `docker` — packaging and container smoke checks, which cover
   different risks and are not replaced by unit tests.
+
+### FONE path-based CI (`.github/workflows/fone.yml`)
+
+`services/fone` has a separate workflow that runs only for paths that can move
+the ONE–FONE boundary: `one/core/**`, `one/modes/rpc_mode.py`, `one/config.py`,
+the packaging/image files (`pyproject.toml`, `.dockerignore`,
+`services/fone/Dockerfile*`, `services/fone/compose.yml`) and `services/fone/**`.
+
+- `fone-unit` — the whole FONE unit suite with `scripts/test.sh fone`.
+- `fone-rpc-contract` — `scripts/test.sh fone-rpc`: the frozen RPC fixtures, the
+  command catalog, and the rule that the `ONE_AGENT_VERSION` pin equals
+  `one/config.py:VERSION`. `one-agent` is installed from the checkout so the
+  live RPC replay is not skipped.
+- `fone-image` — `docker build -f services/fone/Dockerfile -t fone:ci .` from the
+  repository root plus `services/fone/scripts/docker_smoke.sh`, gated by a
+  `changes` job that uses `fone_image_trigger_paths()` from `scripts/test_changed.py`.
+  The same helper defines the selector rule, so CI and the selector cannot
+  disagree about what the image boundary is.
+
+FONE `integration`-marked tests stay opt-in (they need a reachable model
+backend) and are never a required gate:
+`FONE_TEST_LLAMA_URL=... bash services/fone/scripts/docker_integration.sh`.
+A pull request touching only `website/**`, `landing_page/**`, or ONE areas
+outside the list above runs no FONE job.
 
 The former duplicate `tests/test_cross_platform_smoke.py` job was removed: the
 file is already part of the full suite, and the macOS/Python 3.13 matrix entry

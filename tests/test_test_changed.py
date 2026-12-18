@@ -9,7 +9,14 @@ from pathlib import Path
 
 import pytest
 
-from scripts.test_changed import RULES, select_tests
+from scripts.test_changed import (
+    FONE_CONTRACT_MODULES,
+    FONE_RULES,
+    RULES,
+    fone_commands,
+    fone_image_trigger_paths,
+    select_tests,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -246,6 +253,223 @@ def test_rule_path_patterns_are_repo_relative() -> None:
         for pattern in rule.path_patterns:
             assert not pattern.startswith("/")
             assert pattern.startswith(("one/", "tests/")), pattern
+
+
+# ── services/fone boundary (monorepo migration) ──────────────────────────
+
+
+def test_fone_service_change_selects_fone_suites_not_root_tests() -> None:
+    selection = _select(["services/fone/fone/worker.py"])
+    assert not selection.full
+    # No root test module can cover the separate FONE package.
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+    assert not selection.fone_full  # mapped by an explicit rule, not a fallback
+    assert any(rule.startswith("fone-service") for rule in selection.fone_rules)
+
+
+def test_fone_test_module_change_also_requires_the_fone_contract_suite() -> None:
+    selection = _select(["services/fone/tests/test_recovery.py"])
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+
+
+def test_fone_unmapped_path_is_conservative_inside_fone_only() -> None:
+    selection = _select(["services/fone/config.json"])
+    # The root suite cannot cover the FONE package, so it is not scheduled here;
+    # the FONE side falls back to the whole FONE unit suite instead.
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ("contract", "unit")
+    assert selection.fone_full
+    assert "no FONE component mapping" in " ".join(selection.fone_rules)
+
+
+def test_rpc_mode_change_requires_root_rpc_tests_and_fone_contract() -> None:
+    selection = _select(["one/modes/rpc_mode.py"])
+    assert not selection.full
+    assert "tests/test_rpc_mode.py" in selection.tests
+    # The RPC contract is the ONE-FONE process boundary.
+    assert selection.fone_suites == ("contract",)
+    assert not selection.fone_full
+    assert any(rule.startswith("one-rpc-boundary") for rule in selection.fone_rules)
+
+
+def test_agent_core_change_requires_fone_contract() -> None:
+    selection = _select(["one/core/agent_session.py"])
+    assert not selection.full
+    assert "tests/test_event_snapshots.py" in selection.tests
+    assert selection.fone_suites == ("contract",)
+    assert any(rule.startswith("one-rpc-boundary") for rule in selection.fone_rules)
+
+
+def test_one_version_change_pins_both_suites() -> None:
+    # one/config.py is a root full-suite trigger and a FONE packaging boundary.
+    selection = _select(["one/config.py"])
+    assert selection.full
+    assert selection.fallback_reason
+    assert selection.fone_suites == ("contract", "unit")
+    assert any(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
+
+
+def test_fone_image_and_compose_changes_require_fone_suites() -> None:
+    selection = _select(["services/fone/Dockerfile", "services/fone/compose.yml"])
+    assert selection.fone_suites == ("contract", "unit")
+    assert all(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
+
+
+def test_fone_documentation_change_selects_no_python_tests() -> None:
+    selection = _select(
+        ["services/fone/README.md", "services/fone/docs/DEPLOY.md", "services/fone/AGENTS.md"]
+    )
+    assert not selection.full
+    assert selection.tests == ()
+    assert selection.fone_suites == ()
+    assert selection.fone_ignored
+    assert selection.documentation_only
+
+
+def test_website_change_never_selects_fone_suites() -> None:
+    selection = _select(["website/src/content/docs/guides/quickstart.md"])
+    assert not selection.full
+    assert selection.fone_suites == ()
+    assert selection.fone_rules == ()
+
+
+def test_documentation_only_fone_change_does_not_hide_code_change() -> None:
+    selection = _select(["services/fone/docs/RUNBOOK.md", "services/fone/fone/jobs.py"])
+    assert selection.fone_suites == ("contract", "unit")
+    assert selection.documentation_only
+
+
+def test_fone_contract_modules_exist_in_the_service() -> None:
+    for module in FONE_CONTRACT_MODULES:
+        assert (REPO_ROOT / "services" / "fone" / module).is_file(), module
+
+
+def test_every_fone_rule_resolves_to_a_known_suite() -> None:
+    for rule in FONE_RULES:
+        assert rule.suites, rule.name
+        assert set(rule.suites) <= {"unit", "contract"}, rule.name
+        assert rule.path_patterns, rule.name
+
+
+def test_fone_rule_path_patterns_are_repo_relative() -> None:
+    for rule in FONE_RULES:
+        for pattern in rule.path_patterns:
+            assert not pattern.startswith("/")
+            assert pattern.startswith(("one/", "services/fone/", "pyproject.toml", ".dockerignore"))
+
+
+def test_fone_commands_use_the_service_venv_and_stay_in_the_service(monkeypatch) -> None:
+    monkeypatch.delenv("FONE_PYTHON", raising=False)
+    selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
+    commands = fone_commands(selection)
+    assert len(commands) == 1
+    executable, *args = commands[0]
+    assert executable.endswith("services/fone/.venv/bin/python")
+    # No root test path is ever handed to the FONE interpreter.
+    assert not any(arg.startswith("tests/") for arg in args)
+
+
+def test_fone_commands_narrow_to_contract_modules_for_rpc_changes(monkeypatch) -> None:
+    monkeypatch.delenv("FONE_PYTHON", raising=False)
+    selection = select_tests(["one/modes/rpc_mode.py"], available_tests=set(AVAILABLE))
+    commands = fone_commands(selection)
+    assert len(commands) == 1
+    assert set(FONE_CONTRACT_MODULES) <= set(commands[0])
+
+
+def test_missing_fone_interpreter_yields_no_commands(monkeypatch) -> None:
+    monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
+    selection = select_tests(["services/fone/fone/jobs.py"], available_tests=set(AVAILABLE))
+    assert fone_commands(selection) == []
+
+
+def test_fone_image_trigger_paths_are_the_packaging_boundary() -> None:
+    changed = [
+        "services/fone/Dockerfile",
+        "services/fone/compose.yml",
+        "one/config.py",
+        "services/fone/fone/jobs.py",
+        "website/src/content/docs/guides/quickstart.md",
+    ]
+    assert fone_image_trigger_paths(changed) == (
+        "services/fone/Dockerfile",
+        "services/fone/compose.yml",
+        "one/config.py",
+    )
+
+
+def test_fone_image_trigger_is_empty_for_service_only_changes() -> None:
+    assert fone_image_trigger_paths(["services/fone/fone/jobs.py", "services/fone/tests/test_api_jobs.py"]) == ()
+
+
+def test_cli_reports_fone_suite_and_command(monkeypatch, capsys) -> None:
+    from scripts import test_changed
+
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/modes/rpc_mode.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone rules applied:" in out
+    assert "one-rpc-boundary (one/modes/rpc_mode.py)" in out
+    assert "fone suites required: contract" in out
+    assert "fone command (cwd services/fone):" in out
+
+
+def test_cli_no_fone_flag_skips_fone_command(monkeypatch, capsys) -> None:
+    from scripts import test_changed
+
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/modes/rpc_mode.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--no-fone", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone command" not in out
+    assert "command: python -m pytest -q" in out
+    assert "tests/test_rpc_mode.py" in out
+
+
+def test_cli_fails_when_required_fone_suite_has_no_interpreter(monkeypatch, capsys) -> None:
+    from scripts import test_changed
+
+    monkeypatch.setenv("FONE_PYTHON", "/nonexistent/fone-venv/bin/python")
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["services/fone/fone/jobs.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--base", "main"])
+    assert code == 2
+    assert "no FONE interpreter found" in capsys.readouterr().err
+
+
+def test_cli_fone_only_skips_root_command(monkeypatch, capsys) -> None:
+    from scripts import test_changed
+
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["services/fone/fone/jobs.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    code = test_changed.main(["--dry-run", "--fone-only", "--base", "main"])
+    assert code == 0
+    out = capsys.readouterr().out
+    assert "fone command (cwd services/fone):" in out
+    assert "command: python -m pytest" not in out
 
 
 def test_dry_run_cli_reports_selection_without_running(monkeypatch, capsys) -> None:

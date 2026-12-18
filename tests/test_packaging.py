@@ -9,6 +9,9 @@ the repository root and asserts the artifact ships only ``one/...`` modules.
 Marked ``slow`` because it runs a real ``python -m build``. It is the gate for
 ``pyproject.toml``/``MANIFEST.in`` changes and for any move of FONE files.
 """
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
 
 from __future__ import annotations
 

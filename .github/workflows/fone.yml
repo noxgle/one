@@ -1,0 +1,166 @@
+name: FONE service
+
+# Path-based CI for the ONE–FONE boundary (migration task T013/T050).
+#
+# `services/fone` is a separate Python package with its own venv, pytest config,
+# and test suite; the root `tests/` never collect it and the FONE suite never
+# imports `one`. This workflow is the only place where both sides are exercised
+# together: the RPC contract fixtures and the version-pin consistency checks.
+#
+# Trigger paths are the union of:
+#   - the RPC/process boundary (`one/modes/rpc_mode.py`, `one/core/**`),
+#   - the FONE service itself (`services/fone/**`),
+#   - the packaging/image boundary that defines the `one-agent` version pin.
+# A pull request touching only `website/**`, `landing_page/**`, or ONE-only
+# areas outside this list does not run any FONE job.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "one/core/**"
+      - "one/modes/rpc_mode.py"
+      - "one/modes/rpc_types.py"
+      - "one/config.py"
+      - "pyproject.toml"
+      - ".dockerignore"
+      - "scripts/test.sh"
+      - "scripts/test_changed.py"
+      - "scripts/fake_openai_provider.py"
+      - "services/fone/**"
+      - ".github/workflows/fone.yml"
+  pull_request:
+    paths:
+      - "one/core/**"
+      - "one/modes/rpc_mode.py"
+      - "one/modes/rpc_types.py"
+      - "one/config.py"
+      - "pyproject.toml"
+      - ".dockerignore"
+      - "scripts/test.sh"
+      - "scripts/test_changed.py"
+      - "scripts/fake_openai_provider.py"
+      - "services/fone/**"
+      - ".github/workflows/fone.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  # Which side of the boundary actually changed. Consumed by the image job so
+  # the FONE image is built only when the image/packaging boundary moved.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.detect.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Detect image-boundary changes
+        id: detect
+        run: |
+          python3 - <<'PY'
+          import subprocess
+          import sys
+
+          sys.path.insert(0, ".")
+          from scripts.test_changed import fone_image_trigger_paths
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", *args], capture_output=True, text=True, check=check
+              ).stdout
+
+          # The workflow `on.paths` filter already restricts this job to boundary
+          # commits, so a push (main) always builds the image; a pull request is
+          # narrowed to the PR diff so unrelated pushes to other branches stay cheap.
+          base = "${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}".strip()
+          if base:
+              git("fetch", "origin", base, check=False)
+              changed = git("diff", "--name-only", git("merge-base", base, "HEAD").strip()).splitlines()
+          else:
+              changed = git("diff", "--name-only", "HEAD~1").splitlines()
+
+          triggered = fone_image_trigger_paths(changed)
+          print(f"image boundary paths: {sorted(set(triggered))}")
+          # A push whose changed set is unknown (single-commit branch) still builds:
+          # the paths filter guarantees at least one boundary file moved.
+          build = bool(triggered) or not base
+          print(f"image={'true' if build else 'false'}")
+          PY
+
+  fone-unit:
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install the FONE package (own venv)
+        run: |
+          python -m venv services/fone/.venv
+          services/fone/.venv/bin/pip install -e "services/fone[dev]"
+
+      - name: Run the FONE unit suite
+        env:
+          ONE_CODING_AGENT_DIR: ${{ runner.temp }}/fone-agent-dir
+        run: scripts/test.sh fone
+
+  # The RPC contract fixtures + the version-pin consistency checks. This is the
+  # job that catches a drift between `one --mode rpc` and what FONE parses.
+  fone-rpc-contract:
+    needs: changes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install one-agent from this checkout and the FONE package
+        run: |
+          python -m venv .venv
+          .venv/bin/pip install -e .
+          python -m venv services/fone/.venv
+          services/fone/.venv/bin/pip install -e "services/fone[dev]"
+
+      - name: Run the FONE RPC contract and version-pin checks
+        env:
+          ONE_CODING_AGENT_DIR: ${{ runner.temp }}/fone-agent-dir
+          PATH: ${{ github.workspace }}/.venv/bin:${PATH}
+        run: scripts/test.sh fone-rpc
+
+  # Build the FONE image from this commit and smoke it. Runs only when the
+  # image/packaging boundary changed (see the `changes` job).
+  fone-image:
+    needs: changes
+    if: needs.changes.outputs.image == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the FONE image from the repository root
+        run: docker build -f services/fone/Dockerfile -t fone:ci .
+
+      - name: Assert the one-agent version pin inside the image
+        run: |
+          docker run --rm --entrypoint one fone:ci --version
+          docker run --rm --entrypoint python fone:ci -c \
+            "import importlib.metadata as m; print('one-agent', m.version('one-agent'))"
+
+      - name: Smoke the image (health, ready, 20 jobs)
+        env:
+          FONE_SMOKE_IMAGE: fone:ci
+        run: bash services/fone/scripts/docker_smoke.sh
+
+  # Integration-marked FONE tests are opt-in and never a required gate: they
+  # need a reachable model backend. Locally:
+  #   FONE_TEST_LLAMA_URL=... bash services/fone/scripts/docker_integration.sh

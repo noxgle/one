@@ -121,6 +121,32 @@
 - Extension hook failures emit `extension_load_error` rather than crashing the
   session; contract details are in `website/src/content/docs/library/extensions.md`.
 
+## Monorepo service: `services/fone`
+
+- `services/fone/` is a **separate package** (`fone`): its own `pyproject.toml`,
+  `.venv`, `pyproject.toml` pytest options, `ruff.toml`, `CHANGELOG.md`, and
+  `TODO.md` product backlog. It is imported with `git subtree`; FONE's own
+  `AGENTS.md` applies inside that directory, this file applies to ONE and the repo.
+- Never mix the suites: the root pytest run never collects `services/fone/tests`,
+  and the FONE suite never imports `one`. Use `scripts/test.sh fone` and
+  `scripts/test.sh fone-rpc` (FONE venv, or `FONE_PYTHON`); they exit 2 when the
+  FONE venv is missing. `scripts/test_changed.py` maps `services/fone/**` to FONE
+  suites and `one/core/**` or `one/modes/rpc_mode.py` to the FONE RPC contract.
+- The ONE–FONE boundary is a process boundary (`one --mode rpc`, JSON-lines stdio).
+  `one-agent` must never become a FONE dependency, and `services/fone/Dockerfile`
+  must install ONE from this checkout (`pip install /build/one`), never
+  `one-agent==<pin>` from PyPI. `ARG ONE_AGENT_VERSION` is a compatibility pin that
+  must equal `one/config.py:VERSION`; the image build asserts it and
+  `services/fone/tests/test_rpc_contract.py` asserts it in the repo.
+- `.github/workflows/fone.yml` runs FONE jobs only for boundary paths
+  (`one/core/**`, `one/modes/rpc_mode.py`, `one/config.py`, packaging/image files,
+  `services/fone/**`). Integration-marked FONE tests stay opt-in.
+- Versioning is separate: FONE version is `services/fone/fone/__init__.py:__version__`
+  (`/health`, OpenAPI), ONE version is `one/config.py:VERSION`. A tests-only,
+  refactor-only, or comment-only FONE change does not bump the ONE version.
+- Docs for the service stay in `services/fone/`; the ONE-side portal entry is
+  `website/src/content/docs/library/fone-service.md`.
+
 ## Presets and capability policy
 
 - `one/core/presets.py` strictly loads Markdown with YAML frontmatter;
