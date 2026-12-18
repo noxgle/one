@@ -45,6 +45,10 @@ Najważniejsze cechy:
 │   ├── docker_smoke.sh       # Smoke obrazu: health/ready + 20 jobów
 │   ├── docker_integration.sh # Izolowane testy integracyjne w Dockerze
 │   └── smoke_one             # Wrapper fake `one` dla smoke'a
+├── dev/                      # Narzędzia ręcznych testów (dev only, nie w pakiecie/obrazie)
+│   ├── README.md             # Start lokalny, użycie klienta czatu, troubleshooting
+│   ├── run_local.sh          # API + serwowana strona na loopbacku (fake `one`)
+│   └── chat/index.html       # Statyczny klient czatu API v1 (vanilla JS)
 ├── fone/
 │   ├── main.py               # FastAPI, routing, lifespan, entrypoint
 │   ├── config.py             # AppConfig: env > config.json > defaults
