@@ -10,7 +10,13 @@ taskiem, który ją wprowadził).
 Strategia porównania: pełny rekurencyjny diff drzewa OpenAPI, znormalizowany
 przez `sort_keys`. Usunięcia i zmiany wartości są błędem; dodania są błędem
 poza allow-listcią. `info.version` jest porównywana osobno, bo to wersja FONE
-(reportowana przez `/health`), a nie kontrakt.
+(reportowana przez `/health`), a nie kontrakt — patrz `_VERSION_ONLY_PATHS`.
+
+Allow-lista działa na dwóch poziomach: wpis może być pojedynczą ścieżką delty
+albo **poddrzewem**, którego wszystkie potomki są dozwolone (nowy model
+`ProtocolStatus` ma kilkadziesiąt pól renderowanych przez FastAPI). Potomek
+poddrzewa jest dozwolony tylko wtedy, gdy jego przodek jest w allow-listcie —
+jeden wpis nie może więc mimowolnie autoryzować nespokrewnionego rodzeństwa.
 """
 
 from __future__ import annotations
@@ -25,11 +31,19 @@ import fone.main as main_module
 
 BASELINE_PATH = Path(__file__).resolve().parent.parent / "docs" / "baseline" / "openapi-1.0.2.json"
 
+#: Ścieżki, które NIE są kontraktowe i dlatego są pomijane w diffie drzewa:
+#: to wersja FONE, pilnowana osobno (T051: `fone/__init__.py`, `/health`, `/metrics`).
+_VERSION_ONLY_PATHS: frozenset[str] = frozenset({"info.version"})
+
 #: Ścieżki (w drzewie OpenAPI) dozwolone jako **dodane** po baseline 1.0.2.
 #: Każdy wpis ma uzasadnienie i task; test FAILuje, gdy delta pojawia się poza listą.
 ADDED_ALLOWED: dict[str, str] = {
     # T043: addytywne pole handshake protokołu RPC w legacy `/status`.
     "components.schemas.StatusResponse.properties.protocol": "T043 (addytywne pole /status)",
+    # Review T043: `protocol` jest typowanym modelem, więc dochodzi definicja
+    # schematu. Całe poddrzewo jest dozwolone — to wyłącznie nowy model,
+    # żaden istniejący schemat ani wymagane pole nie zostały ruszone.
+    "components.schemas.ProtocolStatus": "T043 review (typowane DTO /status.protocol)",
 }
 
 #: Ścieżki dozwolone jako **zmienione** — wyłącznie tekst opisowy, bez wpływu na
@@ -49,6 +63,21 @@ def _current() -> dict[str, Any]:
     return main_module.app.openapi()
 
 
+def _resolve(tree: dict[str, Any], dotted: str) -> Any:
+    """Bezwzględnie bezpieczne odczytanie ścieżki z drzewa OpenAPI.
+
+    Zwraca ``None`` zamiast podnosić ``KeyError``, żeby utracona ścieżka
+    objawiała się czytelną asercją kontraktową, nie tracebackiem testu.
+    """
+    node: Any = tree
+    for part in dotted.split("."):
+        if isinstance(node, dict) and part in node:
+            node = node[part]
+        else:
+            return None
+    return node
+
+
 def _walk(
     base: Any,
     current: Any,
@@ -60,6 +89,8 @@ def _walk(
     if isinstance(base, dict) and isinstance(current, dict):
         for key in sorted(set(base) | set(current)):
             child = f"{path}.{key}" if path else key
+            if child in _VERSION_ONLY_PATHS:
+                continue
             if key not in current:
                 removed.append(child)
             elif key not in base:
@@ -75,6 +106,13 @@ def _walk(
         changed.append(path)
 
 
+def _covered_by_allow_list(path: str, allowed: dict[str, str]) -> bool:
+    """Czy delta jest wpisem allow-listy albo potomkiem wpisu-poddrzewa."""
+    if path in allowed:
+        return True
+    return any(path.startswith(f"{root}.") for root in allowed)
+
+
 def test_openapi_baseline_file_is_loadable_and_matches_public_version() -> None:
     """Baseline jest czytelny, a `info.version` aplikacji nie dryfuje od 1.0.2."""
     baseline, current = _baseline(), _current()
@@ -85,6 +123,30 @@ def test_openapi_baseline_file_is_loadable_and_matches_public_version() -> None:
     )
 
 
+def test_version_only_paths_stay_outside_the_contract_diff() -> None:
+    """Wersja serwisu nie może być traktowana jak delta kontraktu ani milczeć.
+
+    `_VERSION_ONLY_PATHS` jest pomijane w diffie drzewa, więc zmiana wersji
+    FONE nie wymaga wpisu w allow-liście — ale musi być pilnowana osobno:
+    `info.version` = `fone.__version__` = wersja w nazwie pliku baseline.
+    """
+    import fone
+
+    baseline, current = _baseline(), _current()
+    assert current["info"]["version"] == fone.__version__, (
+        "OpenAPI `info.version` odeszło od `fone.__version__` (T051: single source)"
+    )
+    assert BASELINE_PATH.name == f"openapi-{baseline['info']['version']}.json", (
+        "nazwa pliku baseline musi odpowiadać wersji w jego contents"
+    )
+    removed: list[str] = []
+    changed: list[str] = []
+    added: list[str] = []
+    _walk(baseline, current, "", removed, changed, added)
+    version_paths = sorted(p for p in _VERSION_ONLY_PATHS if any(p == c or c.startswith(f"{p}.") for c in changed))
+    assert not version_paths, f"ścieżka wersji wpadła do diffu kontraktu: {version_paths}"
+
+
 def test_openapi_has_no_removed_paths_or_operations() -> None:
     """Żadna ścieżka ani metoda z baseline 1.0.2 nie mogła zniknąć."""
     baseline, current = _baseline(), _current()
@@ -93,7 +155,7 @@ def test_openapi_has_no_removed_paths_or_operations() -> None:
 
     missing_operations: list[str] = []
     for path, operations in baseline["paths"].items():
-        current_operations = current["paths"].get(path, {})
+        current_operations = _resolve(current, f"paths.{path}") or {}
         for method in operations:
             if method not in current_operations:
                 missing_operations.append(f"{method.upper()} {path}")
@@ -107,7 +169,11 @@ def test_openapi_response_codes_are_unchanged() -> None:
     for path, operations in baseline["paths"].items():
         for method, operation in operations.items():
             base_codes = set(operation.get("responses", {}))
-            cur_codes = set(current["paths"][path][method].get("responses", {}))
+            current_operation = _resolve(current, f"paths.{path}.{method}")
+            if not isinstance(current_operation, dict):
+                drift.append(f"{method.upper()} {path}: operacja zniknęła z OpenAPI")
+                continue
+            cur_codes = set(current_operation.get("responses", {}))
             if base_codes - cur_codes:
                 drift.append(f"{method.upper()} {path}: brak kodów {sorted(base_codes - cur_codes)}")
             if cur_codes - base_codes:
@@ -122,7 +188,11 @@ def test_openapi_legacy_and_v1_markers_are_unchanged() -> None:
     for path, operations in baseline["paths"].items():
         for method, operation in operations.items():
             base_flag = bool(operation.get("deprecated"))
-            cur_flag = bool(current["paths"][path][method].get("deprecated"))
+            current_operation = _resolve(current, f"paths.{path}.{method}")
+            if not isinstance(current_operation, dict):
+                drift.append(f"{method.upper()} {path}: operacja zniknęła z OpenAPI")
+                continue
+            cur_flag = bool(current_operation.get("deprecated"))
             if base_flag != cur_flag:
                 drift.append(f"{method.upper()} {path}: deprecated {base_flag} -> {cur_flag}")
     assert not drift, f"oznaczenia deprecated zmieniły się: {drift}"
@@ -141,18 +211,41 @@ def test_openapi_matches_baseline_apart_from_additive_allow_list() -> None:
         + "\n".join(removed)
     )
 
-    illegal_changed = [p for p in changed if p not in CHANGED_ALLOWED]
+    illegal_changed = [p for p in changed if not _covered_by_allow_list(p, CHANGED_ALLOWED)]
     assert not illegal_changed, (
         "zmienione pola spoza allow-listy (zmiana kontraktu wymaga decyzji i wpisu "
         "w CHANGED_ALLOWED z numerem tasku):\n" + "\n".join(illegal_changed)
     )
 
-    illegal_added = [p for p in added if p not in ADDED_ALLOWED]
+    illegal_added = [p for p in added if not _covered_by_allow_list(p, ADDED_ALLOWED)]
     assert not illegal_added, (
         "nowe pola spoza allow-listy — dodanie do publicznego kontraktu wymaga "
         "świadomej decyzji i wpisu w ADDED_ALLOWED z numerem tasku:\n"
         + "\n".join(illegal_added)
     )
+
+
+def test_allow_list_entries_are_explicit_and_not_blanket_wildcards() -> None:
+    """Allow-lista nie może być jednym wpisem-maską na całe `components.schemas`.
+
+    Dozwolone jest poddrzewo nowe (brak odpowiednika w baseline), ale nie
+    istniejący węzeł kontraktu: wpis typu `components` albo `components.schemas`
+    unieważniłby cały test.
+    """
+    baseline = _baseline()
+    for label, allowed in (("ADDED_ALLOWED", ADDED_ALLOWED), ("CHANGED_ALLOWED", CHANGED_ALLOWED)):
+        for entry in allowed:
+            assert entry, f"{label}: pusty wpis allow-listy"
+            parts = entry.split(".")
+            assert len(parts) >= 3, f"{label}: wpis {entry!r} jest zbyt ogólnikowy (maskuje kontrakt)"
+            if label == "ADDED_ALLOWED":
+                assert _resolve(baseline, entry) is None, (
+                    f"{label}: wpis {entry!r} istnieje w baseline — to zmiana, nie dodanie"
+                )
+            else:
+                assert _resolve(baseline, entry) is not None, (
+                    f"{label}: wpis {entry!r} nie istnieje w baseline — nie jest zmianą"
+                )
 
 
 def test_allow_list_entries_are_still_needed() -> None:
@@ -162,10 +255,11 @@ def test_allow_list_entries_are_still_needed() -> None:
     changed: list[str] = []
     added: list[str] = []
     _walk(baseline, current, "", removed, changed, added)
-    stale = sorted(
-        set(ADDED_ALLOWED) - set(added)
-        | set(CHANGED_ALLOWED) - set(changed)
+    stale_added = sorted(
+        entry for entry in ADDED_ALLOWED if not any(p == entry or p.startswith(f"{entry}.") for p in added)
     )
+    stale_changed = sorted(entry for entry in CHANGED_ALLOWED if entry not in changed)
+    stale = sorted(set(stale_added) | set(stale_changed))
     assert not stale, (
         "allow-lista zawiera delty, których już nie ma — usuń je albo wyjaśnij, "
         f"dlaczego baseline ma inny stan: {stale}"
@@ -176,8 +270,11 @@ def test_allow_list_entries_are_still_needed() -> None:
 def test_status_schema_keeps_every_baseline_field(schema_name: str) -> None:
     """Pola znane klientom z 1.0.2 nadal istnieją i mają ten sam typ."""
     baseline, current = _baseline(), _current()
-    base_props = baseline["components"]["schemas"][schema_name]["properties"]
-    cur_props = current["components"]["schemas"][schema_name]["properties"]
+    base_props = _resolve(baseline, f"components.schemas.{schema_name}.properties")
+    cur_props = _resolve(current, f"components.schemas.{schema_name}.properties")
+    assert isinstance(base_props, dict) and isinstance(cur_props, dict), (
+        f"{schema_name}: schemat lub jego properties zniknęły (kontrakt!)"
+    )
     missing = sorted(set(base_props) - set(cur_props))
     assert not missing, f"{schema_name}: utracone pola znane z 1.0.2: {missing}"
 
@@ -193,4 +290,31 @@ def test_status_schema_keeps_every_baseline_field(schema_name: str) -> None:
     assert base_required - cur_required == set(), f"{schema_name}: pola wymagane przestały być wymagane"
     assert cur_required - base_required == set(), (
         f"{schema_name}: nowe pola wymagane to zmiana łamiąca: {sorted(cur_required - base_required)}"
+    )
+
+
+def test_added_protocol_schema_stays_optional_and_self_contained() -> None:
+    """Nowe DTO `/status.protocol` nie może wymusić pola ani wyciec w legacy.
+
+    `protocol` pozostaje opcjonalny (`nullable`), a `ProtocolStatus` nie zawiera
+    pól wymaganych spoza własnego zestawu — klienci 1.0.2 nie mogą się rozsypać.
+    """
+    current = _current()
+    status_schema = _resolve(current, "components.schemas.StatusResponse")
+    assert isinstance(status_schema, dict), "StatusResponse zniknął z komponentów"
+    assert "protocol" not in set(status_schema.get("required", [])), (
+        "pole handshake'u nie może być wymagane (addytywność względem 1.0.2)"
+    )
+    protocol_prop = _resolve(current, "components.schemas.StatusResponse.properties.protocol")
+    assert isinstance(protocol_prop, dict), "/status.protocol zniknął z schematu odpowiedzi"
+    assert "null" in json.dumps(protocol_prop), (
+        "protocol musi dopuszczać brak wartości (brak handshake'u to normalny stan)"
+    )
+    new_schema = _resolve(current, "components.schemas.ProtocolStatus")
+    assert isinstance(new_schema, dict), "definicja ProtocolStatus zniknęła z komponentów"
+    assert set(new_schema.get("required", [])) <= set(new_schema["properties"]), (
+        "ProtocolStatus wymaga pola, którego nie opisuje"
+    )
+    assert "protocol" not in set(new_schema["properties"]), (
+        "zagnieżdżenie /status.protocol w sobie — pętla w schemacie"
     )

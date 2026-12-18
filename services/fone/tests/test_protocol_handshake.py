@@ -14,10 +14,12 @@ Bez sieci i bez providerów.
 from __future__ import annotations
 
 import asyncio
+import importlib.util
 import json
 import logging
 import re
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -29,9 +31,12 @@ from fone.models import RpcCommand, RpcResponse, parse_rpc_line
 from fone.protocol_handshake import (
     FONE_REQUIRED_COMMANDS,
     FONE_SUPPORTED_PROTOCOL_VERSION,
+    HANDSHAKE_METRIC_NAMES,
+    HANDSHAKE_STATES,
+    STATE_DISABLED,
     STATE_MISMATCH,
+    STATE_NOT_QUERIED,
     STATE_OK,
-    STATE_UNKNOWN,
     STATE_UNSUPPORTED,
     evaluate_protocol_info,
     last_protocol_handshake,
@@ -40,7 +45,7 @@ from fone.protocol_handshake import (
     record_protocol_handshake,
     reset_protocol_handshake,
 )
-from fone.rpc_bridge import OneRPCBridge
+from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
 from fone.version_gate import reset_version_gate
 from fone.worker import SessionWorker, WorkerState
 
@@ -239,8 +244,13 @@ def test_evaluate_is_total_and_never_raises(payload: Any) -> None:
 
 
 def test_verdict_is_memorized_for_status_and_metrics() -> None:
-    assert last_protocol_handshake().state == STATE_UNKNOWN
-    assert protocol_handshake_status()["state"] == STATE_UNKNOWN
+    assert last_protocol_handshake().state == STATE_NOT_QUERIED
+    assert protocol_handshake_status()["state"] == STATE_NOT_QUERIED
+    assert protocol_handshake_metric_lines()
+    assert "fone_one_protocol_version" not in "\n".join(protocol_handshake_metric_lines()), (
+        "wersja `one` nie może być meldowana, gdy handshake nie biegł"
+    )
+    assert "fone_protocol_handshake_age_seconds" not in "\n".join(protocol_handshake_metric_lines())
 
     record_protocol_handshake(_ok_payload())
     status = protocol_handshake_status()
@@ -481,6 +491,245 @@ def test_handshake_does_not_change_worker_command_sequence(tmp_path: Path) -> No
     assert "prompt" not in seen
 
 
+# ── Review T043: deadline, wyłączenie i śmierć procesu ────────────────────
+
+
+class _StubBridge:
+    """Most-podstawka: ping odpowiada, handshake robi dokładnie to, każe test."""
+
+    def __init__(self, *, behavior: str = "ok") -> None:
+        self.calls: list[str] = []
+        self.behavior = behavior
+        #: `send_command` naprawdę rejestruje future'a pod id komendy — test
+        #: sprawdza, czy deadline handshake'u go sprząta.
+        self._pending: dict[str, Any] = {}
+
+    async def send_command(self, command: RpcCommand, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(command.type)
+        if command.type == "get_protocol_info":
+            self._pending[command.id] = object()
+            if self.behavior == "hang":
+                await asyncio.sleep(30)
+            if self.behavior == "dead":
+                raise ProcessDiedError(3)
+            if self.behavior == "timeout":
+                raise TimeoutError("synthetic handshake timeout")
+        if command.type == "get_protocol_info":
+            return _ok_payload()
+        return {
+            "id": command.id,
+            "type": "response",
+            "command": command.type,
+            "success": True,
+            "data": {"sessionId": "s-1", "sessionFile": None, "messageCount": 0},
+        }
+
+    async def stop(self) -> None:
+        """Most nie jest tu realny — worker i tak wywołuje stop() przy cleanup."""
+
+
+def test_handshake_deadline_bounds_a_hung_handshake(tmp_path: Path) -> None:
+    """Zawieszony handshake nie może czekać 30 s ani osierocić future'a (C2/M2).
+
+    `send_command` limituje tylko odpowiedź, a zapis do stdin dzieje się przed
+    tym limitem — stąd deadline całego handshake'u w `worker`.
+    """
+
+    async def run() -> tuple[dict[str, Any], list[str], dict[str, Any]]:
+        worker = _worker(tmp_path)
+        worker._protocol_timeout = 0.3
+        bridge = _StubBridge(behavior="hang")
+        worker._bridge = bridge  # type: ignore[assignment]
+        state_before = worker.state
+        started = time.monotonic()
+        await worker._query_protocol_info_guarded()
+        elapsed = time.monotonic() - started
+        assert elapsed < 5.0, f"handshake nie miał deadline'u: {elapsed:.2f}s"
+        assert not bridge._pending, f"future po timeoutie został osierocony: {sorted(bridge._pending)}"
+        assert worker.state == state_before, "handshake nie może zmieniać stanu workera"
+        await worker.stop()
+        return protocol_handshake_status(), list(bridge.calls), {}
+
+    status, calls, _ = asyncio.run(run())
+    assert calls == ["get_protocol_info"]
+    assert status["state"] == STATE_UNSUPPORTED
+    assert "deadline" in (status["error"] or "")
+
+
+def test_handshake_timeout_leaves_no_pending_future_after_send_command(tmp_path: Path) -> None:
+    """Timeout zwrócony przez most też jest sprzątany z kolejki korelacji."""
+
+    async def run() -> dict[str, Any]:
+        worker = _worker(tmp_path)
+        bridge = _StubBridge(behavior="timeout")
+        worker._bridge = bridge  # type: ignore[assignment]
+        await worker._query_protocol_info_guarded()
+        assert not bridge._pending, f"osierocony future: {sorted(bridge._pending)}"
+        await worker.stop()
+        return protocol_handshake_status()
+
+    status = asyncio.run(run())
+    assert status["state"] == STATE_UNSUPPORTED
+    assert "TimeoutError" in (status["error"] or "")
+
+
+def test_handshake_rejects_process_death_so_cleanup_runs(tmp_path: Path) -> None:
+    """Śmierć procesu w czasie handshake'u NIE może oznaczyć READY (M1).
+
+    `start()` i nadzorca muszą pójść ścieżką cleanupu (CRASHED + `bridge.stop()`),
+    bo most jest już martwy; werdykt `unsupported` i tak zostaje zameldowany.
+    """
+
+    async def run() -> tuple[bool, dict[str, Any]]:
+        worker = _worker(tmp_path)
+        bridge = _StubBridge(behavior="dead")
+        worker._bridge = bridge  # type: ignore[assignment]
+        try:
+            await worker._query_protocol_info_guarded()
+        except ProcessDiedError:
+            await worker.stop()
+            return True, protocol_handshake_status()
+        await worker.stop()
+        return False, protocol_handshake_status()
+
+    raised, status = asyncio.run(run())
+    assert raised, "ProcessDiedError z handshake'u musi być propagowany do cleanupu"
+    assert status["state"] == STATE_UNSUPPORTED
+    assert "ProcessDiedError" in (status["error"] or "")
+
+
+def test_start_crashes_when_the_handshake_reports_process_death(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cały `start()`: śmierć procesu przy handshake'u → CRASHED + cleanup, nie READY.
+
+    `_spawn_and_ping` jest podstawione tak, żeby most był żywy po pingu (stan po
+    realnym spawnie), a handshake zgłosił zgon procesu. To kontrakt cleanupu, nie
+    ocena werdyktu: worker nie może udostępnić mostu, który właśnie umarł.
+    """
+
+    async def run() -> tuple[WorkerState, bool]:
+        worker = _worker(tmp_path)
+        bridge = _StubBridge(behavior="dead")
+        stopped = False
+
+        async def fake_spawn() -> None:
+            worker._bridge = bridge  # type: ignore[assignment]
+            # Tak robi prawdziwy `_spawn_and_ping`: ping liveness, potem handshake.
+            await worker._query_protocol_info_guarded()
+
+        original_stop = bridge.stop
+
+        async def spy_stop() -> None:
+            nonlocal stopped
+            stopped = True
+            await original_stop()
+
+        bridge.stop = spy_stop  # type: ignore[method-assign]
+        monkeypatch.setattr(worker, "_spawn_and_ping", fake_spawn)
+        try:
+            await worker.start()
+            return worker.state, stopped
+        finally:
+            await worker.stop()
+
+    state, stopped = asyncio.run(run())
+    assert state == WorkerState.CRASHED, f"handshake zgonu oznaczył stan {state}"
+    assert stopped, "cleanup nie zatrzymał mostu, który zgłosił śmierć procesu"
+    assert protocol_handshake_status()["state"] == STATE_UNSUPPORTED
+
+
+def test_disabled_handshake_queries_nothing_and_reports_disabled(tmp_path: Path) -> None:
+    """`protocol_handshake=false` = zero RPC i werdykt `disabled` (C1)."""
+
+    async def run() -> tuple[dict[str, Any], list[str]]:
+        worker = _worker(tmp_path)
+        worker._protocol_handshake = False
+        bridge = _StubBridge()
+        worker._bridge = bridge  # type: ignore[assignment]
+        await worker._query_protocol_info_guarded()
+        calls = list(bridge.calls)
+        await worker.stop()
+        return protocol_handshake_status(), calls
+
+    status, calls = asyncio.run(run())
+    assert calls == [], f"wyłączony handshake wykonał RPC: {calls}"
+    assert status["state"] == STATE_DISABLED
+    assert status["error"], "werdykt disabled musi być wyjaśniony"
+
+
+def test_disabled_handshake_does_not_touch_the_worker_or_endpoints(tmp_path: Path) -> None:
+    """Konfiguracja wyłączająca handshake nie zmienia pracy workera ani /status."""
+
+    async def run() -> WorkerState:
+        worker = _worker(tmp_path)
+        worker._protocol_handshake = False
+        try:
+            await worker.start()
+            result = await worker.run_prompt("job-disabled", "odpowiedz jednym slowem: ok")
+            assert result["status"] == "completed"
+            return worker.state
+        finally:
+            await worker.stop()
+
+    state = asyncio.run(run())
+    assert state == WorkerState.READY
+    body = TestClient(main_module.app).get("/status").json()
+    assert body["protocol"]["state"] == STATE_DISABLED
+
+
+def test_config_knobs_exist_and_are_validated() -> None:
+    """`FONE_PROTOCOL_HANDSHAKE` i `FONE_PROTOCOL_TIMEOUT` są realne (M4).
+
+    Dokumentacja (`docs/RPC_USAGE.md`) opisuje je jako istniejące zmienne —
+    konfiguracja musi je przyjąć, zrejectować wartości spoza zakresu i przekazać
+    je workerowi.
+    """
+    from fone.config import ConfigError, TimeoutConfig
+
+    default = TimeoutConfig.from_env(env={})
+    assert default.protocol_handshake is True
+    assert default.protocol_timeout == 10.0
+
+    off = TimeoutConfig.from_env(env={"FONE_PROTOCOL_HANDSHAKE": "false", "FONE_PROTOCOL_TIMEOUT": "2.5"})
+    assert off.protocol_handshake is False
+    assert off.protocol_timeout == 2.5
+
+    with pytest.raises(ConfigError, match="FONE_PROTOCOL_TIMEOUT"):
+        TimeoutConfig.from_env(env={"FONE_PROTOCOL_TIMEOUT": "600"})
+    with pytest.raises(ConfigError, match="FONE_PROTOCOL_TIMEOUT"):
+        TimeoutConfig.from_env(env={"FONE_PROTOCOL_TIMEOUT": "0"})
+    with pytest.raises(ConfigError, match="FONE_PROTOCOL_HANDSHAKE"):
+        TimeoutConfig.from_env(env={"FONE_PROTOCOL_HANDSHAKE": "moze"})
+
+
+def test_job_manager_passes_the_handshake_knobs_to_workers(tmp_path: Path) -> None:
+    """Konfiguracja nie może ginąć między `main.py` a `SessionWorker`."""
+    from fone.jobs import InMemoryJobStore, JobManager
+    from fone.sessions import SessionRegistry
+
+    seen: dict[str, Any] = {}
+
+    manager = JobManager(
+        SessionRegistry(data_dir=tmp_path),
+        InMemoryJobStore(),
+        one_home_dir=tmp_path / "one-home",
+        protocol_handshake=False,
+        protocol_timeout=3.5,
+    )
+    seen["handshake"] = manager._protocol_handshake
+    seen["timeout"] = manager._protocol_timeout
+    assert seen == {"handshake": False, "timeout": 3.5}
+
+    worker = SessionWorker(
+        "s",
+        tmp_path / "ws",
+        tmp_path / "home",
+        protocol_handshake=False,
+        protocol_timeout=3.5,
+    )
+    assert worker._protocol_handshake is False
+    assert worker._protocol_timeout == 3.5
+
+
 # ── Raportowanie HTTP (addytywne) ─────────────────────────────────────────
 
 
@@ -518,7 +767,17 @@ def test_openapi_status_schema_gains_only_an_optional_field() -> None:
     required = set(model.get("required", []))
     assert "protocol" not in required, "pole handshake'u nie może być wymagane (addytywność)"
     assert "properties" in model and "protocol" in model["properties"]
-    assert model["properties"]["protocol"]["type"] == "object"
+    protocol_prop = model["properties"]["protocol"]
+    # Typowane DTO (review T043): `ProtocolStatus | null` zamiast surowego obiektu.
+    refs = [item.get("$ref", "") for item in protocol_prop.get("anyOf", [])]
+    assert any(item.endswith("/ProtocolStatus") for item in refs), (
+        f"pole protocol nie wskazuje na typowany model: {protocol_prop}"
+    )
+    assert any(item.get("type") == "null" for item in protocol_prop.get("anyOf", [])), (
+        "handshake, który nigdy nie biegł, musi być wyrażalny w OpenAPI"
+    )
+    assert "ProtocolStatus" in schema["components"]["schemas"], "brak definicji DTO handshake'u"
+    assert "protocol" not in set(model.get("required", []))
 
 
 # ── Spójność monorepo ONE ↔ FONE ──────────────────────────────────────────
@@ -530,6 +789,24 @@ def _one_rpc_mode_source() -> str | None:
         source = candidate / "one" / "modes" / "rpc_mode.py"
         if source.is_file():
             return source.read_text(encoding="utf-8")
+    return None
+
+
+def _dispatch_recognizer() -> Any | None:
+    """Wspólny rozpoznawacz dyspozycji (`tests/support/rpc_dispatch.py`) albo ``None``.
+
+    FONE ma własny venv i nie importuje korzenia, więc moduł jest ładowany po
+    ścieżce. To jedyna definicja reguły rozpoznawania — FONE i ONE nie mogą mieć
+    dwóch kopii regexów, które rozjadą się bez świadomej decyzji (review T043).
+    """
+    for candidate in (_FONE_ROOT, *_FONE_ROOT.parents):
+        helper = candidate / "tests" / "support" / "rpc_dispatch.py"
+        if helper.is_file():
+            spec = importlib.util.spec_from_file_location("fone_test_rpc_dispatch", helper)
+            assert spec and spec.loader
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module
     return None
 
 
@@ -552,9 +829,15 @@ def test_fone_required_commands_are_advertised_by_one_source() -> None:
     source = _one_rpc_mode_source()
     if source is None:
         pytest.skip("brak źródła ONE (korzeń monorepo) — sprawdzane w tests/test_rpc_mode.py")
-    recognized = set(re.findall(r'ctype\s*==\s*"([A-Za-z0-9_]+)"', source))
-    for group in re.findall(r'ctype\s+in\s*\{([^}]*)\}', source):
-        recognized.update(re.findall(r'"([A-Za-z0-9_]+)"', group))
+    recognizer = _dispatch_recognizer()
+    if recognizer is None:
+        pytest.skip("brak tests/support/rpc_dispatch.py — wspólny rozpoznawacz jest w korzeniu")
+    # Sanity: rozpoznawacz działa na realnym źródle i widzi sam handshake.
+    recognized = recognizer.recognized_rpc_commands(source)
+    recognizer.assert_recognizer_is_not_empty(recognized)
+    assert recognizer.unknown_command_rejection(source), (
+        f"{_DRIFT}: ONE nie odrzuca już nieznanych komend — T043 nie ma na czym stać"
+    )
     assert "get_protocol_info" in recognized, (
         f"{_DRIFT}: ONE nie dispatchuje get_protocol_info — T043 nie jest zaimplementowany"
     )
@@ -572,3 +855,88 @@ def test_version_gate_is_untouched_by_the_handshake(monkeypatch: pytest.MonkeyPa
     # Metryki handshake'u istnieją obok bramy, nie zamiast niej.
     assert "fone_one_protocol_state" in "\n".join(main_module._extra_metrics())
     reset_version_gate()
+
+
+# ── Spójność dokumentacji (review T043, S1) ───────────────────────────────
+
+_RPC_USAGE = _FONE_ROOT / "docs" / "RPC_USAGE.md"
+_FONE_CHANGELOG = _FONE_ROOT / "CHANGELOG.md"
+
+
+def _section(path: Path, heading: str) -> str:
+    """Wyizoluj sekcję Markdown do następnego nagłówka tego samego lub wyższego poziomu.
+
+    Brak pliku to `skip`, nie porażka: obraz testowy (`Dockerfile.test` plus
+    `.dockerignore`) celowo nie zawiera `services/fone/docs/**` ani CHANGELOGa, więc
+    spójność dokumentacji sprawdza się w repo (`scripts/test.sh fone` / `fone-rpc`).
+    """
+    if not path.is_file():
+        pytest.skip(
+            f"brak {path.relative_to(_FONE_ROOT)} w tym kontekście (obraz testowy) "
+            "— spójność dokumentacji sprawdzana w repo"
+        )
+    text = path.read_text(encoding="utf-8")
+    match = re.search(rf"^{re.escape(heading)}.*?(?=^#{{1,2}} |\Z)", text, flags=re.MULTILINE | re.DOTALL)
+    assert match, f"brak sekcji {heading!r} w {path}"
+    return match.group(0)
+
+
+def test_documented_handshake_states_match_the_module() -> None:
+    """Dokumentacja nie może meldować stanów, których moduł nie wystawia (i odwrotnie)."""
+    section = _section(_RPC_USAGE, "## Handshake protokołu")
+    documented = {state for state in HANDSHAKE_STATES if f"`{state}`" in section}
+    missing = sorted(set(HANDSHAKE_STATES) - documented)
+    assert not missing, (
+        f"{_DRIFT}: docs/RPC_USAGE.md nie opisuje stanów {missing} "
+        "używanych w /status.protocol i w etykietach metryk"
+    )
+    assert "`unknown`" not in section, (
+        "docs/RPC_USAGE.md nadal opisuje stan `unknown` — został zastąpiony przez "
+        "`not_queried` (nigdy nie odpytano) i `disabled` (odpytywanie wyłączone)"
+    )
+
+
+def test_documented_metric_names_match_the_module() -> None:
+    """Lista próbek w dokumencie = lista z `HANDSHAKE_METRIC_NAMES`, co do nazwy."""
+    section = _section(_RPC_USAGE, "## Handshake protokołu")
+    documented = set(re.findall(r"\bfone_[a-z0-9_]+\b", section))
+    missing = sorted(set(HANDSHAKE_METRIC_NAMES) - documented)
+    assert not missing, (
+        f"{_DRIFT}: docs/RPC_USAGE.md nie wymienia próbek {missing}, które "
+        "fone/protocol_handshake.py realnie wystawia w /metrics"
+    )
+    invented = sorted(documented - set(HANDSHAKE_METRIC_NAMES))
+    assert not invented, (
+        f"{_DRIFT}: docs/RPC_USAGE.md opisuje próbki {invented}, których moduł nie "
+        "wystawia — dokumentacja nie może opisywać metryk, których nie ma"
+    )
+
+
+def test_documented_metric_names_are_actually_rendered_by_metrics() -> None:
+    """Render `/metrics` musi zawierać każdą nazwę z dokumentacji (kontrfeck S1)."""
+    record_protocol_handshake(_ok_payload())
+    rendered = "\n".join(main_module._extra_metrics())
+    for name in HANDSHAKE_METRIC_NAMES:
+        assert re.search(rf"^{name}[{{ ]", rendered, flags=re.MULTILINE), (
+            f"{_DRIFT}: /metrics nie wystawia {name!r} opisanego w docs/RPC_USAGE.md"
+        )
+
+
+def test_changelog_documents_the_handshake_states_and_metrics() -> None:
+    """Wpis `Unreleased` musi wymieniać realne stany i próbki (nie ich wizję)."""
+    section = _section(_FONE_CHANGELOG, "## [Unreleased]")
+    missing_states = sorted(state for state in HANDSHAKE_STATES if f"`{state}`" not in section)
+    assert not missing_states, f"CHANGELOG FONE nie wymienia stanów handshake'u: {missing_states}"
+    missing_metrics = sorted(name for name in HANDSHAKE_METRIC_NAMES if name not in section)
+    assert not missing_metrics, f"CHANGELOG FONE nie wymienia próbek /metrics: {missing_metrics}"
+    invented = sorted(
+        set(re.findall(r"\bfone_[a-z0-9_]+\b", section))
+        - set(HANDSHAKE_METRIC_NAMES)
+        - {
+            # Metryki spoza handshake'u, uczciwie opisane w tym samym wpisie.
+            "fone_build_info",
+            "fone_one_version_gate_state",
+            "fone_rpc_unparseable_total",
+        }
+    )
+    assert not invented, f"CHANGELOG FONE opisuje próbki, których nie ma: {invented}"

@@ -166,11 +166,12 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   frame. `services/fone` queries it once per worker, best effort, and reports the
   verdict (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) in the log, the
   new additive `protocol` object of legacy `GET /status`, and `/metrics`
-  (`fone_one_protocol_state`, `fone_protocol_handshake_total`,
-  `fone_protocol_version_remote`, `fone_protocol_commands_total`,
-  `fone_protocol_missing_commands_total`, `fone_protocol_handshake_age_seconds`).
+  (`fone_protocol_handshake_info`, `fone_one_protocol_state`,
+  `fone_protocol_handshake_total{state=…}`, `fone_one_protocol_version`,
+  `fone_protocol_handshake_age_seconds`).
   No handshake verdict blocks a worker, `/ready`, `/v1/*`, or the version gate;
-  `FONE_PROTOCOL_HANDSHAKE=false` skips the query. Guide:
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query and `FONE_PROTOCOL_TIMEOUT` bounds
+  it. Guide:
   *Automation with RPC* → *Protocol handshake*.
 
 ### Fixed

@@ -29,6 +29,12 @@ Zmienne środowiskowe
     Limit czasu odpowiedzi komendy RPC w sekundach (domyślnie 120).
 ``FONE_ACCEPT_TIMEOUT``
     Limit czasu akceptacji promptu w sekundach (domyślnie 10).
+``FONE_PROTOCOL_HANDSHAKE``
+    Odpytywanie `get_protocol_info` przy starcie workera (T043); ``false``
+    pomija handshake entirely i melduje werdykt ``disabled`` (domyślnie true).
+``FONE_PROTOCOL_TIMEOUT``
+    Limit czasowy jednej komendy handshake w sekundach, zakres 0.1–60
+    (domyślnie 10).
 ``FONE_TEXT_FETCH_TIMEOUT``
     Limit czasu pobrania tekstu odpowiedzi w sekundach (domyślnie 10).
 ``FONE_JOB_WALLCLOCK_MAX``
@@ -432,6 +438,11 @@ class TimeoutConfig:
             0 wyłącza limit.
         idle_timeout: Czas bezczynności workera do eksmisji; domyślnie 15 min.
         evictor_interval: Interwał skanowania bezczynnych workerów.
+        protocol_handshake: Odpytywać `get_protocol_info` (T043); ``false``
+            pomija handshake entirely (werdykt ``disabled``, zero RPC) —
+            FONE działa dalej dokładnie jak przed T043.
+        protocol_timeout: Deadline pojedynczej komendy handshake w sekundach
+            (0.1–60); limituje zarówno odpowiedź jak i cały handshake.
     """
 
     command_timeout: float = 120.0
@@ -440,6 +451,8 @@ class TimeoutConfig:
     job_wallclock_max: float = 1800.0
     idle_timeout: float = 900.0
     evictor_interval: float = 30.0
+    protocol_handshake: bool = True
+    protocol_timeout: float = 10.0
 
     @classmethod
     def from_env(
@@ -521,6 +534,26 @@ class TimeoutConfig:
                 cls.evictor_interval,
                 env=env,
                 minimum=0.01,
+                file_prefix=file_prefix,
+            ),
+            protocol_handshake=_resolve(
+                "bool",
+                "FONE_PROTOCOL_HANDSHAKE",
+                "protocol_handshake",
+                values,
+                cls.protocol_handshake,
+                env=env,
+                file_prefix=file_prefix,
+            ),
+            protocol_timeout=_resolve(
+                "float",
+                "FONE_PROTOCOL_TIMEOUT",
+                "protocol_timeout",
+                values,
+                cls.protocol_timeout,
+                env=env,
+                minimum=0.1,
+                maximum=60.0,
                 file_prefix=file_prefix,
             ),
         )

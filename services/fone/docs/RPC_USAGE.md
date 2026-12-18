@@ -72,32 +72,45 @@ nieparsowalne.
 `get_protocol_info` (bez pól poza `id`) zwraca `data.protocolVersion` (int, dziś
 `1`), `minProtocolVersion`/`maxProtocolVersion`, `oneVersion` (release ONE) i
 `capabilities` (posortowany zbiór nazw komend). FONE odpytuje ją **raz**,
-best-effort, po pingu liveness (`get_state` + `wait_for_idle`) i przed bramą
-`--version`, nigdy w strumieniu `prompt`:
+best-effort, po pingu liveness (`get_state`) i **po** bramie `--version`
+(ADR-M03/T042 jest oceniana na początku `worker.start()`), nigdy w strumieniu
+`prompt`:
 
 - werdykty (`fone/protocol_handshake.py`): `ok`, `mismatch` (niedopasowany zakres
   wersji lub brak wymaganej komendy), `unsupported` (brak komendy albo odpowiedź
-  bez wartości), `not_queried` (nic nie odpytano), `disabled`
+  bez wartości), `not_queried` (handshake jeszcze nie biegł — stan procesu przed
+  pierwszym odpytaniem), `disabled`
   (`FONE_PROTOCOL_HANDSHAKE=false`);
-- raportowanie: log `fone.protocol_handshake` (raz na werdykt, `WARNING` dla
-  `mismatch`/`unsupported`), pole `protocol` w legacy `GET /status`, linie
-  `/metrics`: `fone_one_protocol_state`, `fone_protocol_handshake_total`,
-  `fone_protocol_version_supported`, `fone_protocol_version_remote`,
-  `fone_protocol_min_version_remote`, `fone_protocol_commands_total`,
-  `fone_protocol_missing_commands_total`, `fone_protocol_handshake_age_seconds`;
+- raportowanie: log `fone.protocol_handshake` (max 3 razy na identyczny werdykt,
+  `WARNING` dla `mismatch`/`unsupported`), pole `protocol` w legacy `GET /status`,
+  linie `/metrics`: `fone_protocol_handshake_info`, `fone_one_protocol_state`,
+  `fone_protocol_handshake_total{state=…}`, `fone_one_protocol_version` i
+  `fone_protocol_handshake_age_seconds` (te dwie tylko, gdy handshake realnie
+  biegł);
 - **brak blokady**: żaden werdykt nie zmienia startu workera, `/ready`, endpointów
   `/v1/*` ani kolejności komend FONE; o starcie decyduje nadal brama `--version`
   (ADR-M03/T042, bez zmian). `/metrics` tylko renderuje zapamiętany werdykt — nie
   wykonuje żadnego RPC.
 
-`FONE_PROTOCOL_HANDSHAKE=false` wyłącza odpytywanie (werdykt `disabled`);
-`FONE_PROTOCOL_TIMEOUT` (domyślnie 10 s, zakres 0.1–60) to limit czasowy jednej
-komendy handshake; `FONE_SUPPORTED_PROTOCOL_VERSION` (dziś `1`) i
+`FONE_PROTOCOL_HANDSHAKE=false` wyłącza odpytywanie (werdykt `disabled`, zero
+RPC);
+`FONE_PROTOCOL_TIMEOUT` (domyślnie 10 s, zakres 0.1–60) to limit czasowy całego
+handshake'u (deadline obejmuje zapis komendy i odpowiedź); `FONE_SUPPORTED_PROTOCOL_VERSION`
+(dziś `1`) i
 `FONE_REQUIRED_COMMANDS` to wspierana wersja ramki oraz minimalny zbiór komend,
 bez których FONE nie może działać.
+
+`fone_protocol_handshake_total` sumuje oceny w życiu procesu, a zapamiętany
+werdykt (`/status.protocol`, `fone_one_protocol_state`) opisuje **ostatniego**
+ocenionego workera — niedopasowanie znika z gauge po udanym resecie, ale pozostaje
+w liczniku i w logu.
 
 ## Weryfikacja spójności tego dokumentu
 
 - `tests/test_rpc_contract_commands.py::test_command_catalog_is_covered_by_this_module`
   wylicza katalog komend i FAILuje, gdy komenda z tabeli nie ma testu.
 - Tabela musi odpowiadać `grep -n '"type": "' fone/*.py` (typy komend wysyłanych).
+- `tests/test_protocol_handshake.py::test_documented_handshake_states_match_the_module`
+  i `::test_documented_metric_names_match_the_module` porównują sekcję handshake'u
+  tego dokumentu z `HANDSHAKE_STATES` i `HANDSHAKE_METRIC_NAMES` — lista nazw w
+  dokumencie nie może dryfować od kodu (review T043).

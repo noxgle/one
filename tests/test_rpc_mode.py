@@ -1412,18 +1412,24 @@ async def test_rpc_protocol_info_matches_the_dispatch_chain() -> None:
     dispatch chain actually recognizes (`ctype ==`/`ctype in` branches plus the
     terminal `Unknown command`).  A command added to one place only fails here
     with the two diffs spelled out, instead of shipping a handshake that lies.
+
+    The recognizer rule lives in `tests/support/rpc_dispatch.py`: the FONE side
+    (`services/fone/tests/test_protocol_handshake.py`) must ask the identical
+    question, and two copies of these regexes would drift.
     """
     import inspect
-    import re
 
     from one.modes import rpc_mode
+    from tests.support.rpc_dispatch import (
+        assert_recognizer_is_not_empty,
+        recognized_rpc_commands,
+        unknown_command_rejection,
+    )
 
     source = inspect.getsource(rpc_mode.run_rpc_mode)
-    recognized = set(re.findall(r'ctype\s*==\s*"([A-Za-z0-9_]+)"', source))
-    for group in re.findall(r'ctype\s+in\s*\{([^}]*)\}', source):
-        recognized.update(re.findall(r'"([A-Za-z0-9_]+)"', group))
-    assert recognized, "no RPC commands found in the dispatch chain — the guard itself broke"
-    assert "Unknown command" in source, "the dispatcher no longer rejects unknown commands"
+    recognized = recognized_rpc_commands(source)
+    assert_recognizer_is_not_empty(recognized)
+    assert unknown_command_rejection(source), "the dispatcher no longer rejects unknown commands"
 
     advertised = set(rpc_mode.RPC_COMMANDS)
     # The handshake itself is recognized only by its own branch; count it once.

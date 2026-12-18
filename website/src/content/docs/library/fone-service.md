@@ -55,7 +55,8 @@ asks it once per worker, best effort, and records the verdict (`ok`, `mismatch`,
 `/metrics`. A mismatch or an absent command never blocks a worker, `/ready`, or
 `/v1/*`: the framing version only bumps on a breaking change, so a handshake
 disagreement is a signal for operators, not a startup failure. `FONE_PROTOCOL_HANDSHAKE=false`
-skips the query.
+skips the query entirely (verdict `disabled`, no RPC at all) and `FONE_PROTOCOL_TIMEOUT`
+bounds the whole handshake, including writing the command.
 
 Changing only FONE tests, refactors, or comments does **not** bump the ONE version;
 changing ONE requires updating the pin together with `one/config.py:VERSION`.

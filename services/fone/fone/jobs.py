@@ -209,6 +209,8 @@ class JobManager:
                  event_flush_interval: float = 1.0,
                  idempotency_ttl: float = 86400.0,
                  job_wallclock_max: float = 1800.0,
+                 protocol_handshake: bool = True,
+                 protocol_timeout: float = 10.0,
                  time_func: Callable[[], float] | None = None) -> None:
         self.registry, self.store = registry, store
         self.one_home_dir, self.rpc_command = one_home_dir, rpc_command
@@ -219,6 +221,8 @@ class JobManager:
         self.max_queued_per_session = max(0, int(max_queued_per_session))
         self._event_flush_interval = max(0.01, float(event_flush_interval))
         self._idempotency_ttl = max(0.0, float(idempotency_ttl))
+        self._protocol_handshake = bool(protocol_handshake)
+        self._protocol_timeout = max(0.1, float(protocol_timeout))
         self._time = time_func or time.time
         self._semaphore = asyncio.Semaphore(max(1, int(max_running_jobs)))
         self._queues: dict[str, asyncio.Queue[Job]] = {}
@@ -474,7 +478,9 @@ class JobManager:
         return SessionWorker(info.session_id, info.cwd, self.one_home_dir,
                              resume_session_path=info.session_path, rpc_command=self.rpc_command,
                              command_timeout=self.command_timeout, accept_timeout=self.accept_timeout,
-                             text_fetch_timeout=self.text_fetch_timeout)
+                             text_fetch_timeout=self.text_fetch_timeout,
+                             protocol_handshake=self._protocol_handshake,
+                             protocol_timeout=self._protocol_timeout)
 
     async def _consume(self, session_id: str) -> None:
         lock = self._consumer_locks.setdefault(session_id, asyncio.Lock())

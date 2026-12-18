@@ -132,6 +132,14 @@
   `scripts/test.sh fone-rpc` (FONE venv, or `FONE_PYTHON`); they exit 2 when the
   FONE venv is missing. `scripts/test_changed.py` maps `services/fone/**` to FONE
   suites and `one/core/**` or `one/modes/rpc_mode.py` to the FONE RPC contract.
+- One shared exception: the RPC dispatch recognizer rule lives in
+  `tests/support/rpc_dispatch.py` (source text only, no `one` import). The root
+  `tests/test_rpc_mode.py` imports it; `services/fone/tests/test_protocol_handshake.py`
+  loads it by path. Keep the rule there so the ONE and FONE sides cannot drift into
+  two copies of the same regex.
+- The FONE Docker test image has no `services/fone/docs/**` or FONE `CHANGELOG.md`, so
+  FONE tests that compare documentation against code must skip when a baseline file is
+  absent; those checks run in the repo suites, not in the image.
 - The ONE–FONE boundary is a process boundary (`one --mode rpc`, JSON-lines stdio).
   `one-agent` must never become a FONE dependency, and `services/fone/Dockerfile`
   must install ONE from this checkout (`pip install /build/one`), never

@@ -31,14 +31,19 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   the liveness ping, never in the `prompt` stream). The verdict
   (`ok`/`mismatch`/`unsupported`/`not_queried`/`disabled`) is reported in the
   `fone.protocol_handshake` log, in the new additive `protocol` object of legacy
-  `GET /status` and in `/metrics` (`fone_one_protocol_state`,
-  `fone_protocol_handshake_total`, `fone_protocol_version_supported`,
-  `fone_protocol_version_remote`, `fone_protocol_min_version_remote`,
-  `fone_protocol_commands_total`, `fone_protocol_missing_commands_total`,
-  `fone_protocol_handshake_age_seconds`). No verdict blocks the worker, `/ready` or
+  `GET /status` and in `/metrics` (`fone_protocol_handshake_info`,
+  `fone_one_protocol_state`, `fone_protocol_handshake_total{state=…}`,
+  `fone_one_protocol_version` and `fone_protocol_handshake_age_seconds`; the last two
+  appear only once the query actually ran). No verdict blocks the worker, `/ready` or
   `/v1/*`; the `FONE_ONE_VERSION` gate stays the only start-blocking check.
-  `FONE_PROTOCOL_HANDSHAKE=false` skips the query; `FONE_PROTOCOL_TIMEOUT`
-  (default 10 s) limits the single handshake command.
+  `FONE_PROTOCOL_HANDSHAKE=false` skips the query entirely (verdict `disabled`, zero
+  RPC); `FONE_PROTOCOL_TIMEOUT` (default 10 s, range 0.1–60) is a deadline for the whole
+  handshake, including the write of the command. `/status.protocol` describes the last
+  evaluated worker, while `fone_protocol_handshake_total` accumulates every evaluation
+  in the process lifetime. Review fixes: `not_queried`/`disabled` became real states
+  instead of one `unknown`, a `protocolVersion` outside FONE's range reported `ok` when
+  `maxProtocolVersion` was absent, and a handshake whose process died marked the worker
+  READY on a dead bridge. Guide: `services/fone/docs/RPC_USAGE.md`.
 - CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
   oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
   granicznych.

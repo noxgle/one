@@ -181,6 +181,36 @@ class PromptResponse(BaseModel):
     events: list[dict[str, Any]] = Field(default_factory=list, description="Lista wszystkich zdarzeń z sesji.")
 
 
+class ProtocolStatus(BaseModel):
+    """Stan handshake'u protokołu RPC (T043) — addytywne pole `/status`.
+
+    Model jest tylko DTO raportowania: żaden jego stan nie blokuje workera ani
+    nie wpływa na `/ready`. Pola są opcjonalne, bo odpowiedź `get_protocol_info`
+    może nigdy nie nadejść (build ONE bez komendy, timeout, brak `data`).
+    """
+
+    state: str = Field(
+        ...,
+        description="Werdykt handshake'u: ok|mismatch|unsupported|not_queried|disabled.",
+    )
+    foneProtocolVersion: int = Field(..., description="Wersja protokołu, którą mówi fone.")
+    oneProtocolVersion: int | None = Field(
+        None, description="Wersja protokołu zgłoszona przez one; None gdy nieznana."
+    )
+    minProtocolVersion: int | None = Field(None, description="Dolny zakres one; None gdy brak pola.")
+    maxProtocolVersion: int | None = Field(None, description="Górny zakres one; None gdy brak pola.")
+    oneVersion: str | None = Field(None, description="Release aplikacji one (nie wersja protokołu).")
+    capabilityCount: int | None = Field(
+        None, description="Liczba zadeklarowanych capabilities; None gdy brak odpowiedzi."
+    )
+    missingCommands: list[str] = Field(
+        default_factory=list, description="Komendy wymagane przez fone, których nie zadeklarowano."
+    )
+    error: str | None = Field(
+        None, description="Zredagowany, ograniczony długością komunikat wyjaśniający werdykt."
+    )
+
+
 class StatusResponse(BaseModel):
     """Odpowiedź z endpointu /status."""
     running: bool = Field(..., description="Czy proces `one` jest uruchomiony.")
@@ -189,12 +219,13 @@ class StatusResponse(BaseModel):
     queue_size: int = Field(default=0, description="Liczba zadań w kolejce oczekujących.")
     active_tasks: int = Field(default=0, description="Liczba zadań właśnie wykonywanych.")
     max_concurrent: int = Field(default=1, description="Maksymalna liczba jednoczesnych zadań z config.json.")
-    protocol: dict[str, Any] = Field(
-        default_factory=dict,
+    protocol: ProtocolStatus | None = Field(
+        default=None,
         description=(
-            "Stan handshake'u protokołu RPC (T043): stan (`ok|mismatch|unsupported|unknown`), "
-            "wersja protokołu fone i `one`, liczba zadeklarowanych capabilities, brakujące "
-            "komendy i zredagowany komunikat. Nigdy nie blokuje workera."
+            "Stan handshake'u protokołu RPC (T043): werdykt (`ok|mismatch|unsupported|"
+            "not_queried|disabled`), wersja protokołu fone i `one`, liczba zadeklarowanych "
+            "capabilities, brakujące komendy i zredagowany komunikat. Nigdy nie blokuje "
+            "workera; pole nie było obecne w 1.0.2 (addytywne)."
         ),
     )
 

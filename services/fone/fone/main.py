@@ -383,6 +383,8 @@ job_manager = JobManager(
     evictor_interval=TIMEOUTS.evictor_interval,
     event_flush_interval=CONFIG.event_flush_interval,
     idempotency_ttl=IDEMPOTENCY_TTL,
+    protocol_handshake=TIMEOUTS.protocol_handshake,
+    protocol_timeout=TIMEOUTS.protocol_timeout,
 )
 
 app.include_router(

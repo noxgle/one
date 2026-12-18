@@ -21,7 +21,10 @@ from typing import Any
 
 from fone.metrics import worker_restarts_total
 from fone.models import RpcCommand
-from fone.protocol_handshake import record_protocol_handshake
+from fone.protocol_handshake import (
+    record_protocol_handshake,
+    record_protocol_handshake_disabled,
+)
 from fone.redact import redact
 from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
 from fone.sessions import SessionNotFoundError, SessionRegistry
@@ -123,6 +126,11 @@ class SessionWorker:
         max_restarts: Maksymalna liczba prób restartu przy crashu.
         restart_base_delay: Bazowe opóźnienie między restartami (sek.).
         restart_max_delay: Maksymalne opóźnienie między restartami (sek.).
+        protocol_handshake: Odpytywać `get_protocol_info` przy starcie (T043).
+                            ``False`` pomija handshake entirely (werdykt
+                            ``disabled``, zero RPC).
+        protocol_timeout: Deadline handshake'u w sekundach; ``None`` używa
+                          ``accept_timeout``.
     """
 
     def __init__(
@@ -139,6 +147,8 @@ class SessionWorker:
         max_restarts: int = 5,
         restart_base_delay: float = 0.5,
         restart_max_delay: float = 8.0,
+        protocol_handshake: bool = True,
+        protocol_timeout: float | None = None,
     ) -> None:
         self._session_id = session_id
         self._cwd = cwd
@@ -152,6 +162,8 @@ class SessionWorker:
         self._max_restarts = max_restarts
         self._restart_base_delay = restart_base_delay
         self._restart_max_delay = restart_max_delay
+        self._protocol_handshake = bool(protocol_handshake)
+        self._protocol_timeout = protocol_timeout
 
         self._state: WorkerState = WorkerState.STOPPED
         self._bridge: OneRPCBridge | None = None
@@ -360,7 +372,11 @@ class SessionWorker:
         )
         # Handshake protokołu (T043) dopiero po pingu liveness: most odpowiada,
         # więc odpowiedź ma sens, a jej brak nie może uniemożliwić startu.
-        await self._query_protocol_info()
+        # `send_command` limituje tylko odpowiedź (czeka na future), a zapis do
+        # stdin dzieje się przed tym limitem — stąd zewnętrzny `wait_for`
+        # (review T043): handshake nie może przedłużyć startu ponad akceptowany
+        # budżet, nawet gdy proces `one` zamilkł na stdin.
+        await self._query_protocol_info_guarded()
 
     async def ensure_ready(self, timeout: float = 30.0) -> None:
         """Zapewnij, że worker jest gotowy (READY).
@@ -665,23 +681,76 @@ class SessionWorker:
         self._refresh_session_info(result)
         return result
 
+    async def _query_protocol_info_guarded(self) -> None:
+        """Handshake z twardym limitem czasu i z obsługą wyłączenia (T043).
+
+        ``protocol_handshake=false`` pomija odpytywanie entirely — meldowany jest
+        werdykt ``disabled`` bez żadnego RPC. Pozostałe ścieżki mają deadline
+        ``protocol_timeout`` (domyślnie ``accept_timeout``).
+        """
+        if not self._protocol_handshake:
+            record_protocol_handshake_disabled()
+            return
+        timeout = self._protocol_timeout or self._accept_timeout
+        try:
+            await asyncio.wait_for(self._query_protocol_info(), timeout=timeout)
+        except asyncio.CancelledError:
+            raise
+        except TimeoutError as exc:
+            record_protocol_handshake(
+                {"success": False, "error": f"handshake deadline {timeout}s exceeded"}
+            )
+            logger.warning(
+                "%s: handshake protokołu nie zmieścił się w %ss (worker NOT blocked): %s",
+                self._session_id,
+                timeout,
+                exc.__class__.__name__,
+            )
+
+    def _clear_pending_handshake(self, command_id: str) -> None:
+        """Pozbądź się future'a handshake'u z kolejki korelacji mostu.
+
+        `send_command` sprząta własny future przy wewnętrznym timeoutie, ale
+        zewnętrzny deadline (`wait_for`) anuluje tylko oczekiwanie — bez tego
+        future zostałby osierocony, a `one` odpowiedziałby na komendę, której
+        nikt już nie odbiera (review T043). Duck-typing: podstawki testowe
+        nie mają `_pending` i nie mogą się o niego potknąć.
+        """
+        pending = getattr(self._bridge, "_pending", None)
+        if isinstance(pending, dict):
+            pending.pop(command_id, None)
+
     async def _query_protocol_info(self) -> None:
         """Best-effort handshake protokołu (T043) — loguje i raportuje, nie blokuje.
 
         ``get_protocol_info`` jest addytywne (ONE odpowiada na nie nie znaną
         komendą jak na każdą inną), więc każdy wynik jest akceptowalny:
-        timeout, śmierć procesu, ``success=false`` i brak ``data`` są oceniane
-        przez ``fone/protocol_handshake.py`` i meldowane w logu, ``/status``
-        oraz ``/metrics``. Metoda NIE podnosi wyjątku i NIE zmienia stanu
-        workera: niedopasowanie protokołu nie zastępuje bramy wersji (ADR-M03).
+        ``success=false`` i brak ``data`` są oceniane przez
+        ``fone/protocol_handshake.py`` i meldowane w logu, ``/status`` oraz
+        ``/metrics``. Niedopasowanie protokołu NIE podnosi wyjątku i NIE zmienia
+        stanu workera: nie zastępuje bramy wersji (ADR-M03).
+
+        Wyjątek: śmierć procesu. ``ProcessDiedError`` jest propagowany, żeby
+        ``start()``/nadzorca poszli ścieżką cleanupu (CRASHED + ``bridge.stop()``)
+        zamiast oznaczyć READY na właśnie umarłym moście (review T043).
         """
         bridge = self._bridge
         if bridge is None:
             return
         cmd = RpcCommand(id=f"{self._session_id}:protocol", type="get_protocol_info")
         try:
-            result = await bridge.send_command(cmd, timeout=self._accept_timeout)
+            try:
+                result = await bridge.send_command(
+                    cmd, timeout=self._protocol_timeout or self._accept_timeout
+                )
+            finally:
+                self._clear_pending_handshake(cmd.id)
         except asyncio.CancelledError:
+            raise
+        except ProcessDiedError as exc:
+            record_protocol_handshake(
+                {"success": False, "error": f"{exc.__class__.__name__}: {exc}"}
+            )
             raise
         except Exception as exc:
             record_protocol_handshake(
