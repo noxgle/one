@@ -10,6 +10,16 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **`services/fone` is now part of this repository** as a separate package (HTTP/SSE
+  service driving `one --mode rpc` as a child process). Its image installs `one-agent`
+  from the same commit instead of PyPI, `ARG ONE_AGENT_VERSION` is a compatibility pin
+  asserted at build time, and the service has its own versioning
+  (`services/fone/fone/__init__.py`) reported by `/health`, while the ONE version and
+  gate state are reported by `/metrics`. Maintainer commands: `scripts/test.sh fone`,
+  `scripts/test.sh fone-rpc`, and path-based CI in `.github/workflows/fone.yml`.
+  Portal entry: *The FONE service* (`library/fone-service`). No effect on the `one`
+  CLI, its dependencies, or existing storage.
+
 - **TUI transcript journal (opt-in) and long-session streaming fixes** — the TUI
   transcript now has a disk-backed display journal (`one/core/transcript_journal.py`,
   private SQLite sidecar, sanitized/allow-listed rows, bounded pages with cursors,

@@ -74,6 +74,24 @@ The Astro + Starlight portal builds locally to static files and is uploaded
 subdirectory hosting, upload and rollback. No production domain is assumed;
 repository links above remain usable before hosting is configured.
 
+## Companion service: `services/fone`
+
+`services/fone` is a separate Python package in this repository: an HTTP/SSE service
+that puts ONE behind an asynchronous job API by running `one --mode rpc` as a child
+process and speaking JSON-lines over stdio. It has its own `pyproject.toml`, venv,
+pytest config, changelog, and version. ONE does not depend on it, and `one-agent` is
+never a dependency of FONE.
+
+```bash
+# Image build context is the repository root; it installs one-agent from this commit.
+docker build -f services/fone/Dockerfile -t fone:local .
+scripts/test.sh fone        # FONE unit suite, with the FONE venv
+scripts/test.sh fone-rpc    # RPC contract + version-pin consistency
+```
+
+Details live with the service (`services/fone/README.md`, `services/fone/docs/`); the
+portal entry is [The FONE service](website/src/content/docs/library/fone-service.md).
+
 ## Safety and maturity
 
 ONE tools, extensions and MCP servers run with your permissions. For an untrusted

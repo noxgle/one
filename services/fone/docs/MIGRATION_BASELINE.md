@@ -160,3 +160,74 @@ narzędzi, nie protokołu. Dlatego ADR-M03: addytywny startowy check wersji work
    plus awarię subprocessu i EOF.
 4. `/ready` jest miejscem, w którym T042 zamelduje odmianę startu workera
    (`process_pool: false`) bez zmiany kształtu `/v1/*`.
+
+---
+
+## T060 — Porównanie obrazu monorepo z dotychczasowym obrazem (raport, 2026-12-18)
+
+Środowisko: lokalny host (Linux Mint 22.3, Docker), **nie** produkcyjny staging — oba obrazy
+uruchomione lokalnie jako ephemeralne kontenery z `FONE_API_KEYS=` (bez kluczy) i
+własnym `FONE_DATA_DIR`. Porównanie powtarzalne: `python3 /tmp/cmp_fone.py <base> <tag>`
+(normalizacja UUID/timestampów), `diff` raportów.
+
+| Obraz | ID | `fone` | `one --version` w obrazie |
+|---|---|---|---|
+| stary (`fone:1.0.2-20261209`, z poprzedniego repo) | `ccd09180eb88` | 1.0.2 | `0.1.162` (pin PyPI) |
+| nowy (`fone:local`, build z korzenia monorepo) | `97ea794488c3` | 1.0.2 | `0.1.178` (ten sam commit) |
+
+### Kontrakt publiczny
+
+| Element | Wynik |
+|---|---|
+| `/openapi.json` | **identyczny bajtowo** (25470 B, 18 ścieżek, 25 schematów, `cmp` bez różnic) |
+| `/health`, `/ready`, `/status` (legacy) | identyczne kształty i kody |
+| `POST /v1/sessions` → `POST …/prompts` (202 + polling `GET /v1/jobs/{id}`) | identyczne kody i pola |
+| idempotency (replay tego samego klucza) | identyczne kody |
+| `steer` / `follow_up` / `abort` / `messages` / `questions` / `workspaces` / `stats` | identyczne kody |
+| załączniki (multipart) | identyczny kod |
+| kody błędów: 404 (nieznana sesja/job), 405 (zła metoda), 422/201 (`{"title":123}`), 401 (brak klucza) | identyczne |
+| legacy `/prompt`, `/prompt/stream` (SSE) | identyczna sekwencja eventów (`agent_start` → `message_start` → …) |
+
+Różnice w `diff` raportu: tylko wartości UUID (`requestId`, `session_id`) i timestampy —
+oczekiwane, nie są częścią kontraktu.
+
+### Różnica świadoma (zaakceptowana)
+
+`GET /metrics` nowego obrazu ma dwie dodatkowe metryki: `fone_build_info`
+(wersja FONE + oczekiwana wersja `one`) i `fone_one_version_gate_state`
+(stan bramy wersji, ADR-M03/T042). To format Prometheus, poza OpenAPI i poza
+`/v1/*` — adytywna zmiana, nie zmienia żadnego publicznego responseu `/v1/*`.
+
+### Współdzielony wolumen (T061, kopia lokalna)
+
+Stary obraz utworzył dane w wolumenie (`fone.db`, `one-home/`, `workspaces/`), potem
+uruchomiono na nim nowy obraz: `SQLite schema ready (version=3)`, `Recovered 3 session(s)
+as evicted`, sesje i joby widoczne w API (`GET /v1/sessions`, `GET /v1/jobs`),
+`/ready` 200. Brak migracji wstecznej i brak błędów schematu — potwierdza brak zmian
+schematu w fazie importu.
+
+### Rollback (T062/T063)
+
+Na tym samym wolumenie uruchomiono ponownie **stary** obraz: `/ready` 200, joby i sesje
+widoczne, `GET /v1/jobs/{id}` → 200, log bez tracebacku. Rollback obrazu bez migracji
+bazy jest wykonalny (migracje są forward-only; przy nowszym schematu wymagany byłby
+restore backupu — `RUNBOOK.md`, Dodatek A/B).
+
+### Restart przy aktywnym jobie (T062)
+
+`docker restart` kontenera monorepo podczas joba w stanie `running`: graceful shutdown
+(`one stopping…`, `Application shutdown complete`), po starcie `Recovered 1 session(s) as
+evicted` i `Marked 1 active job(s) as interrupted`; `GET /v1/jobs/{id}` →
+`status=interrupted` z `error.code=interrupted` („Service restarted before job
+completion"), zero tracebacków, `/ready` 200, kolejny job na tej samej (wznawionej)
+sesji kończy się `succeeded`. Semantyka exactly-once **nie** jest deklarowana.
+
+### Ograniczenia tego raportu
+
+- Ćwiczenia wykonano lokalnie na ephemeralnych kontenerach i kopii wolumenu, nie na
+  produkcyjnym stagingu i nie na produkcyjnej kopii danych (brak autoryzacji do
+  środowiska produkcyjnego). Procedura i kolejność są w `DEPLOY.md` (sekcje 6–10) i
+  `RUNBOOK.md` (Dodatki A/B); do zamknięcia T061/T062 na produkcyjnym stagingu
+  pozostaje powtórzenie tych samych kroków na kopii `fone-data`.
+- Obrazy porównano w konfiguracji bez kluczy API i bez providera modelu (fake `one`
+  w smoke, fake provider w testach kontraktowych).

@@ -2,7 +2,13 @@
 
 Runbook dla operatora. Cztery główne scenariusze z komendami „kopiuj-wklej”:
 wiszący job, crash-loop workera, pełny wolumen i rotacja klucza API.
-Dodatki: restore backupu, rollback obrazu, błąd konfiguracji / uszkodzenie DB.
+Dodatki: restart przy aktywnym jobie, restore backupu, rollback obrazu,
+błąd konfiguracji / uszkodzenie DB.
+
+> Semantyka: FONE **nie deklaruje exactly-once**. Restart lub crash pracy agenta
+> kończy się stanem `interrupted` (brak automatycznego ponowienia). SQLite + jeden
+> wolumen = **jedna replika**: wiele instancji FONE na tej samej bazie nie jest
+> wspierane.
 
 > Zasady: najpierw diagnoza, potem działanie. **Nie** wykonuj `docker compose down -v`
 > bez backupu — to usuwa wolumen z sesjami, jobami, workspace'ami i `one-home`.
@@ -370,6 +376,38 @@ docker compose logs --since=24h fone | grep -E '"status": (401|403|429)' | tail 
 - Stary klucz → 401, nowy → 200.
 - Brak błędów `Configuration error` w logach.
 - Nowy job E2E działa.
+
+---
+
+## Dodatek A0: restart przy aktywnym jobie (przećwiczone 2026-12-18)
+
+`docker restart` / `docker compose restart` albo SIGTERM wysyłają się do procesu
+`fone.main`. Oczekiwane, udokumentowane zachowanie:
+
+1. lifespan zamyka kolejkę i most RPC (`one stopping…`, `Application shutdown
+   complete`) — procesy `one` są kończone, job w toku **nie** dokańcza się;
+2. przy następnym starcie: `Recovered N session(s) as evicted` (sesje ONE wznawiane
+   leniwie z pliku sesji) oraz `Marked N active job(s) as interrupted`;
+3. `GET /v1/jobs/{id}` zwraca `status: "interrupted"` z
+   `error.code: "interrupted"` i komunikatem „Service restarted before job
+   completion” — stan jest jednoznaczny, nigdy `running` w zawieszeniu;
+4. kolejny job na tej samej sesji działa (sesja wznawia się przy pierwszym jobie);
+5. w logach brak tracebacku i brak sekretów.
+
+```bash
+docker compose restart fone
+curl -s -H "$AUTH" "$BASE/ready" | jq .              # ready: true
+curl -s -H "$AUTH" "$BASE/v1/jobs/<job_id>" | jq '{status, error}'
+docker compose logs --tail=40 fone | grep -E 'Recovered|interrupted'
+```
+
+Nie ponawiaj automatycznie joba, który mógł wywołać akcje zewnętrzne: klient decyduje
+o ponowieniu, wysyłając **nowy** prompt (stary klucz idempotencji odtwarza tylko
+warstwę HTTP, nie wykonanie agenta). FONE nie deklaruje exactly-once.
+
+Wynik ćwiczenia na obrazie monorepo (fake `one`, wolumen testowy) w
+[`MIGRATION_BASELINE.md`](MIGRATION_BASELINE.md) — sekcje „Restart przy aktywnym
+jobie” i „Rollback”.
 
 ---
 
