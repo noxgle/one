@@ -153,6 +153,210 @@ def test_migrate_v3_backfills_ids_and_normalizes_timestamps(tmp_path: Path):
     assert entries[1]["parentId"] == "m1"
 
 
+def _write_session(tmp_path: Path, name: str, entries: list[object]) -> Path:
+    path = tmp_path / name
+    path.write_text("\n".join(json.dumps(x) for x in entries) + "\n", encoding="utf-8")
+    return path
+
+
+def test_load_backfills_ids_on_version4_file_with_foreign_rows(tmp_path: Path):
+    """Issue #58: a file that advertises version 4 must still be repaired.
+
+    The id backfill used to be gated on the header version, so a version-4
+    header plus rows appended by another writer crashed with ``KeyError: 'id'``
+    in ``_reindex()`` and made the session permanently unresumable.
+    """
+    session_file = _write_session(
+        tmp_path,
+        "poisoned.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32.394217Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m-1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi", "timestamp": "2026-12-18T19:40:33Z"}},
+            {"role": "assistant", "message": "ok"},  # no id/type/timestamp
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+
+    entries = sm.get_entries()
+    assert len(entries) == 2
+    assert entries[1]["id"]
+    assert entries[1]["parentId"] == entries[0]["id"]
+    assert entries[1]["timestamp"].endswith("Z")
+    # The appended row stays reachable from the leaf instead of crashing the load.
+    assert [e["id"] for e in sm.get_branch()] == [entries[0]["id"], entries[1]["id"]]
+    # It is not a well-formed message entry, so it never becomes provider context.
+    assert [m["content"] for m in sm.build_session_context()["messages"]] == ["hi"]
+
+
+def test_load_survives_message_entry_with_non_object_payload(tmp_path: Path, caplog: pytest.LogCaptureFixture):
+    """Same malformed-row class one level deeper: the payload itself is wrong."""
+    session_file = _write_session(
+        tmp_path,
+        "bad-payload.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi"}},
+            {"type": "message", "id": "m2", "parentId": "m1", "timestamp": "2026-12-18T19:40:34Z", "message": "plain text"},
+            {"type": "message", "id": "m3", "parentId": "m2", "timestamp": "2026-12-18T19:40:35Z"},
+        ],
+    )
+
+    with caplog.at_level("WARNING"):
+        sm = SessionManager.open(str(session_file), str(tmp_path))
+        context = sm.build_session_context()
+
+    assert len(sm.get_entries()) == 3
+    assert [m["content"] for m in context["messages"]] == ["hi"]  # used to raise AttributeError/KeyError
+    assert "non-object payload" in caplog.text
+
+
+def test_load_repair_is_persisted_and_idempotent(tmp_path: Path):
+    """The repair runs once; re-opening a repaired file must not churn it."""
+    session_file = _write_session(
+        tmp_path,
+        "poisoned.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m-1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi"}},
+            {"role": "assistant", "message": "ok"},
+        ],
+    )
+
+    SessionManager.open(str(session_file), str(tmp_path))
+    first = session_file.read_text(encoding="utf-8")
+    rows = [json.loads(x) for x in first.splitlines()]
+    assert rows[0]["version"] == 4
+    assert rows[2]["id"] and rows[2]["parentId"] == rows[1]["id"] and rows[2]["timestamp"]
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    assert session_file.read_text(encoding="utf-8") == first  # no second rewrite
+    assert len(sm.get_entries()) == 2
+
+
+def test_healthy_session_load_never_rewrites(tmp_path: Path):
+    sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    sm.append_message({"role": "user", "content": "a"})
+    sm.append_message({"role": "assistant", "content": "b"})
+    path = Path(sm.session_file)
+    before = path.read_text(encoding="utf-8")
+
+    SessionManager.open(str(path), str(tmp_path / "sessions"))
+    assert path.read_text(encoding="utf-8") == before
+
+
+def test_load_backfills_missing_header_id(tmp_path: Path):
+    session_file = _write_session(
+        tmp_path,
+        "no-header-id.jsonl",
+        [
+            {"type": "session", "version": 4, "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m1", "parentId": None, "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi"}},
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    assert sm.session_id  # used to raise KeyError: 'id'
+    assert sm.get_header()["id"]
+    assert len(sm.get_branch()) == 1
+
+
+@pytest.mark.parametrize("bad_version", ["abc", None, True, 1.5, {"v": 4}])
+def test_load_tolerates_unusable_declared_version(tmp_path: Path, bad_version: object):
+    session_file = _write_session(
+        tmp_path,
+        f"bad-version-{type(bad_version).__name__}.jsonl",
+        [
+            {"type": "session", "version": bad_version, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi"}},
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    assert sm.get_header()["version"] == 4
+    assert len(sm.get_branch()) == 1
+
+
+def test_load_keeps_version_newer_than_current(tmp_path: Path):
+    """A future-version file is loaded, not silently downgraded or rejected."""
+    session_file = _write_session(
+        tmp_path,
+        "future.jsonl",
+        [
+            {"type": "session", "version": 99, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "hi"}},
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    assert sm.get_header()["version"] == 99
+    assert len(sm.get_entries()) == 1
+
+
+@pytest.mark.parametrize("row", ['"not-an-object"', '[1,2,3]', 'null', '42'])
+def test_load_drops_non_object_rows_with_warning(tmp_path: Path, row: str, caplog: pytest.LogCaptureFixture):
+    session_file = tmp_path / "scalar-rows.jsonl"
+    rows = [
+        json.dumps({"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)}),
+        row,
+        json.dumps({"type": "message", "id": "m1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+                    "message": {"role": "user", "content": "hi"}}),
+    ]
+    session_file.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+    with caplog.at_level("WARNING"):
+        sm = SessionManager.open(str(session_file), str(tmp_path))
+
+    assert len(sm.get_entries()) == 1  # used to raise TypeError: string indices
+    assert "non-object row" in caplog.text
+
+
+def test_reindex_never_duplicates_ids(tmp_path: Path):
+    session_file = _write_session(
+        tmp_path,
+        "dup-ids.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "m1", "parentId": "s-1", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "a"}},
+            {"type": "message", "id": "m1", "parentId": "m1", "timestamp": "2026-12-18T19:40:34Z",
+             "message": {"role": "user", "content": "b"}},
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    entries = sm.get_entries()
+    assert len({e["id"] for e in entries}) == 2
+    assert [m["content"] for m in sm.build_session_context()["messages"]] == ["a", "b"]
+
+
+def test_get_branch_terminates_on_parent_id_cycle(tmp_path: Path):
+    """A cyclic parentId chain must not hang the session loader."""
+    session_file = _write_session(
+        tmp_path,
+        "cycle.jsonl",
+        [
+            {"type": "session", "version": 4, "id": "s-1", "timestamp": "2026-12-18T19:40:32Z", "cwd": str(tmp_path)},
+            {"type": "message", "id": "a", "parentId": "b", "timestamp": "2026-12-18T19:40:33Z",
+             "message": {"role": "user", "content": "a"}},
+            {"type": "message", "id": "b", "parentId": "a", "timestamp": "2026-12-18T19:40:34Z",
+             "message": {"role": "assistant", "content": "b"}},
+        ],
+    )
+
+    sm = SessionManager.open(str(session_file), str(tmp_path))
+    branch = sm.get_branch()
+    assert len(branch) == 2
+    assert len({e["id"] for e in branch}) == len(branch)
+    assert [m["content"] for m in sm.build_session_context()["messages"]] == ["a", "b"]
+
+
 def test_branch_and_get_branch(tmp_path: Path):
     sm = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
     sm.append_message({"role": "user", "content": "a"})

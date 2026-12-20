@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import shutil
@@ -46,6 +47,8 @@ SESSION_SNAPSHOT_VERSION = 1
 # Etap 2: append-only progress entries kept per branch.  The newest entry is
 # always the current state; older ones remain an audit trail.
 PROGRESS_STATE_MAX_ENTRIES = 32
+
+_LOG = logging.getLogger(__name__)
 
 COMPACTION_STRATEGIES = frozenset({"local_separate", "local_cache_aware", "extractive", "legacy", "native_openai", "truncate"})
 COMPACTION_DERIVATIVE_TYPES = frozenset({"compaction_constraints", "compaction_plan", "compaction_file_context"})
@@ -229,6 +232,32 @@ def _id() -> str:
     return uuid.uuid4().hex[:8]
 
 
+def _usable_id(value: Any) -> str | None:
+    """Return *value* when it can act as a durable entry id, else ``None``."""
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _declared_session_version(header: dict[str, Any]) -> int:
+    """Read a header's self-declared version without trusting its type.
+
+    A missing or garbage version is treated as the oldest known format, so the
+    file runs through every migration step instead of raising during load.
+    """
+    raw = header.get("version", 1)
+    if isinstance(raw, bool):
+        return 1
+    if isinstance(raw, int):
+        return raw
+    if isinstance(raw, str):
+        try:
+            return int(raw.strip())
+        except ValueError:
+            return 1
+    return 1
+
+
 def normalize_session_name(name: str, *, truncate: bool = False) -> str:
     """Normalize a local session title without changing existing JSONL shape."""
     if not isinstance(name, str):
@@ -316,15 +345,29 @@ class SessionManager:
             pass
         lines = p.read_text(encoding="utf-8").splitlines()
         parsed: list[dict[str, Any]] = []
+        skipped_rows = 0
         for line in lines:
             try:
-                parsed.append(json.loads(line))
+                row = json.loads(line)
             except Exception:
+                skipped_rows += 1
                 continue
+            if isinstance(row, dict):
+                parsed.append(row)
+            else:
+                # JSON scalars/arrays parse fine but are not entries; indexing
+                # them would raise TypeError on the whole session.
+                skipped_rows += 1
         if not parsed or parsed[0].get("type") != "session":
             self._new_session()
             return
 
+        if skipped_rows:
+            _LOG.warning(
+                "session %s: skipped %d unparsable or non-object row(s) while loading",
+                path,
+                skipped_rows,
+            )
         self._entries = parsed
         self._migrate_if_needed()
         self._reindex()
@@ -616,49 +659,109 @@ class SessionManager:
 
     def _migrate_if_needed(self) -> None:
         header = self._entries[0]
-        original_version = int(header.get("version", 1))
+        original_version = _declared_session_version(header)
         version = original_version
         if version < 2:
-            prev = None
-            for e in self._entries[1:]:
-                e["id"] = e.get("id") or _id()
-                e["parentId"] = prev
-                prev = e["id"]
             header["version"] = 2
             version = 2
         if version < 3:
             for e in self._entries[1:]:
                 if e.get("type") == "message":
                     m = e.get("message", {})
-                    if m.get("role") == "hookMessage":
+                    if isinstance(m, dict) and m.get("role") == "hookMessage":
                         m["role"] = "custom"
             header["version"] = 3
             version = 3
         if version < 4:
-            # v4: normalize timestamps to ISO "Z" format and backfill missing
-            # ids/parentIds so partially-corrupted legacy files stay loadable.
-            for e in self._entries[1:]:
-                e["id"] = e.get("id") or _id()
-                e["parentId"] = e.get("parentId")
-                ts = e.get("timestamp")
-                if ts is None:
-                    e["timestamp"] = _now_iso()
-                elif isinstance(ts, (int, float)):
-                    e["timestamp"] = datetime.fromtimestamp(ts / 1000).isoformat() + "Z"
+            # v4: normalize timestamps to ISO "Z" format.
             header.setdefault("timestamp", _now_iso())
             header["version"] = 4
             version = 4
 
-        if header.get("version") != original_version:
-            # Version was upgraded: persist the migration so it runs once.
+        # v4 structural repair deliberately is NOT gated on the header version:
+        # a version is self-declared, so a file can advertise 4 while containing
+        # rows appended by a foreign writer (no id/parentId/timestamp).  Those
+        # rows are repaired the same way legacy rows are, so a resumable session
+        # never crashes in ``_reindex()``.
+        repaired = self._normalize_entry_shape()
+
+        if header.get("version") != original_version or repaired:
+            # Version was upgraded or rows were repaired: persist it so the fix
+            # runs once instead of on every load.
             self._rewrite()
+
+    def _normalize_entry_shape(self) -> bool:
+        """Backfill the structural fields ``_reindex()`` and the branch walk need.
+
+        Returns ``True`` when anything changed.  Entries keep any valid id and
+        parentId they already declare; only missing, blank, non-string or
+        duplicate ids are replaced, and orphaned rows are attached to the
+        preceding entry so an appended tail stays readable instead of dropped.
+        """
+        changed = False
+        header = self._entries[0]
+
+        if _usable_id(header.get("id")) is None:
+            header["id"] = str(uuid.uuid4())
+            _LOG.warning(
+                "session %s: header had no usable id; assigned %s",
+                self._session_file or self._session_dir,
+                header["id"],
+            )
+            changed = True
+        if header.get("timestamp") is None:
+            header["timestamp"] = _now_iso()
+            changed = True
+
+        seen: set[str] = {header["id"]}
+        previous_id: str | None = None
+        repaired_rows = 0
+        for e in self._entries[1:]:
+            entry_id = _usable_id(e.get("id"))
+            if entry_id is None or entry_id in seen:
+                entry_id = _id()
+                e["id"] = entry_id
+                repaired_rows += 1
+            seen.add(entry_id)
+
+            parent_id = _usable_id(e.get("parentId"))
+            if parent_id is None and previous_id is not None:
+                # An appended foreign row has no parent of its own; chaining it to
+                # the preceding entry keeps the tail reachable from the leaf.  The
+                # first entry after the header stays a root (parentId None), as
+                # legacy migration left it.
+                e["parentId"] = previous_id
+                repaired_rows += 1
+            previous_id = entry_id
+
+            ts = e.get("timestamp")
+            if ts is None:
+                e["timestamp"] = _now_iso()
+                repaired_rows += 1
+            elif isinstance(ts, (int, float)) and not isinstance(ts, bool):
+                e["timestamp"] = datetime.fromtimestamp(ts / 1000).isoformat() + "Z"
+                repaired_rows += 1
+
+        if repaired_rows:
+            _LOG.warning(
+                "session %s: repaired %d malformed structural field(s) while loading",
+                self._session_file or self._session_dir,
+                repaired_rows,
+            )
+        return bool(repaired_rows)
 
     def _reindex(self) -> None:
         self._by_id = {}
         self._leaf_id = None
         for e in self._entries[1:]:
-            self._by_id[e["id"]] = e
-            self._leaf_id = e["id"]
+            entry_id = _usable_id(e.get("id"))
+            if entry_id is None:
+                # Load repair backfills every id; an entry that still lacks one
+                # is unaddressable and must not take the whole session down.
+                _LOG.warning("session %s: skipped an entry without a usable id", self._session_file)
+                continue
+            self._by_id[entry_id] = e
+            self._leaf_id = entry_id
         self._invalidate_context_cache()
 
     def _invalidate_context_cache(self) -> None:
@@ -1749,8 +1852,17 @@ class SessionManager:
         # branch on every provider request, so long sessions thrashed.
         start = from_id if from_id is not None else self._leaf_id
         out: list[dict[str, Any]] = []
+        visited: set[str] = set()
         cur = self._by_id.get(start) if start else None
         while cur:
+            # A hand-edited or foreign-written file can declare a parentId cycle
+            # (a -> b -> a).  Without a guard this loop never terminates and the
+            # session hangs instead of reporting anything.
+            cur_id = _usable_id(cur.get("id"))
+            if cur_id is None or cur_id in visited:
+                _LOG.warning("session %s: stopped a cyclic parent chain at entry %s", self._session_file, cur_id)
+                break
+            visited.add(cur_id)
             out.append(cur)
             pid = cur.get("parentId")
             cur = self._by_id.get(pid) if pid else None
@@ -1827,8 +1939,8 @@ class SessionManager:
             elif t == "model_change":
                 model = {"provider": e.get("provider"), "modelId": e.get("modelId")}
             elif t == "message":
-                m = e.get("message", {})
-                if m.get("role") == "assistant":
+                m = e.get("message")
+                if isinstance(m, dict) and m.get("role") == "assistant":
                     model = {"provider": m.get("provider"), "modelId": m.get("model")}
             elif t == "compaction":
                 compaction = e
@@ -1845,7 +1957,17 @@ class SessionManager:
         def append_entry(ent: dict[str, Any]) -> None:
             t = ent.get("type")
             if t == "message":
-                messages.append(ent["message"])
+                # A foreign or hand-edited row can carry a non-dict payload; it
+                # stays in the file but never becomes provider context.
+                payload = ent.get("message")
+                if isinstance(payload, dict):
+                    messages.append(payload)
+                else:
+                    _LOG.warning(
+                        "session %s: skipped message entry %s with a non-object payload",
+                        self._session_file,
+                        ent.get("id"),
+                    )
             elif t == "custom_message":
                 messages.append(
                     {

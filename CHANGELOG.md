@@ -176,6 +176,24 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Fixed
 
+- **Resumable sessions no longer hard-fail on malformed rows** — a session JSONL
+  whose header advertised `version: 4` while containing rows appended by another
+  writer (no `id`, `type` or `timestamp`) crashed on open with `KeyError: 'id'`
+  from `_reindex()`, because the id backfill was gated on the self-declared header
+  version. `_migrate_if_needed()` now always runs a content-based structural repair
+  (backfilling missing or duplicate ids, chaining orphaned rows to the preceding
+  entry, normalizing timestamps, and giving a header without an id a new one), the
+  repair is persisted so it runs once, `_reindex()` skips an unaddressable entry
+  instead of raising, non-object JSON rows are dropped with one warning like
+  unparsable lines already were, `_get_branch()` stops a cyclic `parentId` chain
+  instead of hanging, and a message entry whose payload is not an object stays in
+  the file but never becomes provider context. Garbage header versions (`"abc"`,
+  `null`, `true`) no longer raise during load, while a version newer than the
+  current one is loaded without downgrade. A healthy session file is never
+  rewritten. Reported through FONE worker resume, where the traceback was only
+  visible at DEBUG level and the session became permanently unusable
+  (`Worker dead after 5 attempts`).
+
 - **FONE CI and the change-aware selector after the T043/T063 review** — the
   `fone-rpc-contract` job set `PATH` in a step `env:` block
   (`PATH: ${{ github.workspace }}/.venv/bin:${PATH}`); Actions treats `env:` values

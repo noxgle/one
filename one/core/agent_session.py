@@ -367,6 +367,19 @@ def _valid_limit(value: object) -> int | None:
     return valid_limit(value)
 
 
+def _entry_payload(entry: Any) -> dict[str, Any]:
+    """Payload that carries ``customType``/``content`` for a session entry.
+
+    A message entry stores them inside ``message``; other entries carry them
+    directly.  A row written by another tool can hold a non-object payload, so
+    this returns an empty mapping instead of raising.
+    """
+    if not isinstance(entry, dict):
+        return {}
+    payload = entry.get("message") if entry.get("type") == "message" else entry
+    return payload if isinstance(payload, dict) else {}
+
+
 def _effective_context_window(model: ModelInfo | None) -> int:
     """Effective *input* budget, bounded by endpoint ceilings and output reserve."""
     return resolve_context_budget(model).input_budget
@@ -773,17 +786,18 @@ class AgentSession:
             # Plans are runtime state, not part of the retained provider tail.
             # Recover the latest durable marker even if compaction dropped it.
             for entry in reversed(self.session_manager.get_branch()):
-                marker = entry.get("message", {}) if entry.get("type") == "message" else entry
-                if marker.get("customType") == "plan":
-                    content = marker.get("content")
-                    if isinstance(content, list) and content:
-                        try:
-                            plan_value = plan_tool(content)["plan"]
-                        except ValueError:
-                            plan_value = None
-                    elif isinstance(content, str) and content:
-                        plan_value = content
-                    break
+                marker = _entry_payload(entry)
+                if marker.get("customType") != "plan":
+                    continue
+                content = marker.get("content")
+                if isinstance(content, list) and content:
+                    try:
+                        plan_value = plan_tool(content)["plan"]
+                    except ValueError:
+                        plan_value = None
+                elif isinstance(content, str) and content:
+                    plan_value = content
+                break
         # The last plan message determines whether plan is active.
         # If the last plan message has empty/None content, plan is cleared.
         if plan_indices:
@@ -7925,7 +7939,7 @@ class AgentSession:
             entry_ids = self.session_manager.get_message_entry_ids()
             if v2:
                 entry_ids = [entry_id for entry_id in entry_ids if (
-                    (entry := self.session_manager.get_entry(entry_id)).get("message", entry).get("customType") != "plan"
+                    _entry_payload(self.session_manager.get_entry(entry_id)).get("customType") != "plan"
                 )]
             retained_short_history = keep_start == 0 and manual
             offset = (len(entry_ids) - sum(m.get("customType") != "compaction_summary" for m in source_messages)
