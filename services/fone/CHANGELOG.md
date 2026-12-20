@@ -47,6 +47,22 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 - CI path-based `.github/workflows/fone.yml`: `fone-unit`, `fone-rpc-contract`
   oraz `fone-image` (build obrazu z korzenia + smoke) uruchamiane tylko dla ścieżek
   granicznych.
+- **`services/fone/dev/` — narzędzia ręcznych testów (dev only, loopback)**:
+  `dev/chat/index.html` to pojedynczy statyczny klient czatu (vanilla JS, bez buildu)
+  do rozmowy przez API v1: `POST /v1/sessions`, `POST /v1/sessions/{id}/prompts` z
+  `Idempotency-Key`, polling `GET /v1/jobs/{id}` do statusu końcowego, historia
+  `GET /v1/sessions/{id}/messages` oraz `steer` / `follow-up` / `abort`; `dev/run_local.sh`
+  startuje API + serwowaną stronę, domyślnie z prawdziwym `one` z `$PATH` (provider
+  i model workera w `data/one-home`: `settings.json` + `models.json`, llama.cpp z
+  katalogu głównego serwera, bez `/v1`); `FONE_FAKE_ONE=1` podmienia workera na fake
+  (`scripts/smoke_one` + `tests/fake_one.py`), bez poświadczeń providera;
+  `dev/README.md` opisuje konfigurację (`FONE_CORS_ORIGINS` dla originu strony,
+  puste `FONE_API_KEYS`, `FONE_RATE_LIMIT_*=0`), model workera i troubleshootowanie
+  (CORS, 422 bez JSON-owego `Content-Type`, 409 bez żywego workera).
+  Katalog nie wchodzi do pakietu (`pyproject.toml` obejmuje tylko `fone*`) ani obrazu
+  (`Dockerfile` kopiuje `fone/` i `config.json`); potwierdzono rozmowę w Firefox
+  (status `running` → `succeeded`, odpowiedź agenta, historia sesji) — z fake workerem
+  oraz z modelem `llama.cpp` / `qwen4-iq3s` (potwierdzonym w transkrypcie joba).
 - `tests/test_openapi_baseline.py` (T063) — kontrakt OpenAPI względem zamrożonego
   baseline'u `docs/baseline/openapi-1.0.2.json` (T004): brak usuniętych ścieżek,
   metod, kodów odpowiedzi i pól schematów; dodania i zmiany wyłącznie w jawnej
