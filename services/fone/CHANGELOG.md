@@ -65,6 +65,24 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   `services/fone/.gitignore` pozostaje (pilnuje `data/`, `backups/`, `venv/`,
   `.env.*`). Selektor `scripts/test_changed.py` nie mapuje już tej ścieżki.
 
+### Fixed
+
+- **Martwy worker nie blokował sesji na zawsze** (`fone/jobs.py`): worker, który
+  wyczerpał próby restartu, zostaje w stanie `DEAD` na zawsze — `ensure_ready()`
+  zgłasza `WorkerDeadError` i nigdy więcej nie spawnuje procesu. Ponieważ taki
+  obiekt pozostawał w pulpie workerów, każdy następny job tej sesji kończył się
+  `failed` / `upstream_error` z komunikatem `Worker dead after 5 attempts` aż do
+  restartu procesu FONE, więc sesja była bezpowrotnie martwa nawet wtedy, gdy
+  przyczyna crashu zniknęła (np. naprawiony plik JSONL sesji). `JobManager` tworzy
+  teraz workera przez `_worker_for_job()`: martwy wpis jest zatrzymywany i
+  zastąpiony świeżym workerem z tym samym `session_path` z rejestru, a sesja wraca
+  do pracy bez restartu serwisu. Podmiana dotyczy wyłącznie stanu `DEAD` — workerzy
+  `READY`/`STOPPED`/`CRASHED` są reuse'owani jak wcześniej (resume i nadzorca bez
+  zmian), podmiana zachodzi raz, a kontrakt `WorkerDeadError` w `fone/worker.py`
+  pozostaje nienaruszony. Nowe testy: `tests/test_dead_worker_recovery.py`
+  (domenowe + HTTP, także `GET /v1/sessions/{id}/messages` po podmianie; bez
+  poprawki job kończy `failed` z `upstream_error`).
+
 ### Notes
 
 - Testy `integration` (marker) pozostają opt-in i wymagają osiągalnego backendu
