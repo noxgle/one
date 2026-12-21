@@ -937,6 +937,9 @@ def test_changelog_documents_the_handshake_states_and_metrics() -> None:
             "fone_build_info",
             "fone_one_version_gate_state",
             "fone_rpc_unparseable_total",
+            # Issue #58: metryki pulpa workerów sesji opisane w wpisach `Fixed`.
+            "fone_worker_dead",
+            "fone_worker_restarts_total",
         }
     )
     assert not invented, f"CHANGELOG FONE opisuje próbki, których nie ma: {invented}"

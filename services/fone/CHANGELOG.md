@@ -6,6 +6,10 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ## [Unreleased]
 
+> Wersja serwisu podniesiona do **1.0.3** (`fone/__init__.py`, `pyproject.toml`,
+> `/health`, OpenAPI) — poniższy blok jest treścią tego wydania; nagłówek
+> `## [Unreleased]` jest celowo zachowany (pilnuje go `tests/test_protocol_handshake.py`).
+
 ### Added
 
 - **Migracja do monorepo `one`** — fone mieszka w `services/fone/`, a obraz buduje
@@ -64,10 +68,15 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
   (status `running` → `succeeded`, odpowiedź agenta, historia sesji) — z fake workerem
   oraz z modelem `llama.cpp` / `qwen4-iq3s` (potwierdzonym w transkrypcie joba).
 - `tests/test_openapi_baseline.py` (T063) — kontrakt OpenAPI względem zamrożonego
-  baseline'u `docs/baseline/openapi-1.0.2.json` (T004): brak usuniętych ścieżek,
+  baseline'u `docs/baseline/openapi-1.0.3.json` (T004): brak usuniętych ścieżek,
   metod, kodów odpowiedzi i pól schematów; dodania i zmiany wyłącznie w jawnej
-  allow-listcie z numerem tasku (dziś: addytywne pole `protocol` w `StatusResponse`
-  i opis `GET /status` z T043). Test FAILuje również na martwym wpisie allow-listy.
+  allow-listcie z numerem tasku (dziś: addytywne pole `protocol` w `StatusResponse`,
+  opis `GET /status` z T043 i opis `checks` w `ReadyResponse` z issue #58).
+  Test FAILuje również na martwym wpisie allow-listy. Baseline został zamrożony
+  ponownie w 1.0.3: diff względem `openapi-1.0.2.json` to wyłącznie pola wersji
+  (`info.version` oraz defaulty `version` w `HealthResponse`/`ReadyResponse`, teraz
+  single-source z `fone/__init__.py`) plus delty z allow-listy — zero zmian kształtu
+  kontraktu.
 
 ### Changed
 
@@ -83,6 +92,33 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Fixed
 
+- **Awaria agenta nie udaje awarii providera** (issue #58). Martwy worker sesji był
+  raportowany jako `failed` / `upstream_error`, a `_record_model_outcome()` liczył go
+  do `model_health()`, więc `GET /ready` meldował `model_reachable: false` z powodem
+  `model_reachable: last upstream job failed` — uszkodzony plik JSONL sesji wyglądał
+  jak awaria providera/modelu. Nowy, addytywny kod `worker_unavailable` (`fone/errors.py`,
+  `fone/jobs.py`, `fone/api_session_control.py`): job `failed` z tym kodem oraz
+  `409 worker_unavailable` dla `steer` / `follow-up` / `abort` / `messages` na martwym
+  workerze. `upstream_error` pozostaje jedynym kodem wpływającym na `model_reachable`.
+  OpenAPI nietknięte: `JobError.code` jest plain `str` (bez enuma), kody odpowiedzi i
+  kształty schematów bez zmian.
+- **Przyczyna zgonu procesu w komunikacie błędu** (issue #58). `fone/rpc_bridge.py`
+  logował stderr procesu wyłącznie w `DEBUG`, więc operator widział tylko
+  `Worker dead after 5 attempts`, a realny `KeyError: 'id'` tkwił w logu. Most
+  zachowuje teraz ogon stderr (`stderr_tail`, `deque` z limitem linii, każda linia
+  zredagowana przez `fone.redact` i obcięta do limitu znaków), podaje go w
+  `ProcessDiedError` (plus `primary_cause()`), nadzorca workera zapamiętuje go jako
+  `cause` w `WorkerDeadError` (nowy addytywny argument), a `JobManager` zapisuje go do
+  `job.error_message` → `GET /v1/jobs/{id}` → `error.message`. Ten sam powód trafia do
+  logu `WARNING` (`→ DEAD (last process stderr: ...)`) i do komunikatu 409.
+  Bez ogona tekst błędu jest identyczny jak wcześniej.
+- **Martwy worker widoczny w `/ready` i `/metrics`** (issue #58). Readiness sprawdzał
+  legacy most RPC (`checks.process_pool`) i best-effort `model_reachable`, więc awaria
+  workera sesji była niewidoczna dla monitoringu. Addytywny klucz `checks.dead_workers`
+  (pojawia się tylko przy awarii) z powodem `dead_workers: N session worker(s) are DEAD`
+  oraz gauge `fone_worker_dead` liczony przy scrapie z `JobManager.dead_worker_count()`.
+  `/health` i liveness Dockera bez zmian. Klucz nie zmienia kształtu `checks`
+  (`dict[str, bool | null]`).
 - **Martwy worker nie blokował sesji na zawsze** (`fone/jobs.py`): worker, który
   wyczerpał próby restartu, zostaje w stanie `DEAD` na zawsze — `ensure_ready()`
   zgłasza `WorkerDeadError` i nigdy więcej nie spawnuje procesu. Ponieważ taki

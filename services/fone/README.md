@@ -152,7 +152,7 @@ Oczekiwany status: `Up ... (healthy)`. Healthcheck startuje po ok. 10 s.
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-# {"status":"ok","version":"1.0.2"}
+# {"status":"ok","version":"1.0.3"}
 ```
 
 `/ready` wymaga Bearer, gdy ustawiono `FONE_API_KEYS`:
@@ -166,7 +166,7 @@ curl -s -H "Authorization: Bearer $FONE_API_KEY" \
 Oczekiwane:
 
 ```json
-{"ready":true,"checks":{"db":true,"process_pool":true},"reasons":[],"version":"1.0.2"}
+{"ready":true,"checks":{"db":true,"process_pool":true},"reasons":[],"version":"1.0.3"}
 ```
 
 `checks.model_reachable` pojawia się dopiero, gdy fone ma dowód sukcesu lub
@@ -203,7 +203,9 @@ printf '%s' "$BODY" | jq '{status, result_text, error, events_count}'
 
 Job powinien zakończyć się `succeeded`, a `result_text` zawierać odpowiedź modelu.
 Jeśli dostajesz `failed` z `error.code=upstream_error`, wróć do kroku 3 — provider
-lub model nie są poprawnie skonfigurowane.
+lub model nie są poprawnie skonfigurowane. `error.code=worker_unavailable` to
+inny problem: proces agenta nie wstał — czytaj `error.message` (zawiera przyczynę
+z stderr procesu) i patrz `docs/RUNBOOK.md`, scenariusz 2.
 
 ### 7. Zatrzymanie
 
@@ -573,7 +575,13 @@ Ujednolicony kształt:
 Kody: `validation` (422), `unauthorized` (401), `forbidden` (403),
 `rate_limited` (429), `not_found` (404), `conflict` (409),
 `session_limit` / `queue_full` (409), `timeout` (504), `upstream_error`,
-`internal`.
+`worker_unavailable` (409), `internal`.
+
+`worker_unavailable` (job `failed` lub 409 na sterowaniu sesją) znaczy, że proces
+agenta dla tej sesji nie wstał: crash-loop, uszkodzony plik sesji, brak uprawnień
+do `one-home`. `error.message` zawiera wtedy ogon stderr procesu (zredagowany,
+ostatnia linia = przyczyna), np. `KeyError: 'id'`. To NIE jest awaria providera —
+dla niej jest `upstream_error`, który jako jedyny wpływa na `checks.model_reachable`.
 
 ### Przykład: załącznik i sterowanie turą
 
@@ -776,6 +784,8 @@ w obrazie równa się pinowi `ONE_AGENT_VERSION` (kontekst buildu = korzeń repo
 | `/ready` 503, `checks.db=false` | Uprawnienia i miejsce na wolumenie | Sprawdź `/data`, `df -h`, uprawnienia UID 10001 |
 | `/ready` 503, `checks.process_pool=false` | Legacy most `one` nie wystartował albo brama wersji go zablokowała | Logi (`one version gate`), `one --version` vs `FONE_ONE_VERSION`, katalog `one-home` |
 | Job `failed`, `error.code=upstream_error` | Provider/model, klucz API, osiągalność backendu | Popraw `one-home` (TUI `/login`, `/model`) i logi |
+| Job `failed`, `error.code=worker_unavailable` | Proces agenta nie wstał; `error.message` ma ogon stderr (przyczyna) | Napraw przyczynę (np. plik sesji, uprawnienia `one-home`); następny job tej sesji spawnuje świeżego workera — `docs/RUNBOOK.md` scenariusz 2 |
+| `/ready` 503, `checks.dead_workers=true`→`false` | `fone_worker_dead` z `/metrics`, logi `fone.worker` (`→ DEAD (last process stderr: ...)`) | Awaria workera sesji; podmieniana przy następnym jobie. `model_reachable` przy tym pozostaje nietknięty |
 | Job wisi w `running` | `GET /v1/jobs?status=running`, logi po `job_id` | `POST /v1/jobs/{id}/abort`; sprawdź providera |
 | Worker crash-loop | Logi `fone.worker`, `one --version`, uprawnienia `one-home` | Napraw konfigurację, restart kontenera |
 | 401 | Czy `FONE_API_KEYS` ustawione; nagłówek Bearer | Wyślij poprawny klucz albo wyłącz auth lokalnie |

@@ -40,7 +40,7 @@ Najważniejsze cechy:
 │   ├── RUNBOOK.md            # Awarie i procedury operacyjne
 │   ├── RPC_USAGE.md          # Kontrakt RPC ONE–FONE i brama wersji
 │   ├── MIGRATION_BASELINE.md # Baseline „przed” migracją do monorepo
-│   └── baseline/             # openapi-1.0.2.json (diff weryfikacyjny)
+│   └── baseline/             # openapi-1.0.3.json (diff weryfikacyjny)
 ├── scripts/
 │   ├── docker_smoke.sh       # Smoke obrazu: health/ready + 20 jobów
 │   ├── docker_integration.sh # Izolowane testy integracyjne w Dockerze
@@ -110,7 +110,7 @@ Domyślnie: `127.0.0.1:8080`, dane w `./data`, logi JSON na stdout.
 
 ```bash
 curl -s http://127.0.0.1:8080/health
-# {"status":"ok","version":"1.0.2"}
+# {"status":"ok","version":"1.0.3"}
 
 curl -s http://127.0.0.1:8080/ready
 # {"ready":true,"checks":{"db":true,"process_pool":true},...}
@@ -202,7 +202,7 @@ Błędy mają ujednolicony kształt:
 {"success": false, "error": {"code": "validation", "message": "..."}}
 ```
 
-Kody m.in.: `validation` (422), `unauthorized` (401), `rate_limited` (429), `not_found` (404), `session_limit` / `queue_full` (409), `timeout` (504).
+Kody m.in.: `validation` (422), `unauthorized` (401), `rate_limited` (429), `not_found` (404), `session_limit` / `queue_full` (409), `conflict` / `worker_unavailable` (409), `timeout` (504). `worker_unavailable` = proces agenta sesji nie wstał (ogon stderr z przyczyną w `message`); `upstream_error` = awaria providera/modelu i jedyny kod liczący się do `model_reachable`.
 
 ---
 
@@ -300,8 +300,9 @@ deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzen
 | `address already in use` | `ss -tlnp sport = :8080`; zmień `FONE_PORT` |
 | `/ready` 503, `checks.db=false` | Uprawnienia/pełny wolumen; `docker compose exec fone python -c "import sqlite3; sqlite3.connect('/data/fone.db').execute('select 1')"` |
 | `/ready` 503, `checks.process_pool=false` | Most `one` nie wystartował albo zablokowała go brama wersji; sprawdź logi (`one version gate`) oraz `one --version` vs `FONE_ONE_VERSION` |
+| `/ready` 503, `checks.dead_workers=false` | `fone_worker_dead` i logi `fone.worker` (`→ DEAD (last process stderr: ...)`); awaria workera sesji, podmieniana przy następnym jobie |
 | Job wisi | `GET /v1/jobs?status=running`, logi po `job_id`, `POST /v1/jobs/{id}/abort` |
-| Worker crash-loop | Logi `fone.worker`, `one --version`, katalog `/data/one-home`, restart kontenera |
+| Worker crash-loop | Logi `fone.worker`, `one --version`, katalog `/data/one-home`; `error.message` joba ma przyczynę z stderr procesu |
 | 401 | Ustaw `FONE_API_KEYS`; klucze są czytane per żądanie |
 | 429 | Rate limit; zwiększ `FONE_RATE_LIMIT_*` lub odczekaj okno |
 | 413 | Zmniejsz body albo zwiększ `FONE_MAX_BODY_BYTES` |

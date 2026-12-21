@@ -8,6 +8,6 @@ osobne wersjonowanie) NIE jest tu zapisana — raportuje ją `/metrics`
 from __future__ import annotations
 
 #: Wersja serwisu fone (SemVer). Zmiana wymaga wpisu w `CHANGELOG.md`.
-__version__ = "1.0.2"
+__version__ = "1.0.3"
 
 __all__ = ["__version__"]

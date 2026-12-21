@@ -83,7 +83,7 @@
             "type": "string"
           },
           "version": {
-            "default": "1.0.2",
+            "default": "1.0.3",
             "description": "Wersja bridge.",
             "title": "Version",
             "type": "string"
@@ -466,7 +466,7 @@
             "type": "array"
           },
           "version": {
-            "default": "1.0.2",
+            "default": "1.0.3",
             "description": "Wersja bridge.",
             "title": "Version",
             "type": "string"
@@ -764,7 +764,7 @@
   "info": {
     "description": "FastAPI proxy HTTP \u2194 JSON-lines stdio for `one --mode rpc`",
     "title": "One RPC Bridge",
-    "version": "1.0.2"
+    "version": "1.0.3"
   },
   "openapi": "3.1.0",
   "paths": {

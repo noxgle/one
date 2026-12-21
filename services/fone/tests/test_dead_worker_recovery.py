@@ -30,8 +30,8 @@ from fastapi.testclient import TestClient
 from fone.api_jobs import build_jobs_router
 from fone.api_session_control import build_session_control_router
 from fone.api_sessions import build_sessions_router
-from fone.errors import install_error_handlers
-from fone.jobs import InMemoryJobStore, JobManager
+from fone.errors import CODE_WORKER_UNAVAILABLE, install_error_handlers
+from fone.jobs import InMemoryJobStore, JobManager, _dead_worker_message
 from fone.sessions import SessionRegistry
 from fone.worker import SessionWorker, WorkerDeadError, WorkerState
 
@@ -330,3 +330,129 @@ def test_unknown_session_still_404(tmp_path: Path) -> None:
     with _client(tmp_path) as (client, _manager, _registry, _counter):
         resp = client.post("/v1/sessions/deadbeefdeadbeefdeadbeefdeadbeef/prompts", json={"message": "x"})
         assert resp.status_code == 404
+
+
+# ── Diagnostyka martwego workera: kod błędu i przyczyna (issue #58) ───────
+
+#: Proces, który loguje przyczynę na stderr i pada — czyli crash-loop bez szansy
+#: na ping liveness. Dokładnie ksztalt awarii z issue #58 (`KeyError: 'id'`).
+CRASH_SCRIPT = (
+    "import sys, time\n"
+    "print(\"Traceback (most recent call last):\", file=sys.stderr, flush=True)\n"
+    "print(\"KeyError: 'id'\", file=sys.stderr, flush=True)\n"
+    "time.sleep(0.05)\n"
+    "sys.exit(1)\n"
+)
+
+
+def _crash_script(tmp_path: Path) -> Path:
+    path = tmp_path / "crashing_one.py"
+    path.write_text(CRASH_SCRIPT, encoding="utf-8")
+    return path
+
+
+@contextmanager
+def _crash_client(tmp_path: Path) -> Iterator[tuple[TestClient, JobManager, SessionRegistry]]:
+    """Aplikacja testowa, w której worker sesji realnie wpada w crash-loop."""
+    crash = _crash_script(tmp_path)
+    registry = SessionRegistry(tmp_path)
+    one_home = tmp_path / "one-home"
+
+    def factory(info):
+        return SessionWorker(
+            info.session_id,
+            info.cwd,
+            one_home,
+            resume_session_path=info.session_path,
+            rpc_command=[sys.executable, str(crash)],
+            accept_timeout=0.4,
+            command_timeout=1.0,
+            max_restarts=1,
+            restart_base_delay=0.02,
+            restart_max_delay=0.05,
+        )
+
+    manager = JobManager(
+        registry,
+        InMemoryJobStore(),
+        one_home_dir=one_home,
+        worker_factory=factory,
+    )
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        manager.start()
+        yield
+        await manager.shutdown()
+
+    app = FastAPI(lifespan=lifespan)
+    install_error_handlers(app)
+    app.include_router(build_sessions_router(registry, get_worker=manager.get_worker))
+    app.include_router(build_jobs_router(manager))
+    app.include_router(
+        build_session_control_router(
+            registry,
+            get_worker=manager.get_worker,
+            get_or_create_worker=manager.get_or_create_worker,
+        )
+    )
+
+    with TestClient(app) as client:
+        yield client, manager, registry
+
+
+def test_dead_worker_job_reports_worker_unavailable_with_cause(tmp_path: Path) -> None:
+    """Job po crash-loopie: `worker_unavailable` + prawdziwa przyczyna w komunikacie.
+
+    Wcześnie: `upstream_error` + `Worker dead after N attempts` — przyczyna tylko
+    w logu `DEBUG`. Teraz operator widzi `KeyError: 'id'` w API (issue #58).
+    """
+    with _crash_client(tmp_path) as (client, manager, _registry):
+        session_id = client.post("/v1/sessions", json={"name": "crash"}).json()["session_id"]
+
+        job_id = client.post(
+            f"/v1/sessions/{session_id}/prompts",
+            json={"message": "cokolwiek"},
+        ).json()["job_id"]
+        data = _wait(client, job_id)
+
+        assert data["status"] == "failed", data
+        assert data["error"]["code"] == CODE_WORKER_UNAVAILABLE, data
+        message = data["error"]["message"]
+        assert "Worker dead after" in message, message
+        assert "KeyError: 'id'" in message, message
+
+        # Awaria agenta nie udaje awarii providera.
+        assert manager.model_health()["reachable"] is None
+
+        # Sterowanie sesją na martwym workerze: ten sam kod, nie generyczny 409.
+        steer = client.post(f"/v1/sessions/{session_id}/steer", json={"message": "x"})
+        assert steer.status_code == 409, steer.json()
+        assert steer.json()["error"]["code"] == CODE_WORKER_UNAVAILABLE, steer.json()
+
+
+def test_worker_dead_error_carries_the_process_cause(tmp_path: Path) -> None:
+    """`WorkerDeadError` niesie przyczynę zgonu: exit code, ogon stderr, primary_cause."""
+    crash = _crash_script(tmp_path)
+    registry = SessionRegistry(tmp_path)
+    info = registry.create("przyczyna")
+    worker = SessionWorker(
+        info.session_id,
+        info.cwd,
+        tmp_path / "one-home",
+        rpc_command=[sys.executable, str(crash)],
+        accept_timeout=0.4,
+        command_timeout=1.0,
+        max_restarts=1,
+        restart_base_delay=0.02,
+        restart_max_delay=0.05,
+    )
+
+    with pytest.raises(WorkerDeadError) as exc_info:
+        asyncio.run(worker.ensure_ready(timeout=10.0))
+
+    error = exc_info.value
+    assert error.cause is not None, "worker nie zapisał powodu zgonu procesu"
+    assert error.stderr_tail(), error
+    assert error.primary_cause() == "KeyError: 'id'", list(error.stderr_tail())
+    assert "KeyError: 'id'" in str(_dead_worker_message(error)), str(error)

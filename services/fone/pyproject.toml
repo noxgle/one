@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fone"
-version = "1.0.2"
+version = "1.0.3"
 description = "HTTP/SSE service in front of `one --mode rpc` (FastAPI + SQLite + per-session worker subprocess)"
 readme = "README.md"
 license = "MIT"

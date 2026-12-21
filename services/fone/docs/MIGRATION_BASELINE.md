@@ -68,6 +68,15 @@ one --mode rpc` / wersja `1.0.2`; 25 schematów. Zapis specyfikacji:
 > `StatusResponse` (T043) oraz rozszerzony opis `GET /status` — obie
 > udokumentowane w allow-listcie tego testu. Zmiana kontraktu wymagająca usunięcia
 > lub zmiany pola musi najpierw trafić do allow-listy z numerem tasku i decyzją.
+>
+> **Re-freeze 1.0.3 (2026-12-20, issue #58):** baseline zamrożony ponownie jako
+> `docs/baseline/openapi-1.0.3.json` (`BASELINE_VERSION` w tym samym teście).
+> Diff względem `openapi-1.0.2.json` to wyłącznie pola wersji (`info.version`,
+> defaulty `version` w `HealthResponse`/`ReadyResponse`, teraz single-source z
+> `fone/__init__.py`) oraz delty z allow-listy: `protocol`/`ProtocolStatus` (T043)
+> i opis `checks` w `ReadyResponse` (addytywny klucz `checks.dead_workers`).
+> Kształt kontraktu, kody odpowiedzi i zestaw pól — identyczne. To pierwszy
+> re-freeze: reguła „nazwa pliku = wersja w jego contents” pozostaje spełniona.
 
 | Metoda | Ścieżka | Kody | Deprecated |
 |---|---|---|---|

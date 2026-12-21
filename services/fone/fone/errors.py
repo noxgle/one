@@ -21,6 +21,10 @@ CODE_RATE_LIMITED = "rate_limited"
 CODE_VALIDATION = "validation"
 CODE_TIMEOUT = "timeout"
 CODE_UPSTREAM_ERROR = "upstream_error"
+#: Worker sesji nie wstał (crash-loop, uszkodzony plik sesji, brak procesu).
+#: Adytywny kod: oddziela „agent nie ruszył” od awarii providera/modelu, którą
+#: raportuje `upstream_error` i którą liczy `/ready` (`model_reachable`).
+CODE_WORKER_UNAVAILABLE = "worker_unavailable"
 CODE_INTERNAL = "internal"
 
 _STATUS_TO_CODE: dict[int, str] = {
