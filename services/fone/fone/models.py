@@ -7,6 +7,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from . import __version__
 from .config import DEFAULT_MAX_MESSAGE_BYTES
 
 #: Maksymalna długość treści promptu (32 KB znaków) — wspólna dla API v1 i legacy.
@@ -239,7 +240,7 @@ class QuestionRequest(BaseModel):
 class HealthResponse(BaseModel):
     """Odpowiedź z endpointu /health (liveness)."""
     status: str = Field(default="ok", description="Stan procesu HTTP: ok.")
-    version: str = Field(default="1.0.2", description="Wersja bridge.")
+    version: str = Field(default=__version__, description="Wersja bridge.")
 
 
 class ReadyResponse(BaseModel):
@@ -247,12 +248,15 @@ class ReadyResponse(BaseModel):
     ready: bool = Field(..., description="Czy usługa gotowa przyjmować ruch.")
     checks: dict[str, bool | None] = Field(
         default_factory=dict,
-        description="Wyniki checków: db, process_pool, model_reachable.",
+        description=(
+            "Wyniki checków: db, process_pool, model_reachable. Klucz `dead_workers` "
+            "pojawia się tylko przy awarii workera sesji (addytywne, issue #58)."
+        ),
     )
     reasons: list[str] = Field(
         default_factory=list, description="Czytelne powody degradacji."
     )
-    version: str = Field(default="1.0.2", description="Wersja bridge.")
+    version: str = Field(default=__version__, description="Wersja bridge.")
 
 
 # ── Session API v1 models ────────────────────────────────────────────────

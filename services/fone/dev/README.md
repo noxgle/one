@@ -131,7 +131,7 @@ potem odpowiedź agenta lub błąd.
 ### Co widać przy typowej rozmowie
 
 ```
-SYSTEM  FONE 1.0.2 · sesji w rejestrze: 1
+SYSTEM  FONE 1.0.3 · sesji w rejestrze: 1
 TY      odpowiedz jednym slowem: ok
 STATUS  status: running · events: 0 → succeeded
 AGENT   ok
@@ -152,12 +152,13 @@ joba (patrz „Model workera”).
 | `Fetch do … nieudany: NetworkError … (CORS?)` | brak `FONE_CORS_ORIGINS` dla originu strony albo inny port |
 | `422 validation: … JSON decode error` | żądanie bez `Content-Type: application/json` lub ciało niebędące JSON-em (FONE parsuje ciało tylko dla JSON-owego Content-Type) |
 | `409 conflict` przy `steer`/`follow-up`/`abort` | brak żywego workera sesji — worker startuje przy pierwszym `Wyślij` (lub przy historii, gdy sesja ma zapisany `session_path`) |
+| `409 worker_unavailable` przy `steer`/`follow-up`/`abort` | worker tej sesji jest w stanie `DEAD` (wyczerpane próby restartu); komunikat błędu ma ogon stderr procesu, czyli prawdziwą przyczynę |
 | `429` | rate limit — `FONE_RATE_LIMIT_*=0` lokalnie |
 | `413` | `FONE_MAX_MESSAGE_BYTES` (domyślnie 32768) |
 | worker nie startuje | `one` na `$PATH`, `ONE_CODING_AGENT_DIR`, brama `FONE_ONE_VERSION` |
-| job `failed` / `upstream_error`, komunikat `Worker dead after 5 attempts` | worker tej sesji wyczerpał próby restartu nadzorcy (`SessionWorker.max_restarts`, domyślnie 5, bez klucza env) i pozostaje w stanie `DEAD`. Zatrzymaj instancję `run_local.sh` i uruchom ją ponownie (albo `DELETE /v1/sessions/{id}` i `Nowa sesja`). Jeśli sesja wraca do tego błędu zaraz po starcie, winny jest jej plik JSONL — patrz dwa następne wiersze |
+| job `failed` / `worker_unavailable`, komunikat `Worker dead after N attempts (last process stderr: ...)` | worker tej sesji wyczerpał próby restartu nadzorcy (`SessionWorker.max_restarts`, domyślnie 5, bez klucza env). Restart instancji **nie jest potrzebny**: następny `Wyślij` na tej sesji podmienia martwego workera na świeży proces. Trzeba naprawić przyczynę z `error.message` (zwykle plik JSONL sesji — dwa następne wiersze). Jeśli przyczyna nie znika, worker znowu padnie po `max_restarts` |
 | odpowiedź agenta `Provider/model unavailable: llama.cpp/local` | sesję obsłużył wcześniej **fake** `one` (`FONE_FAKE_ONE=1`), który dopisał wiersze `assistant` z modelem `local`. Prawdziwy `one` przy wznowieniu odtwarza model z historii, a `local` nie istnieje u providera. Rozwiązanie: `Nowa sesja`, albo usunięcie z pliku sesji wierszy `type=message` o `role=assistant` z `"model": "local"` (z kopią zapasową) i restart instancji FONE, żeby worker spawnował się od nowa |
-| `KeyError: 'id'` w logu workera, worker umiera przy starcie | plik sesji ma nagłówek `version: 4` i dopisane wiersze bez `id`/`type`/`timestamp` (np. dopisane przez fake `one`). `SessionManager` ONE wymaga `id` przy indeksowaniu wierszy — patrz github.com/noxgle/one/issues/58. Naprawa: usuń wiersze bez `id`, zostawiając pierwszy wiersz nagłówka (z kopią zapasową), albo `Nowa sesja` |
+| `KeyError: 'id'` w `error.message` / logu workera, worker umiera przy starcie | plik sesji ma nagłówek `version: 4` i dopisane wiersze bez `id`/`type`/`timestamp` (np. dopisane przez fake `one`, który celowo pisze uproszczony format: `persist({"role": …, "message": …})` w `tests/fake_one.py` — bez nagłówka sesji i bez pól ONE). Loader ONE ≥ 0.1.179 naprawia takie wiersze przy odczycie (github.com/noxgle/one/issues/58). Naprawa ręczna: usuń wiersze bez `id`, zostawiając pierwszy wiersz nagłówka (z kopią zapasową), albo `Nowa sesja` |
 
 Testy automatyczne FONE (`scripts/test.sh fone`, `scripts/test.sh fone-rpc`) nie
 używają tego pliku i nie wymagają przeglądarki.

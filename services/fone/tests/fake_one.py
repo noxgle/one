@@ -251,7 +251,16 @@ def main() -> None:
             pass
 
     def persist(msg: dict) -> None:
-        """Append a message to the session JSONL file and in-memory list."""
+        """Append a message to the session JSONL file and in-memory list.
+
+        Uwaga o formacie: fake dopisuje uproszczony wiersz
+        ``{"role": …, "message": …}`` — bez nagłówka sesji i bez pól ONE
+        (`id`/`type`/`timestamp`/`parentId`). To celowy minimalizm testowy, ale
+        dokładnie ten kształt wytwarza pliki, które loader ONE kiedyś odrzucał
+        (`KeyError: 'id'`, github.com/noxgle/one/issues/58); loader ≥ 0.1.179 je
+        naprawia przy odczycie. Nie rozszerzaj tego formatu bez jednoczesnej
+        aktualizacji dosłownych asercji w `tests/test_eviction_resume.py`.
+        """
         resolved_path.parent.mkdir(parents=True, exist_ok=True)
         with open(resolved_path, "a", encoding="utf-8") as f:
             f.write(json.dumps(msg, ensure_ascii=False) + "\n")

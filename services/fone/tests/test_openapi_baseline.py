@@ -1,7 +1,11 @@
-"""Kontrakt: OpenAPI aplikacji względem zamrożonego baseline 1.0.2 (T004/T060, T063).
+"""Kontrakt: OpenAPI aplikacji względem zamrożonego baseline 1.0.3 (T004/T060, T063).
 
-Baseline `docs/baseline/openapi-1.0.2.json` to zapis publicznych kontraktów FONE
-przed migracją do monorepo. Test pilnuje, że żadna zmiana w `fone/` nie usunęła
+Baseline `docs/baseline/openapi-1.0.3.json` to zapis publicznych kontraktów FONE
+przed migracją do monorepo, zamrożony ponownie w 1.0.3 (issue #58: diagnostyka
+martwego workera — `worker_unavailable`). Struktura kontraktu jest identyczna z
+baseline 1.0.2: re-freeze zmieniło wyłącznie pola wersji (`info.version` oraz
+defaulty `version` w `HealthResponse`/`ReadyResponse`, które są teraz single-
+-source z `fone/__init__.py`). Test pilnuje, że żadna zmiana w `fone/` nie usunęła
 ścieżki, metody, kodu odpowiedzi ani pola istniejącego schematu. Różnice są
 dopuszczalne wyłącznie jako addytywne i wyłącznie wymienione w allow-listcie
 poniżej — każda nowa delta wymaga świadomej decyzji i wpisania jej tu (razem z
@@ -29,13 +33,18 @@ import pytest
 
 import fone.main as main_module
 
-BASELINE_PATH = Path(__file__).resolve().parent.parent / "docs" / "baseline" / "openapi-1.0.2.json"
+#: Wersja, dla której zamrożono obecny baseline kontraktu (re-freeze 1.0.3).
+BASELINE_VERSION = "1.0.3"
+
+BASELINE_PATH = (
+    Path(__file__).resolve().parent.parent / "docs" / "baseline" / f"openapi-{BASELINE_VERSION}.json"
+)
 
 #: Ścieżki, które NIE są kontraktowe i dlatego są pomijane w diffie drzewa:
 #: to wersja FONE, pilnowana osobno (T051: `fone/__init__.py`, `/health`, `/metrics`).
 _VERSION_ONLY_PATHS: frozenset[str] = frozenset({"info.version"})
 
-#: Ścieżki (w drzewie OpenAPI) dozwolone jako **dodane** po baseline 1.0.2.
+#: Ścieżki (w drzewie OpenAPI) dozwolone jako **dodane** po baseline 1.0.3.
 #: Każdy wpis ma uzasadnienie i task; test FAILuje, gdy delta pojawia się poza listą.
 ADDED_ALLOWED: dict[str, str] = {
     # T043: addytywne pole handshake protokołu RPC w legacy `/status`.
@@ -51,6 +60,12 @@ ADDED_ALLOWED: dict[str, str] = {
 CHANGED_ALLOWED: dict[str, str] = {
     # T043: opis `/status` informuje o nowym polu; treść bazowa jest identyczna.
     "paths./status.get.description": "T043 (rozszerzony opis pola protocol)",
+    # Issue #58: opis `checks` w `/ready` informuje o addytywnym kluczu
+    # `dead_workers`. Kształt pola (`dict[str, bool | null]`) i kody odpowiedzi
+    # są niezmienione.
+    "components.schemas.ReadyResponse.properties.checks.description": (
+        "issue #58 (addytywny klucz checks.dead_workers w opisie)"
+    ),
 }
 
 
@@ -114,10 +129,10 @@ def _covered_by_allow_list(path: str, allowed: dict[str, str]) -> bool:
 
 
 def test_openapi_baseline_file_is_loadable_and_matches_public_version() -> None:
-    """Baseline jest czytelny, a `info.version` aplikacji nie dryfuje od 1.0.2."""
+    """Baseline jest czytelny, a `info.version` aplikacji nie dryfuje od baseline'u."""
     baseline, current = _baseline(), _current()
     assert baseline["openapi"] == current["openapi"], "wersja OpenAPI (nagłówek) zmieniła się"
-    assert current["info"]["version"] == baseline["info"]["version"] == "1.0.2", (
+    assert current["info"]["version"] == baseline["info"]["version"] == BASELINE_VERSION, (
         "info.version aplikacji musi równać się wersji baseline'u "
         "(a wersja pakietu jest pilnowana w tests/test_versioning.py)"
     )

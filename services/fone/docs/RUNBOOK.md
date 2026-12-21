@@ -112,11 +112,18 @@ z etykietą `abort`; restart kontenera jest obejściem, nie rozwiązaniem.
 
 ### Objawy
 
-- Joby kończą się `failed` / `upstream_error` / `interrupted` krótko po starcie.
-- W logach powtarzają się restarty workera sesji.
-- `fone_worker_restarts_total` rośnie.
-- `/health` może nadal zwracać 200, a `/ready` 200 — readiness sprawdza legacy
-  most RPC, **nie** workery sesji. Nie polegaj tylko na `/ready`.
+- Joby kończą się `failed` z `error.code=worker_unavailable` (kiedyś: ten sam
+  stan meldowany jako `upstream_error`) albo `interrupted` krótko po starcie.
+- `error.message` joba ma ogon stderr procesu agenta — ostatnia linia to realna
+  przyczyna, np. `KeyError: 'id'` (uszkodzony plik sesji) albo `Permission denied`.
+- W logach powtarzają się restarty workera sesji, a komunikat `→ DEAD` ma dopisek
+  `(last process stderr: ...)`.
+- `fone_worker_restarts_total` rośnie; `fone_worker_dead` > 0.
+- `/health` nadal 200 (liveness nie zna workerów sesji). `/ready` zwraca 503 z
+  `checks.dead_workers: false` i powodem `dead_workers: N session worker(s) are DEAD`.
+  `checks.model_reachable` przy tej awarii **nie** się pojawia — to nie jest usterka
+  providera. Uwaga: `checks.process_pool` nadal mówi o legacy moście, nie o pulpie
+  workerów sesji.
 
 ### Diagnoza
 
@@ -125,20 +132,23 @@ z etykietą `abort`; restart kontenera jest obejściem, nie rozwiązaniem.
 docker compose ps
 docker inspect --format 'status={{.State.Status}} restarts={{.RestartCount}}' fone
 
-# 2) Logi workerów i błędów.
-docker compose logs --tail=300 fone | grep -Ei 'fone\.worker|restart|traceback|upstream|error'
+# 2) Przyczyna z API — bez czytania logów (job zakończony).
+curl -s -H "$AUTH" "$BASE/v1/jobs/$JOB" | jq '{status, error}'
 
-# 3) Metryki restartów.
-curl -s -H "$AUTH" "$BASE/metrics" | grep fone_worker_restarts_total
+# 3) Logi workerów i błędów (INFO wystarczy — DEAD ma przyczynę w komunikacie).
+docker compose logs --tail=300 fone | grep -Ei 'fone\.worker|restart|DEAD|traceback|upstream|error'
 
-# 4) Wersja i dostępność one w kontenerze.
+# 4) Metryki restartów i martwych workerów.
+curl -s -H "$AUTH" "$BASE/metrics" | grep -E 'fone_worker_restarts_total|fone_worker_dead'
+
+# 5) Wersja i dostępność one w kontenerze.
 docker compose exec fone one --version
 docker compose exec fone sh -c 'command -v one; python -c "import one, sys; print(one.__file__)"'
 
-# 5) Uprawnienia i miejsce.
+# 6) Uprawnienia i miejsce.
 docker compose exec fone sh -c 'id; ls -ld /data /data/one-home /data/workspaces; df -h /data'
 
-# 6) Konfiguracja one-home.
+# 7) Konfiguracja one-home i plik sesji tej sesji.
 docker compose exec fone sh -c 'ls -la /data/one-home; test -r /data/one-home && echo readable'
 ```
 
@@ -150,6 +160,7 @@ Typowe przyczyny:
 | Brak miejsca | `No space left on device` | Scenariusz 3 |
 | Złe uprawnienia `/data` | `Permission denied` | `chown -R 10001:10001 /data` |
 | Uszkodzony `one-home` | błąd JSON/parsowania konfiguracji | Backup + odtworzenie `one-home` |
+| Uszkodzony plik sesji | `KeyError: 'id'`, `TypeError: string indices` w `error.message` | Backup wolumenu i naprawa/usunięcie pliku JSONL sesji; sesja wraca przy następnym jobie |
 | Zły obraz / pin `one-agent` | `ImportError`, `one: not found` | Rollback obrazu (Dodatek B) |
 | Model niedostępny | timeouty, `upstream_error` | Sprawdź sieć/providera; nie restartuj w pętli |
 
@@ -168,6 +179,11 @@ docker compose restart fone
 # 4) Jeśli obraz jest uszkodzony — rollback.
 FONE_IMAGE_TAG=<poprzedni-tag> docker compose up -d
 ```
+
+Worker w stanie `DEAD` nie wymaga restartu usługi: następny job tej sesji podmienia
+go na świeży proces (z `--session <plik sesji>`). Wystarczy naprawić przyczynę
+podaną w `error.message`. Restart kontenera jest potrzebny tylko wtedy, gdy awaria
+dotyczy konfiguracji startowej lub obrazu.
 
 Po każdej zmianie sprawdź:
 

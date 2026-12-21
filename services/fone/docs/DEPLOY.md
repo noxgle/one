@@ -45,7 +45,7 @@ curl -sf -H "Authorization: Bearer $FONE_API_KEY" http://127.0.0.1:8080/ready
 Oczekiwane:
 
 - `docker compose ps` → `STATUS: Up ... (healthy)`,
-- `/health` → `{"status":"ok","version":"1.0.2"}`,
+- `/health` → `{"status":"ok","version":"1.0.3"}`,
 - `/ready` → `{"ready":true,"checks":{"db":true,"process_pool":true},...}`.
 
 Pierwszy prompt:
@@ -68,7 +68,9 @@ curl -s "$BASE/v1/jobs/$JOB" -H "$AUTH" | jq .
 
 Job przechodzi `queued → running → succeeded`. Jeśli provider modelu nie jest
 skonfigurowany, job zakończy się `failed`/`upstream_error` — sprawdź logi
-(`docker compose logs -f fone`) i konfigurację `one-home`.
+(`docker compose logs -f fone`) i konfigurację `one-home`. Jeśli job zakończy się
+`failed`/`worker_unavailable`, winny jest proces agenta tej sesji, nie provider:
+`error.message` zawiera przyczynę z jego stderr (`docs/RUNBOOK.md`, scenariusz 2).
 
 Zatrzymanie bez utraty danych:
 
@@ -503,7 +505,9 @@ lub monitoringu.
 Sugerowane alerty:
 
 - `fone_worker_restarts_total` — gwałtowny wzrost,
-- `/ready` = 503 przez > 2 min,
+- `fone_worker_dead` > 0 (martwi workerzy sesji; podmieniani przy następnym jobie),
+- `/ready` = 503 przez > 2 min (powody w `reasons`: `db`, `process_pool`,
+  `model_reachable`, `dead_workers`),
 - `sum(fone_queue_depth)` rośnie przez > 10 min,
 - p99 `fone_job_duration_seconds` zbliża się do `FONE_JOB_WALLCLOCK_MAX`,
 - `http_requests_total{code=~"5xx"}` rośnie.
