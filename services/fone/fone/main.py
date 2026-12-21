@@ -120,6 +120,20 @@ def _dynamic_metrics() -> list[str]:
         session_counts = {}
     for state, count in sorted(session_counts.items()):
         lines.append(f'fone_sessions{{state="{state}"}} {count}')
+
+    # Workerzy sesji w stanie DEAD (issue #58): awaria do zobaczenia, podmieniana
+    # przy następnym jobie tej sesji. Liczone przy scrapie — bez RPC.
+    try:
+        dead_workers = job_manager.dead_worker_count()
+    except Exception:
+        dead_workers = 0
+    lines.extend(
+        [
+            "# HELP fone_worker_dead Liczba workerów sesji w stanie DEAD.",
+            "# TYPE fone_worker_dead gauge",
+        ]
+    )
+    lines.append(f"fone_worker_dead {dead_workers}")
     return lines
 
 
@@ -254,6 +268,17 @@ async def ready():
         checks["model_reachable"] = bool(model["reachable"])
         if not model["reachable"]:
             reasons.append("model_reachable: last upstream job failed")
+
+    # Martwi workerzy sesji (issue #58): zgłaszani osobno, bo `process_pool` mówi o
+    # legacy moście, a `model_reachable` wyłącznie o providerze/modelu. Klucz
+    # pojawia się tylko przy awarii — addytywne dla istniejących klientów.
+    dead_workers = job_manager.dead_worker_count()
+    if dead_workers:
+        checks["dead_workers"] = False
+        reasons.append(
+            f"dead_workers: {dead_workers} session worker(s) are DEAD "
+            "(replaced on the next job of that session)"
+        )
 
     is_ready = all(checks.values())
     payload = ReadyResponse(ready=is_ready, checks=checks, reasons=reasons)

@@ -147,6 +147,8 @@ def test_successful_job_increments_jobs_metric_and_scrape_parses(
     assert "fone_sessions" in text
     assert "fone_worker_restarts_total" in text
     assert "fone_recovered_jobs_total" in text
+    # Workerzy sesji w stanie DEAD (issue #58) — gauge liczone przy scrapie.
+    assert samples["fone_worker_dead"] == 0
 
 
 def test_worker_restart_increments_metric(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Protocol
 
+from .errors import CODE_WORKER_UNAVAILABLE
 from .logging_conf import log_context
 from .metrics import job_duration_seconds, jobs_total
 from .redact import redact_exception
@@ -27,6 +28,19 @@ from .worker import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _dead_worker_message(exc: WorkerDeadError) -> str:
+    """Komunikat błędu martwego workera z realną przyczyną zgonu procesu.
+
+    `Worker dead after N attempts` mówi tylko o liczbie prób. Ogon stderr procesu
+    (zredagowany i obcięty przez most) podaje powód, którego operator inaczej
+    znajdzie wyłącznie w logu `DEBUG` (issue #58). Bez ogona tekst jest identyczny
+    jak wcześniej.
+    """
+    message = str(exc)
+    cause = exc.primary_cause()
+    return f"{message} (last process stderr: {cause})" if cause else message
 
 
 class JobStatus(str, Enum):
@@ -364,6 +378,17 @@ class JobManager:
             if queue.qsize() > 0
         }
 
+    def dead_worker_count(self) -> int:
+        """Liczba workerów sesji pozostających w pulpie w stanie ``DEAD``.
+
+        Martwy wpis jest podmieniany przy następnym jobie tej sesji, więc liczba
+        mówi o awarii do zobaczenia przez operatora, a nie o trwałym zepsuciu
+        sesji. Bez RPC i bez blokowania — dla ``/ready`` i ``/metrics``.
+        """
+        return sum(
+            1 for worker in self._workers.values() if worker.state is WorkerState.DEAD
+        )
+
     def model_health(self) -> dict[str, Any]:
         """Best-effort status modelu na podstawie ostatnich jobów.
 
@@ -389,11 +414,20 @@ class JobManager:
         }
 
     def _record_model_outcome(self, job: Job) -> None:
-        """Zapamiętaj wynik joba na potrzeby ``model_health()``."""
+        """Zapamiętaj wynik joba na potrzeby ``model_health()``.
+
+        Tylko `upstream_error` jest usterką modelu. `worker_unavailable` opisuje
+        agenta, który nie wstał (crash-loop, uszkodzony plik sesji) — liczenie go
+        jako awarii providera każe `/ready` meldować `model_reachable: false`, gdy
+        model nie ma z tym nic wspólnego (issue #58).
+        """
         now = self._time()
         if job.status in (JobStatus.SUCCEEDED, JobStatus.AWAITING_INPUT):
             self._last_model_success_at = now
-        elif job.status == JobStatus.FAILED and job.error_code == "upstream_error":
+        elif (
+            job.status == JobStatus.FAILED
+            and job.error_code == "upstream_error"
+        ):
             self._last_model_failure_at = now
 
     def get_or_create_worker(self, session_id: str) -> SessionWorker:
@@ -479,7 +513,7 @@ class JobManager:
         Worker, który wyczerpał próby restartu, zostaje w stanie ``DEAD`` na
         zawsze: ``ensure_ready()`` zgłasza ``WorkerDeadError`` i nigdy więcej
         nie spawnuje procesu. Jeśli taki obiekt pozostaje w mapie workerów,
-        każdy następny job tej sesji kończy się ``upstream_error``
+        każdy następny job tej sesji kończy się ``worker_unavailable``
         (``Worker dead after N attempts``) aż do restartu procesu FONE, więc
         sesja jest bezpowrotnie martwa nawet po naprawieniu jej pliku JSONL.
 
@@ -658,7 +692,8 @@ class JobManager:
             except JobInterruptedError as exc:
                 job.status, job.error_code, job.error_message = JobStatus.INTERRUPTED, "interrupted", str(exc)
             except WorkerDeadError as exc:
-                job.status, job.error_code, job.error_message = JobStatus.FAILED, "upstream_error", str(exc)
+                job.status, job.error_code = JobStatus.FAILED, CODE_WORKER_UNAVAILABLE
+                job.error_message = _dead_worker_message(exc)
             except TimeoutError as exc:
                 job.status, job.error_code, job.error_message = JobStatus.TIMEOUT, "timeout", str(exc)
             except Exception as exc:

@@ -28,6 +28,7 @@ from .errors import (
     CODE_TIMEOUT,
     CODE_UPSTREAM_ERROR,
     CODE_VALIDATION,
+    CODE_WORKER_UNAVAILABLE,
     ApiError,
 )
 from .models import (
@@ -50,9 +51,23 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+def _worker_unavailable_message(exc: Exception) -> str:
+    """Komunikat 409 z przyczyną zgonu procesu, gdy worker jest DEAD.
+
+    Status pozostaje 409; kod i treść mówią jednak, że agent nie wstał, a nie że
+    sesja jest zapchana (issue #58).
+    """
+    getter = getattr(exc, "primary_cause", None)
+    cause = getter() if callable(getter) else None
+    message = str(exc)
+    return f"{message} (last process stderr: {cause})" if isinstance(cause, str) and cause else message
+
+
 def _map_worker_error(exc: Exception) -> ApiError:
     """Przetłumacz znany wyjątek workera na błąd domenowy API."""
-    if isinstance(exc, (WorkerNotRunningError, WorkerDeadError)):
+    if isinstance(exc, WorkerDeadError):
+        return ApiError(409, CODE_WORKER_UNAVAILABLE, _worker_unavailable_message(exc))
+    if isinstance(exc, WorkerNotRunningError):
         return ApiError(409, CODE_CONFLICT, str(exc))
     if isinstance(exc, TimeoutError):
         return ApiError(504, CODE_TIMEOUT, str(exc))
