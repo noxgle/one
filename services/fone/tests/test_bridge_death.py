@@ -7,7 +7,12 @@ import sys
 import pytest
 
 from fone.models import RpcCommand
-from fone.rpc_bridge import OneRPCBridge, ProcessDiedError
+from fone.rpc_bridge import (
+    STDERR_TAIL_CHARS,
+    STDERR_TAIL_LINES,
+    OneRPCBridge,
+    ProcessDiedError,
+)
 
 # ── Helper inline scripts ──
 
@@ -162,3 +167,92 @@ def test_log_tag_in_logs(caplog: pytest.LogCaptureFixture) -> None:
     # Przynajmniej jeden rekord logu powinien zawierać ses42
     found = any("ses42" in record.message for record in caplog.records)
     assert found is True, f"Brak 'ses42' w logach: {[r.message for r in caplog.records]}"
+
+
+# ── stderr tail / death cause (issue #58) ──
+
+
+def _stderr_then_exit(message: str, code: int) -> str:
+    """Proces, który loguje powód na stderr i exituje — bez odpowiedzi na stdin."""
+    return (
+        "import sys, time\n"
+        f"print({message!r}, file=sys.stderr, flush=True)\n"
+        "time.sleep(0.05)\n"
+        f"sys.exit({code})"
+    )
+
+
+async def _wait_for_death(bridge: OneRPCBridge) -> None:
+    """Czekaj w tej samej pętli na śmierć procesu i na domknięcie czytnika stderr."""
+    await asyncio.wait_for(bridge.exit_event.wait(), timeout=5.0)
+    if bridge._stderr_task is not None:
+        await asyncio.wait_for(bridge._stderr_task, timeout=5.0)
+
+
+def test_stderr_tail_and_death_error_carry_the_process_cause() -> None:
+    """stderr procesu trafia do ogona mosta i do `ProcessDiedError.primary_cause()`."""
+    bridge = OneRPCBridge(
+        command_timeout=0.5,
+        rpc_command=[sys.executable, "-c", _stderr_then_exit("KeyError: 'id'", 1)],
+    )
+
+    async def run() -> None:
+        await bridge.start()
+        await _wait_for_death(bridge)
+
+    asyncio.run(run())
+
+    assert list(bridge.stderr_tail) == ["KeyError: 'id'"], list(bridge.stderr_tail)
+    assert bridge.death_error is not None
+    assert bridge.death_error.exit_code == 1
+    assert bridge.death_error.primary_cause() == "KeyError: 'id'"
+
+
+def test_pending_futures_get_the_death_error_with_stderr_tail() -> None:
+    """Future czekające na odpowiedź dostają `ProcessDiedError` z ogonem stderr."""
+    bridge = OneRPCBridge(
+        command_timeout=2.0,
+        accept_timeout=2.0,
+        rpc_command=[sys.executable, "-c", _stderr_then_exit("boom in one", 4)],
+    )
+
+    async def run() -> None:
+        await bridge.start()
+        with pytest.raises(ProcessDiedError) as exc_info:
+            await bridge.send_command(RpcCommand(id="c-tail", type="get_state"))
+        # Czytnik stderr pracuje równolegle: ogon jest widokiem bufora mosta.
+        for _ in range(200):
+            if exc_info.value.primary_cause():
+                break
+            await asyncio.sleep(0.01)
+        assert exc_info.value.primary_cause() == "boom in one", list(exc_info.value.stderr_tail)
+        assert exc_info.value is bridge.death_error
+
+    asyncio.run(run())
+
+
+def test_stderr_tail_is_redacted_capped_and_bounded() -> None:
+    """Ogon jest zredagowany, obcięty do limitu znaków i do limitu linii."""
+    many = "\n".join(["api_key=supersecretvalue12345", "line-a", "line-b"])
+    long_line = "x" * 900
+    bridge = OneRPCBridge(
+        command_timeout=0.5,
+        rpc_command=[sys.executable, "-c", _stderr_then_exit(f"{many}\n{long_line}", 3)],
+    )
+
+    async def run() -> None:
+        await bridge.start()
+        await asyncio.wait_for(bridge.exit_event.wait(), timeout=5.0)
+        if bridge._stderr_task is not None:
+            await asyncio.wait_for(bridge._stderr_task, timeout=5.0)
+
+    asyncio.run(run())
+
+    tail = list(bridge.stderr_tail)
+    assert tail, "most nie zapisał żadnej linii stderr"
+    assert all(len(line) <= STDERR_TAIL_CHARS for line in tail), [len(x) for x in tail]
+    assert "supersecretvalue12345" not in "\n".join(tail), tail
+    assert any("[REDACTED]" in line for line in tail), tail
+    assert len(tail) <= STDERR_TAIL_LINES, len(tail)
+    assert bridge.death_error is not None
+    assert bridge.death_error.primary_cause(), tail

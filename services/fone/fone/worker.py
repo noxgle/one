@@ -79,14 +79,46 @@ class WorkerDeadError(Exception):
     Atrybuty:
         session_id: ID sesji, dla której worker stał się martwy.
         attempts: Liczba podjętych prób restartu.
+        cause: Ostatni uchwycony powód śmierci procesu (zwykle ``ProcessDiedError``)
+            albo ``None``, gdy nadzorca nie zdążył go zapisać.
     """
 
-    def __init__(self, session_id: str, attempts: int) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        attempts: int,
+        cause: Exception | None = None,
+    ) -> None:
         self.session_id = session_id
         self.attempts = attempts
+        self.cause = cause
         super().__init__(
             f"Worker dead after {attempts} attempts: session={session_id}"
         )
+
+    def stderr_tail(self) -> list[str]:
+        """Ostatnie zredagowane linie stderr procesu (pusta lista, gdy brak).
+
+        Most może nie żyć (nadzorca zastąpił go ``None``), więc powód jest
+        przekazywany wyjątkiem, a nie referencją do bridge'a. Ogon ma szeroki
+        typ (most podaje własny `deque`), więc zwracana jest kopia listy.
+        """
+        tail = getattr(self.cause, "stderr_tail", None)
+        if isinstance(tail, str) or not isinstance(tail, Sequence):
+            return []
+        return [str(line) for line in tail]
+
+    def primary_cause(self) -> str | None:
+        """Najnowsza linia stderr z przyczyny zgonu procesu albo ``None``.
+
+        Bez tej diagnostyki komunikat mówi wyłącznie o liczbie prób restartu, a
+        nie o tym, dlaczego proces nie wstał (issue #58).
+        """
+        getter = getattr(self.cause, "primary_cause", None)
+        if callable(getter):
+            value = getter()
+            return value if isinstance(value, str) else None
+        return None
 
 
 class WorkerNotRunningError(Exception):
@@ -177,6 +209,8 @@ class SessionWorker:
         # total_restarts: kumulatywna liczba udanych restartów
         self._restart_count: int = 0
         self._total_restarts: int = 0
+        #: Ostatni uchwycony powód zgonu procesu (diagnostyka dla WorkerDeadError).
+        self._death_cause: Exception | None = None
         self._last_used: float | None = None
 
     # ── Properties ──────────────────────────────────────────────────────
@@ -312,7 +346,8 @@ class SessionWorker:
                 self._start_event.set()
                 self._touch()
             raise
-        except Exception:
+        except Exception as exc:
+            self._record_death_cause(exc)
             # Cleanup częściowo wystartowanego bridge'a (best-effort)
             # — NIE usuwaj referencji: nadzorca potrzebuje exit_event
             if self._bridge is not None:
@@ -378,6 +413,28 @@ class SessionWorker:
         # budżet, nawet gdy proces `one` zamilkł na stdin.
         await self._query_protocol_info_guarded()
 
+    def _record_death_cause(self, exc: BaseException | None) -> None:
+        """Zapamiętaj najnowszy powód zgonu procesu (diagnostyka dla DEAD).
+
+        Priorytet ma obiekt, który niesie ogon stderr procesu: wyjątek z pingu
+        (`ProcessDiedError`) albo `bridge.death_error`. Sam `WorkerDeadError`
+        powstaje później, gdy nadzorca już zdążył ustawic `self._bridge = None`,
+        więc powód musi być przekazany wyjątkiem, a nie referencją do mosta.
+        """
+        bridge_cause = getattr(self._bridge, "death_error", None)
+        if exc is not None and getattr(exc, "stderr_tail", None):
+            self._death_cause = exc
+        elif bridge_cause is not None:
+            self._death_cause = bridge_cause
+        elif exc is not None:
+            self._death_cause = exc
+
+    def _dead_error(self) -> WorkerDeadError:
+        """Zbuduj `WorkerDeadError` z najnowszym uchwyconym powodem zgonu."""
+        return WorkerDeadError(
+            self._session_id, self._restart_count, cause=self._death_cause
+        )
+
     async def ensure_ready(self, timeout: float = 30.0) -> None:
         """Zapewnij, że worker jest gotowy (READY).
 
@@ -397,6 +454,7 @@ class SessionWorker:
                     )
                     return
                 except Exception as exc:
+                    self._record_death_cause(exc)
                     logger.debug(
                         "%s: ping liveness nieudany w ensure_ready: %s",
                         self._session_id,
@@ -412,7 +470,7 @@ class SessionWorker:
             # NIE wracaj od razu — start mógł się nie udać, kontynuuj
 
         if self._state == WorkerState.DEAD:
-            raise WorkerDeadError(self._session_id, self._restart_count)
+            raise self._dead_error()
 
         # CRASHED / STARTING → czekaj na przywrócenie gotowości.
         # Pętla pollingowa (10 ms) zamiast eventu: odporna na nieświeże
@@ -421,7 +479,7 @@ class SessionWorker:
         deadline = loop.time() + timeout
         while True:
             if self._state == WorkerState.DEAD:
-                raise WorkerDeadError(self._session_id, self._restart_count)
+                raise self._dead_error()
             if (
                 self._state == WorkerState.READY
                 and self._bridge is not None
@@ -435,7 +493,7 @@ class SessionWorker:
 
         # Po wyczerpaniu czasu — końcowa weryfikacja
         if self._state == WorkerState.DEAD:
-            raise WorkerDeadError(self._session_id, self._restart_count)
+            raise self._dead_error()
         if (
             self._state == WorkerState.READY
             and self._bridge is not None
@@ -476,7 +534,7 @@ class SessionWorker:
         if self._state in (WorkerState.READY, WorkerState.BUSY):
             return
         if self._state == WorkerState.DEAD:
-            raise WorkerDeadError(self._session_id, self._restart_count)
+            raise self._dead_error()
 
         loop = asyncio.get_running_loop()
         deadline = loop.time() + timeout
@@ -484,7 +542,7 @@ class SessionWorker:
             if self._state in (WorkerState.READY, WorkerState.BUSY):
                 return
             if self._state == WorkerState.DEAD:
-                raise WorkerDeadError(self._session_id, self._restart_count)
+                raise self._dead_error()
             await asyncio.sleep(0.01)
         raise TimeoutError(
             f"Timeout waiting for {self._session_id} to accept control commands"
@@ -841,6 +899,8 @@ class SessionWorker:
 
             # Proces zginął → CRASHED
             self._state = WorkerState.CRASHED
+            # Powód zgonu z mosta (z ogonem stderr) — zanim nadzorca go rzuci.
+            self._record_death_cause(None)
 
             # Próby restartu
             for attempt in range(1, self._max_restarts + 1):
@@ -883,6 +943,8 @@ class SessionWorker:
                     break
 
                 except Exception as exc:
+                    # Powód tej próby (ping lub śmierć procesu) zanim nadzorca utraci most.
+                    self._record_death_cause(exc)
                     # Cleanup nieudanej próby restartu — zatrzymaj bridge
                     # (mogły powstać reader/stderr taski), NIE usuwaj
                     # referencji przed stop()
@@ -909,10 +971,14 @@ class SessionWorker:
                 self._state = WorkerState.DEAD
                 self._restart_count = self._max_restarts
                 self._start_event.set()
+                # Log z realną przyczyną, nie tylko z liczbą prób: bez tego
+                # operator widzi tylko komunikat o restartach (issue #58).
+                cause = self._dead_error().primary_cause()
                 logger.warning(
-                    "%s: all %d restart attempts exhausted → DEAD",
+                    "%s: all %d restart attempts exhausted → DEAD%s",
                     self._session_id,
                     self._max_restarts,
+                    f" (last process stderr: {cause})" if cause else "",
                 )
 
                 # Zakończ pętlę nadzorcy — worker jest martwy, bridge=None

@@ -6,7 +6,7 @@ import json
 import logging
 import os
 from collections import deque
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +17,37 @@ from .redact import redact, redact_exception, redact_rpc_line
 logger = logging.getLogger(__name__)
 
 
+#: Ile ostatnich linii stderr procesu `one` most zachowuje dla diagnostyki
+#: (awaria #58: operator widział tylko `Worker dead after N attempts`, a realna
+#: przyczyna leżała wyłącznie w logu `DEBUG`).
+STDERR_TAIL_LINES = 20
+
+#: Limit długości jednej zachowanej linii — stderr bywa tracebackiem.
+STDERR_TAIL_CHARS = 300
+
+
 class ProcessDiedError(Exception):
     """Wyjątek podnoszony gdy proces `one --mode rpc` umiera."""
 
-    def __init__(self, exit_code: int | None = None) -> None:
+    def __init__(
+        self,
+        exit_code: int | None = None,
+        stderr_tail: Sequence[str] | None = None,
+    ) -> None:
         self.exit_code = exit_code
+        #: Ostatnie zredagowane linie stderr procesu (najnowsza na końcu).
+        #: Most podaje swój bufor, więc jest to widok uzupełniany na bieżąco:
+        #: stderr czytany jest równolegle ze śmiercią procesu. Diagnostyka dla
+        #: logu i komunikatu błędu, nie dane do parsowania.
+        self.stderr_tail: Sequence[str] = stderr_tail if stderr_tail is not None else ()
         super().__init__(f"one process died (exit_code={exit_code})")
+
+    def primary_cause(self) -> str | None:
+        """Najnowsza zachowana linia stderr albo ``None``, gdy nic nie zapisano."""
+        for line in reversed(self.stderr_tail):
+            if line.strip():
+                return line
+        return None
 
 
 def _consume_exception(fut: asyncio.Future) -> None:
@@ -147,6 +172,9 @@ class OneRPCBridge:
         self._running = False
         self.exit_event: asyncio.Event = asyncio.Event()
         self.exit_code: int | None = None
+        self.stderr_tail: deque[str] = deque(maxlen=STDERR_TAIL_LINES)
+        #: Wyjątek z ostatniej śmierci procesu (z ogonem stderr) — dla nadzorcy.
+        self.death_error: ProcessDiedError | None = None
         self.queue = TaskQueue(max_concurrent=max_concurrent_tasks)
 
     # --- Lifecycle ---
@@ -329,7 +357,10 @@ class OneRPCBridge:
                     break
                 text = line_raw.decode("utf-8").strip()
                 if text:
-                    logger.debug("%s stderr: %s", self._tag(), redact(text))
+                    redacted = redact(text)
+                    logger.debug("%s stderr: %s", self._tag(), redacted)
+                    # Zachowaj ogon: death handler nie może zależeć od poziomu DEBUG.
+                    self.stderr_tail.append(redacted[:STDERR_TAIL_CHARS])
 
             logger.info("%s stderr closed.", self._tag())
         except asyncio.CancelledError:
@@ -360,7 +391,8 @@ class OneRPCBridge:
                 code = None
         self.exit_code = code
 
-        dead = ProcessDiedError(self.exit_code)
+        dead = ProcessDiedError(self.exit_code, stderr_tail=self.stderr_tail)
+        self.death_error = dead
 
         # Rozwiąż wszystkie pending futures ProcessDiedError
         for key in list(self._pending):
