@@ -55,6 +55,26 @@ a crash) is never treated as success and never retried or resumed automatically.
 After a restart, leftover `running` attempts become `interrupted` with
 `external_state=unknown`.
 
+### graph lifecycle and the resume contract
+
+Graph runs are owned by a session-scoped execution manager
+(`one/core/task_graph_execution_manager.py`): a run that already finished does
+not prevent a later explicit resume, and the manager starts a fresh run for the
+persisted graph through the normal run lifecycle (same `TaskGraphStore`,
+`SubagentPolicy`, capacity limits and event channel — no second scheduler).
+A resume response reports three separate stages:
+
+| Field | Meaning |
+| --- | --- |
+| `accepted` | the request was validated and persisted (`pending`, idempotency key recorded) |
+| `scheduled` | an execution run owns the graph (new run or one already running) |
+| `dispatched` | a brand-new `TaskAttempt` was created for this task |
+
+`accepted: true` never means that the task is running. With `SubagentPolicy`
+OFF the resume is accepted but `scheduled`/`dispatched` are false and
+`reason: subagents_disabled` is returned; the same applies after a restart when
+a new run cannot be admitted.
+
 ### Explicit resume
 
 `resume_task` (RPC, and `POST /v1/runs/{run_id}/tasks/{task_id}/resume` in FONE)
@@ -117,6 +137,21 @@ polling through the busy worker lock. `GET /v1/jobs/{job_id}/events` is an
 optional SSE stream over persisted/live `job_events` (with `after_seq` /
 `Last-Event-ID` resume and an event-type filter); it reads the event push path
 only and never acquires the worker lock.
+
+SSE delivery guarantees are explicit rather than implied:
+
+- the subscriber queue is registered **before** history is read and every frame
+  carries a durable job sequence (`id:`), so an event recorded during the
+  initial replay is delivered exactly once (no gap, no duplicate);
+- the transcript is bounded. After the byte limit is hit, events are still
+  delivered live but are no longer persisted, so a reconnect can replay only
+  the persisted prefix;
+- the first frame is `event: stream_meta` with `historyTruncated`,
+  `persistedEvents`, `earliestSeq`/`latestSeq` and `replayUnavailable`
+  (true when `Last-Event-ID`/`after_seq` points past the persisted range).
+  `Last-Event-ID` is therefore a "replay within the persisted range" cursor, not
+  a guarantee of complete history; for reliable tracking use a separate durable
+  event log (variant B, still backlog).
 
 Dynamic splitting and agent profiles are designed in
 [ADR-006](adr-006-dynamic-splitting-profiles.md); implementation is deferred

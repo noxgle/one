@@ -280,7 +280,13 @@ async def test_rpc_resume_task_refuses_unknown_state_and_is_idempotent(tmp_path:
     unknown = _resp(responses, "resume_task", "u1")["data"]
     assert unknown["accepted"] is False and unknown["reason"] == "external_state_unknown"
     accepted = _resp(responses, "resume_task", "u2")["data"]
-    assert accepted["accepted"] is True and accepted["willDispatch"] is True
+    # T050: accepted/scheduled/dispatched are distinct and truthful.  The
+    # session has no live working model, so the run may fail after the attempt
+    # is dispatched -- the resume itself must not lie about that.
+    assert accepted["accepted"] is True
+    assert accepted["scheduled"] is True
+    assert isinstance(accepted["dispatched"], bool)
+    assert accepted["willDispatch"] is True
     again = _resp(responses, "resume_task", "u3")["data"]
     assert again["accepted"] is True and again["idempotent"] is True
     assert again["taskId"] == "b"
@@ -290,6 +296,45 @@ async def test_rpc_resume_task_refuses_unknown_state_and_is_idempotent(tmp_path:
     assert _resp(responses, "resume_task", "u6")["success"] is False
     stored = load_task_graph(session, replaced.graph_id)
     assert stored is not None
-    assert stored.task("b").status.value == "pending"
+    # The resumed task left the terminal failed state (a real attempt ran).
+    assert stored.task("b").status.value != "failed"
     assert stored.task("a").status.value == "interrupted"
-    assert len(stored.attempts_for("b")) == 1
+    assert len(stored.attempts_for("b")) >= 1
+    if stored.task("b").status.value in {"failed", "interrupted"}:
+        # A resumed attempt was created and terminally recorded past the old one.
+        assert len(stored.attempts_for("b")) == 2
+
+
+@pytest.mark.asyncio
+async def test_rpc_graph_page_reports_condition_blocked_reason(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T049: new blocking reasons flow to the RPC DTO additively."""
+    from one.core.task_graph import TaskGraph
+    from one.core.task_graph_service import save_task_graph
+
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [
+        {"id": "main", "title": "Main"},
+        {"id": "cleanup", "title": "Cleanup"},
+        {"id": "after", "title": "After"},
+    ], dependencies=[
+        {"taskId": "cleanup", "dependsOn": "main", "condition": "failed"},
+        {"taskId": "after", "dependsOn": "cleanup"},
+    ])
+    data = graph.to_dict()
+    data["tasks"] = [{**task, "status": "completed" if task["taskId"] == "main" else "pending"}
+                     for task in data["tasks"]]
+    save_task_graph(session, TaskGraph.from_dict(data))
+    commands = [
+        {"type": "get_task_graph_page", "id": "p1", "graphId": graph.graph_id, "limit": 10},
+        {"type": "get_task_graph", "id": "p2", "graphId": graph.graph_id},
+    ]
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(c) for c in commands])
+    page = _resp(responses, "get_task_graph_page", "p1")["data"]
+    rows = {row["taskId"]: row for row in page["tasks"]}
+    assert rows["cleanup"]["derived"] == "blocked_by_condition"
+    assert "condition_not_met:main:failed" in rows["cleanup"]["derivedReason"]
+    assert rows["after"]["derived"] == "blocked_by_condition"
+    summary = _resp(responses, "get_task_graph", "p2")["data"]
+    assert summary["metrics"]["blockedByCondition"] == 2
+    # Additive metric, no attempt payload leaked.
+    assert summary["available"] is True

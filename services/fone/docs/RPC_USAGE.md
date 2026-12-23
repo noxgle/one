@@ -52,7 +52,7 @@ brak komendy zwraca jawny błąd `feature_unavailable` (HTTP 503), nie pusty gra
 | `get_task_graph` | `id`, `graphId?` | `{available, graphId, session_id, title, revision, taskCount, dependencyCount, statusCounts}` | — (wewnętrzny podgląd) |
 | `get_task_graph_page` | `id`, `graphId?`, `offset?`, `limit?`, `revision?` | `{available, graphId, revision, offset, nextOffset, totalTasks, stale, tasks[], dependencies[], states{}}` | `GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph` |
 | `cancel_task` | `id`, `graphId`, `taskId` | `{accepted, graphId, taskId}` | `POST /v1/runs/{run_id}/tasks/{task_id}/cancel` |
-| `resume_task` | `id`, `graphId`, `taskId`, `resumeId?` | `{accepted, idempotent?, graphId, taskId, resumeId?, status?, reason?, willDispatch?}` | `POST /v1/runs/{run_id}/tasks/{task_id}/resume` |
+| `resume_task` | `id`, `graphId`, `taskId`, `resumeId?` | `{accepted, scheduled, dispatched, idempotent?, graphId, taskId, resumeId?, status?, reason?, willDispatch?}` | `POST /v1/runs/{run_id}/tasks/{task_id}/resume` |
 | `run_tree_page` | `id`, `offset?`, `limit?` | strona węzłów bieżącego/ostatniego runu | `GET /v1/jobs/{job_id}/execution-tree` (bez `one_run_id`) |
 | `run_history_page` | `id`, `runId`, `offset?`, `limit?` | strona historycznego runu | `GET /v1/runs/{run_id}/execution-tree`, `GET /v1/jobs/{job_id}/execution-tree` (z `one_run_id`) |
 
@@ -91,6 +91,21 @@ sekwencji zdarzenia, `event:` = typ zdarzenia i `data:` = ten sam JSON co w
 transkrypcie; `after_seq` / `Last-Event-ID` wznawiają od podanej sekwencji, a
 `types=a,b` filtruje typy. Strumień kończy się po statusie terminalnym joba
 albo po `max_seconds` (domyślnie 30 s). Jest addytywny względem `GET /v1/jobs`.
+
+Gwarancje i retencja (T044/T045/T058/T060):
+
+- subskrybent jest rejestrowany **przed** odczytem historii, a każda ramka niesie
+  trwały `id:` z licznika joba — zdarzenie powstałe w trakcie replayu trafia do
+  klienta dokładnie raz (bez luki i bez duplikatu);
+- transkrypt joba jest ograniczony bajtowo. Po przekroczeniu limitu zdarzenia
+  nadal idą na żywo, ale nie są już zapisywane, więc reconnect odtwarza tylko
+  zachowany prefiks;
+- pierwsza ramka to `event: stream_meta` z `historyTruncated`,
+  `persistedEvents`, `earliestSeq`/`latestSeq` i `replayUnavailable` (true, gdy
+  `Last-Event-ID`/`after_seq` wskazuje poza zachowany zakres).
+  `Last-Event-ID` to kursor „replay w zachowanym zakresie", nie gwarancja pełnej
+  historii; do niezawodnego śledzenia potrzebny jest osobny trwały log zdarzeń
+  (wariant B — backlog). Limit transkryptu konfiguruje `FONE_MAX_TRANSCRIPT_BYTES`.
 
 ## Błędy, EOF i awarie
 

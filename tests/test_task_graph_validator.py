@@ -120,3 +120,88 @@ def test_replan_rejects_changes_to_running_or_completed_tasks() -> None:
     # Revision must increase.
     with pytest.raises(GraphValidationError, match="revision"):
         validate_replan(after, after)
+
+
+# ── T042 / P9-002: order-independent derived states ────────────────────────
+
+
+@pytest.mark.parametrize("order", [
+    ["a", "b", "c"], ["a", "c", "b"], ["b", "a", "c"],
+    ["b", "c", "a"], ["c", "a", "b"], ["c", "b", "a"],
+])
+def test_derived_states_are_independent_of_graph_tasks_order(order: list[str]) -> None:
+    """T042: same topology, any task array order, identical derived mapping."""
+    tasks = {
+        "a": TaskNode("a", "A", status=TaskStatus.COMPLETED),
+        "b": TaskNode("b", "B"),
+        "c": TaskNode("c", "C"),
+    }
+    deps = {
+        "a": None,
+        "b": TaskDependency("b", "a", "failed"),
+        "c": TaskDependency("c", "b", "success"),
+    }
+    graph = _graph([tasks[name] for name in order],
+                   [deps[name] for name in order if deps[name] is not None])
+    states = derived_states(graph)
+    by_id = {name: {key: states[name][key] for key in ("derived", "reason", "dependencies",
+                                                        "dependents", "conditions")}
+             for name in ("a", "b", "c")}
+    assert by_id == {
+        "a": {"derived": "completed", "reason": None, "dependencies": [],
+              "dependents": ["b"], "conditions": {}},
+        "b": {"derived": "blocked_by_condition", "reason": "condition_not_met:a:failed",
+              "dependencies": ["a"], "dependents": ["c"], "conditions": {"a": "failed"}},
+        "c": {"derived": "blocked_by_condition", "reason": "condition_not_met:a:failed",
+              "dependencies": ["b"], "dependents": [], "conditions": {"b": "success"}},
+    }
+
+
+@pytest.mark.parametrize("order", [
+    ["a", "b", "c", "d"], ["d", "c", "b", "a"], ["b", "c", "d", "a"],
+    ["c", "d", "a", "b"], ["d", "b", "a", "c"],
+])
+def test_completed_and_failed_conditions_do_not_deadlock_after_blocked_predecessor(
+    order: list[str],
+) -> None:
+    """T042/T047: completed/failed over a permanently blocked predecessor is unresolvable."""
+    # a failed -> b (success) is blocked_by_failure.  c waits for b with
+    # condition=failed: b never becomes terminal, so c is blocked_by_condition.
+    # d waits for b with condition=completed: also blocked_by_condition.
+    # e (failed) on failed predecessor b: condition IS satisfied by a terminal
+    # predecessor, so a failed-over-failed chain must stay runnable.
+    tasks = {
+        "a": TaskNode("a", "A", status=TaskStatus.FAILED),
+        "b": TaskNode("b", "B"),
+        "c": TaskNode("c", "C"),
+        "d": TaskNode("d", "D"),
+    }
+    deps = [
+        TaskDependency("b", "a", "success"),
+        TaskDependency("c", "b", "failed"),
+        TaskDependency("d", "b", "completed"),
+    ]
+    graph = _graph([tasks[name] for name in order], deps)
+    states = derived_states(graph)
+    assert states["b"]["derived"] == "blocked_by_failure"
+    assert states["c"]["derived"] == "blocked_by_condition"
+    assert "b" in states["c"]["reason"]
+    assert states["d"]["derived"] == "blocked_by_condition"
+    assert "b" in states["d"]["reason"]
+
+
+def test_derived_states_healthy_condition_chains_are_ready_or_blocked() -> None:
+    """Sanity: normal chains (no permanent block) are unaffected by the fix."""
+    graph = _graph(
+        [TaskNode("a", "A", status=TaskStatus.COMPLETED),
+         TaskNode("b", "B"), TaskNode("c", "C"),
+         TaskNode("d", "D")],
+        [TaskDependency("b", "a", "failed"),    # a succeeded → b condition unmet
+         TaskDependency("c", "a", "completed"),  # a completed → c ready
+         TaskDependency("d", "c", "success")],   # c pending → d blocked waiting
+    )
+    states = derived_states(graph)
+    assert states["b"]["derived"] == "blocked_by_condition"
+    assert states["c"]["derived"] == "ready"
+    assert states["d"]["derived"] == "blocked"
+    assert states["d"]["reason"] == "waiting_for:c"

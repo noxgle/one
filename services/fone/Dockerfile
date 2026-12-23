@@ -12,7 +12,7 @@
 # shutdown, /health healthcheck, data on /data.
 
 ARG PYTHON_VERSION=3.12
-ARG ONE_AGENT_VERSION=0.1.181
+ARG ONE_AGENT_VERSION=0.1.182
 
 # ── Stage 1: resolve ONE + FONE together in one venv ─────────────────────
 FROM python:${PYTHON_VERSION}-slim AS builder

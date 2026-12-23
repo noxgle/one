@@ -150,7 +150,12 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
 - `resume_task` (`graphId`, `taskId`, optional `resumeId`) explicitly resumes a
   failed/interrupted task with known external state; unknown external state is
   refused (`reason: external_state_unknown`), and the same `resumeId` is
-  idempotent for the same task and rejected for a different one.
+  idempotent for the same task and rejected for a different one. The response
+  separates `accepted` (request persisted), `scheduled` (a graph run owns the
+  graph) and `dispatched` (a new `TaskAttempt` was created); `accepted: true`
+  never claims that the task is running. Idempotency and the resumed snapshot
+  are committed atomically, and the run is owned by a session-scoped execution
+  manager, so a resume works after the original run ended or after a restart.
 - Dependency conditions are the closed set `success` | `completed` | `failed`
   (no expressions); retry backoff is per-task `retryBackoffSec`, surfaced as
   `retryNotBefore`; `blockedByCondition` and `retryBackoffActive` appear in graph

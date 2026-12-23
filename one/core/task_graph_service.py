@@ -175,7 +175,7 @@ def cancel_task(session: Any, graph_id: str, task_id: str) -> dict[str, Any]:
     return {"accepted": bool(outcome.get("cancelled")), "graphId": graph_id, "taskId": task_id}
 
 
-def resume_task(
+async def resume_task(
     session: Any,
     graph_id: str,
     task_id: str,
@@ -186,6 +186,12 @@ def resume_task(
 
     Refuses ``external_state == "unknown"`` (never auto-resumed); the same
     ``resumeId`` is idempotent, and the next dispatch creates a new attempt.
+
+    The response separates the three stages truthfully (T050): ``accepted`` means
+    the request was validated and persisted, ``scheduled`` means an execution
+    run owns the graph, and ``dispatched`` means a brand-new ``TaskAttempt`` was
+    actually created for this task.  A resume never claims a dispatch that did
+    not happen.
     """
     if not isinstance(graph_id, str) or not graph_id:
         raise ValueError("graph_id must be a non-empty string")
@@ -203,10 +209,14 @@ def resume_task(
                 raise ValueError(
                     f"resumeId {resume_id} is already bound to task {existing['taskId']}"
                 )
+            from one.core.task_graph_execution_manager import execution_manager
+
+            running = execution_manager(session).is_running(graph_id)
             return {
                 "accepted": True, "idempotent": True, "graphId": graph_id,
                 "taskId": existing["taskId"], "resumeId": resume_id,
                 "reason": "already_recorded", "willDispatch": False,
+                "scheduled": running, "dispatched": False,
             }
     executor = getattr(session, "_task_graph_executor", None)
     live_graph = getattr(executor, "graph", None) if executor is not None else None
@@ -216,6 +226,9 @@ def resume_task(
         raise KeyError(f"Unknown graph_id: {graph_id}")
     if task_id not in graph.task_map:
         raise KeyError(f"Unknown task_id: {task_id}")
+    from one.core.task_graph_execution_manager import execution_manager
+
+    manager = execution_manager(session)
     scheduler = GraphScheduler()
     previous_attempt = graph.latest_attempt_for(task_id)
     outcome = scheduler.resume_task(graph, task_id, resume_id=resume_id)
@@ -225,28 +238,82 @@ def resume_task(
             "graphId": graph_id, "taskId": task_id, "resumeId": resume_id,
             "reason": outcome.get("reason", "not_resumable"),
             "status": outcome.get("status"),
-            "willDispatch": False,
+            "willDispatch": False, "scheduled": False, "dispatched": False,
         }
-    if resume_id is not None:
-        store.record_resume(
-            graph_id, resume_id, task_id,
-            previous_attempt.attempt_id if previous_attempt is not None else "",
-        )
+    previous_attempt_id = previous_attempt.attempt_id if previous_attempt is not None else ""
     if target_live:
         executor._save(graph)  # noqa: SLF001
         emit = getattr(executor, "_emit_event", None)
         if callable(emit):
             emit("task_resumed", graph, task_id,
-                 previousAttemptId=previous_attempt.attempt_id if previous_attempt is not None else None,
+                 previousAttemptId=previous_attempt_id or None,
                  resumeId=resume_id)
     else:
+        # Non-live resume: announce the accepted resume on the session channel
+        # (the new run emits its own task_* lifecycle events).
+        emit = getattr(session, "_emit", None)
+        if callable(emit):
+            try:
+                emit({"type": "task_resumed", "graphId": graph_id, "revision": graph.revision,
+                      "taskId": task_id, "resumeId": resume_id,
+                      "previousAttemptId": previous_attempt_id or None})
+            except Exception:
+                pass
+    if not target_live and resume_id is not None:
+        # P9-003: the idempotency key and the resumed snapshot commit together.
+        stored = store.resume_and_save(
+            resume_id, graph_id, task_id, previous_attempt_id, graph,
+        )
+        if stored.get("idempotent") and not stored.get("repaired"):
+            return {
+                "accepted": True, "idempotent": True, "graphId": graph_id,
+                "taskId": task_id, "resumeId": resume_id,
+                "reason": "already_recorded", "status": graph.task(task_id).status.value,
+                "willDispatch": False, "scheduled": manager.is_running(graph_id),
+                "dispatched": False,
+            }
+    else:
         store.save_graph(graph)
-    return {
+
+    # P9-001 / ADR-007: the persisted graph is not execution.  Ask the
+    # session-owned manager to start (or reuse) a real run and report whether
+    # the resumed task actually received a new attempt.
+    if resume_id is not None and not target_live:
+        # The graph object must match what was persisted (revision included).
+        persisted = store.load_graph(graph_id)
+        if persisted is not None:
+            graph = persisted
+    outcome_run: dict[str, Any] = {"scheduled": False, "dispatched": False}
+    if resume_id is None or target_live:
+        # Live executor keeps polling the same graph object; no new run needed.
+        outcome_run = {
+            "scheduled": True if target_live else manager.is_running(graph_id),
+            "dispatched": bool(target_live),
+        }
+    try:
+        from one.core.task_graph_execution_manager import execution_manager
+
+        manager = execution_manager(session)
+        if not target_live:
+            outcome_run = await manager.start(graph, await_dispatch=True)
+    except Exception as exc:  # noqa: BLE001 - resume stays accepted, never false dispatch
+        outcome_run = {"scheduled": False, "dispatched": False,
+                       "reason": f"execution_manager_unavailable:{exc.__class__.__name__}"}
+    scheduled = bool(outcome_run.get("scheduled"))
+    dispatched = bool(outcome_run.get("dispatched"))
+    result = {
         "accepted": True, "idempotent": False, "graphId": graph_id, "taskId": task_id,
         "resumeId": resume_id, "status": graph.task(task_id).status.value,
         "maxAttempts": graph.task(task_id).max_attempts,
-        "willDispatch": True,
+        "scheduled": scheduled, "dispatched": dispatched,
+        # Legacy field kept additive: it now mirrors actual scheduling instead
+        # of claiming a dispatch that may not have happened.
+        "willDispatch": scheduled,
     }
+    reason = outcome_run.get("reason")
+    if reason:
+        result["reason"] = reason
+    return result
 
 
 __all__ = [

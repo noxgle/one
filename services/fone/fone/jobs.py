@@ -481,16 +481,24 @@ class JobManager:
 
         Błąd persystencji nie może przerwać czytania stdout procesu `one`:
         logujemy go, a job kończy się z tym, co udało się zapisać.
+
+        Każdy event dostaje trwały, monotoniczny numer ``seq`` (``events_count``
+        po inkrementacji). Numer jest dołączany do kolejki subskrybenta, żeby
+        strumień SSE mógł deduplikować eventy względem już odtworzonej historii
+        i nie zgubić eventu powstałego w oknie replay/live.
         """
         self._capture_references(job, event)
+        job.events_count += 1
+        seq = job.events_count
         for subscriber in list(self._event_subscribers.get(job.job_id, ())):
             try:
-                subscriber.put_nowait(event)
+                subscriber.put_nowait((seq, event))
             except Exception:
                 pass
-        job.events_count += 1
-        if job.transcript_truncated:
-            return
+        # Always hand the event to the store: a truncated transcript stops
+        # persisting bytes but must keep counting events, so an early return on
+        # ``job.transcript_truncated`` would freeze ``events_count`` (and the
+        # durable SSE sequence) as soon as the byte limit is hit.
         try:
             truncated = self.store.append_events(job.job_id, [event])
         except Exception:
@@ -524,11 +532,75 @@ class JobManager:
                                poll_interval: float = 0.25) -> Any:
         """Async generator of live job events, resumable by ``after_seq``.
 
-        Replays persisted events after ``after_seq`` (bounded catch-up), then
-        forwards new events from ``_record_event`` up to ``max_seconds``. The
-        stream ends after the job reached a terminal status and no queued
-        events remain. No worker RPC or worker lock is involved: events come
-        from the same push callback that persists ``job_events``.
+        Replays persisted events after ``after_seq``, then forwards new events
+        from ``_record_event`` up to ``max_seconds``.  The subscriber queue is
+        registered *before* history is read, so an event recorded during replay
+        is neither lost nor delivered twice: every event carries a durable
+        ``seq`` (``job.events_count``) and the stream drops anything at or below
+        the highest sequence it already yielded.  The stream ends after the job
+        reached a terminal status and no queued events remain.  No worker RPC or
+        worker lock is involved: events come from the same push callback that
+        persists ``job_events``.
+        """
+        job = self.store.get(job_id)
+        if job is None:
+            raise JobNotFoundError(job_id)
+        subscriber: asyncio.Queue[tuple[int, dict[str, Any]]] = asyncio.Queue()
+        self._event_subscribers.setdefault(job_id, set()).add(subscriber)
+        try:
+            try:
+                self.store.flush_events(job_id)
+            except Exception:
+                pass
+            last = max(0, int(after_seq))
+            for index, event in enumerate(self.store.get_events(job_id), start=1):
+                if index <= last:
+                    continue
+                last = index
+                yield last, event
+            deadline = asyncio.get_running_loop().time() + max(0.01, max_seconds)
+            while True:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0:
+                    return
+                try:
+                    item_seq, event = await asyncio.wait_for(
+                        subscriber.get(), timeout=min(poll_interval, remaining),
+                    )
+                except TimeoutError:
+                    job = self.store.get(job_id)
+                    if job is not None and job.status in TERMINAL_JOB_STATUSES:
+                        try:
+                            self.store.flush_events(job_id)
+                        except Exception:
+                            pass
+                        for index, event in enumerate(
+                            self.store.get_events(job_id), start=1,
+                        ):
+                            if index <= last:
+                                continue
+                            last = index
+                            yield last, event
+                        return
+                    continue
+                if item_seq <= last:
+                    # Already replayed from history: deduplicate by durable seq.
+                    continue
+                last = item_seq
+                yield last, event
+        finally:
+            self._event_subscribers.get(job_id, set()).discard(subscriber)
+            if not self._event_subscribers.get(job_id):
+                self._event_subscribers.pop(job_id, None)
+
+    def job_event_stream_meta(self, job_id: str, *, after_seq: int = 0) -> dict[str, Any]:
+        """Expose event-retention semantics for the optional SSE stream (variant A).
+
+        The transcript is bounded: once its byte limit is hit, later events are
+        delivered live but are not persisted.  A reconnect can therefore replay
+        only the persisted prefix.  This metadata tells the client explicitly
+        that history is truncated, where the persisted range starts and whether
+        the requested ``after_seq`` falls outside it (``replayUnavailable``).
         """
         job = self.store.get(job_id)
         if job is None:
@@ -537,53 +609,25 @@ class JobManager:
             self.store.flush_events(job_id)
         except Exception:
             pass
-        replayed = self.store.get_events(job_id)
-        seq = max(0, int(after_seq))
-        pending = replayed[seq:]
-        while True:
-            for event in pending:
-                seq += 1
-                yield seq, event
-            pending = []
-            job = self.store.get(job_id)
-            if job is not None and job.status in TERMINAL_JOB_STATUSES:
-                try:
-                    self.store.flush_events(job_id)
-                except Exception:
-                    pass
-                tail = self.store.get_events(job_id)[seq:]
-                if not tail:
-                    return
-                pending = tail
-                continue
-            subscriber: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-            self._event_subscribers.setdefault(job_id, set()).add(subscriber)
-            deadline = asyncio.get_running_loop().time() + max(0.01, max_seconds)
-            try:
-                while True:
-                    remaining = deadline - asyncio.get_running_loop().time()
-                    if remaining <= 0:
-                        return
-                    try:
-                        event = await asyncio.wait_for(
-                            subscriber.get(), timeout=min(poll_interval, remaining),
-                        )
-                    except TimeoutError:
-                        job = self.store.get(job_id)
-                        if job is not None and job.status in TERMINAL_JOB_STATUSES:
-                            break
-                        continue
-                    seq += 1
-                    yield seq, event
-                pending = self.store.get_events(job_id)[seq:]
-            finally:
-                self._event_subscribers.get(job_id, set()).discard(subscriber)
-                if not self._event_subscribers.get(job_id):
-                    self._event_subscribers.pop(job_id, None)
-            if not pending:
-                job = self.store.get(job_id)
-                if job is not None and job.status in TERMINAL_JOB_STATUSES:
-                    return
+        persisted = self.store.get_events(job_id)
+        requested = max(0, int(after_seq))
+        history_truncated = bool(job.transcript_truncated)
+        # A gap exists when the requested cursor sits beyond the persisted
+        # prefix while more events were recorded than are replayable.
+        replay_unavailable = bool(
+            history_truncated and requested > len(persisted)
+        )
+        return {
+            "jobId": job_id,
+            "eventsCount": int(job.events_count),
+            "persistedEvents": len(persisted),
+            "earliestSeq": 1 if persisted else None,
+            "latestSeq": len(persisted) if persisted else None,
+            "requestedAfterSeq": requested,
+            "historyTruncated": history_truncated,
+            "replayUnavailable": replay_unavailable,
+            "semantics": "replay guarantees only the persisted prefix; live events are not replayable",
+        }
 
     def _ensure_consumer(self, session_id: str) -> None:
         task = self._consumer_tasks.get(session_id)

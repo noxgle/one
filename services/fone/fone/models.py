@@ -510,7 +510,12 @@ class TaskCancelResponse(BaseModel):
 
 
 class TaskResumeResponse(BaseModel):
-    """Wynik delegacji jawnego wznowienia taska do ONE."""
+    """Wynik delegacji jawnego wznowienia taska do ONE.
+
+    ``accepted`` = żądanie zapisane, ``scheduled`` = przebieg grafu przejął graf,
+    ``dispatched`` = powstała nowa próba zadania. ONE nie deklaruje dispatchu,
+    który nie nastąpił (np. przy wyłączonej polityce subagentów).
+    """
     accepted: bool
     idempotent: bool = False
     graphId: str
@@ -518,6 +523,8 @@ class TaskResumeResponse(BaseModel):
     resumeId: str | None = None
     status: str | None = None
     reason: str | None = None
+    scheduled: bool = False
+    dispatched: bool = False
     willDispatch: bool = False
     run_id: str | None = None
 

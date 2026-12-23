@@ -268,3 +268,58 @@ def test_policy_mediation_and_approval_commands_cross_real_bridge(tmp_path: Path
             await bridge.stop()
 
     asyncio.run(run())
+
+
+# ── T044 / P9-004: event injected during the initial SSE replay ─────────────
+
+
+def test_job_event_stream_does_not_lose_event_injected_during_replay(tmp_path: Path) -> None:
+    """T044: an event recorded while replay is in flight is delivered exactly once.
+
+    The stream must register its subscriber BEFORE reading history (or
+    otherwise close the gap); today the subscriber is added only after replay,
+    so an event recorded between the history read and subscription is lost.
+    """
+    import asyncio
+
+    from fone.jobs import InMemoryJobStore, Job, JobManager, JobStatus, SessionRegistry
+
+    registry = SessionRegistry(tmp_path)
+    info = registry.create(name="sse-race")
+    store = InMemoryJobStore()
+    job = Job(session_id=info.session_id, message="plan", status=JobStatus.RUNNING,
+              graph_id="graph-1")
+    store.save(job)
+    manager = JobManager(registry, store, one_home_dir=tmp_path / "one-home")
+    # Record the first event through the manager so the durable sequence is
+    # consistent with events_count (as in production).
+    manager._record_event(job, {"type": "task_started", "graphId": "graph-1",
+                                "taskId": "a", "attemptId": "at-1"})
+
+    # Inject an event at the exact moment the generator reads the history.
+    original_get_events = store.get_events
+    injected = {"injected": False}
+
+    def get_events_and_inject(job_id: str):
+        events = original_get_events(job_id)
+        if not injected["injected"]:
+            injected["injected"] = True
+            manager._record_event(job, {"type": "task_completed", "graphId": "graph-1",
+                                        "taskId": "a", "attemptId": "at-1"})
+        return events
+
+    store.get_events = get_events_and_inject  # type: ignore[method-assign]
+
+    async def collect() -> list[str]:
+        received: list[str] = []
+        stream = manager.job_event_stream(job.job_id, after_seq=0, max_seconds=0.3,
+                                          poll_interval=0.01)
+        async for seq, event in stream:
+            received.append(f"{seq}:{event['type']}")
+            if len(received) >= 2:
+                break
+        job.status = JobStatus.SUCCEEDED
+        return received
+
+    received = asyncio.run(asyncio.wait_for(collect(), 3))
+    assert received == ["1:task_started", "2:task_completed"]

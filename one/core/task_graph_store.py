@@ -467,6 +467,98 @@ class TaskGraphStore:
             "attemptId": attempt_id, "requestedAt": requested_at, "idempotent": False,
         }
 
+    def resume_and_save(
+        self,
+        resume_id: str,
+        graph_id: str,
+        task_id: str,
+        attempt_id: str,
+        graph: TaskGraph,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Reserve ``resume_id`` and persist the resumed graph in ONE transaction.
+
+        Either both the idempotency key and the graph snapshot are committed,
+        or neither is: a failure while writing the graph rolls back the
+        ``resume_requests`` row, so a retry with the same ``resume_id`` finishes
+        the operation instead of reporting a false idempotent success.
+        """
+        from one.core.task_graph_validator import validate_graph
+
+        if not isinstance(graph, TaskGraph):
+            raise ValueError("resume_and_save requires a TaskGraph")
+        if not isinstance(resume_id, str) or not resume_id:
+            raise ValueError("resume_id must be a non-empty string")
+        if not isinstance(graph_id, str) or not graph_id:
+            raise ValueError("graph_id must be a non-empty string")
+        if not isinstance(task_id, str) or not task_id:
+            raise ValueError("task_id must be a non-empty string")
+        if graph.graph_id != graph_id:
+            raise ValueError("graph snapshot does not match graph_id")
+        if task_id not in graph.task_map:
+            raise ValueError(f"Unknown task_id: {task_id}")
+        validate_graph(graph)
+        requested_at = time.time() if now is None else float(now)
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = conn.execute(
+                    "SELECT * FROM resume_requests WHERE graph_id = ? AND resume_id = ?",
+                    (graph_id, resume_id),
+                ).fetchone()
+                if existing is not None:
+                    if existing["task_id"] != task_id:
+                        raise ValueError(
+                            f"resumeId {resume_id} is already bound to task {existing['task_id']}"
+                        )
+                    stored_row = conn.execute(
+                        "SELECT * FROM graph_runs WHERE graph_id = ?", (graph_id,)
+                    ).fetchone()
+                    applied = False
+                    if stored_row is not None:
+                        stored_graph = self._read_graph(conn, stored_row)
+                        stored_task = stored_graph.task(task_id)
+                        applied = stored_task.status not in (
+                            TaskStatus.FAILED, TaskStatus.INTERRUPTED,
+                        )
+                    if not applied:
+                        # The key exists but the snapshot never reflected the
+                        # resume (for example a crash between transactions in an
+                        # older build): finish the operation atomically now.
+                        self._write_graph(conn, graph)
+                    conn.execute("COMMIT")
+                    return {
+                        "graphId": graph_id, "resumeId": resume_id, "taskId": task_id,
+                        "attemptId": existing["attempt_id"],
+                        "requestedAt": existing["requested_at"],
+                        "idempotent": True, "repaired": not applied,
+                    }
+                self._write_graph(conn, graph)
+                conn.execute(
+                    "INSERT INTO resume_requests(graph_id, resume_id, task_id, attempt_id, requested_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (graph_id, resume_id, task_id, attempt_id, requested_at),
+                )
+                conn.execute("COMMIT")
+            except sqlite3.IntegrityError:
+                conn.execute("ROLLBACK")
+                existing = self.get_resume(graph_id, resume_id)
+                if existing is None or existing["taskId"] != task_id:
+                    raise ValueError(f"resumeId {resume_id} is already bound to another task") from None
+                return {**existing, "idempotent": True, "repaired": False}
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+        return {
+            "graphId": graph_id, "resumeId": resume_id, "taskId": task_id,
+            "attemptId": attempt_id, "requestedAt": requested_at,
+            "idempotent": False, "repaired": False,
+        }
+
     def recover_interrupted(self, graph_id: str | None = None) -> TaskGraph | None:
         """Mark leftover running tasks/attempts as interrupted after a restart.
 

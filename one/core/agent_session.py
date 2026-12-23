@@ -610,6 +610,9 @@ class AgentSession:
         self._run_node_id: str | None = None
         self._last_run_context: RunContext | None = None
         self._task_graph_executor: Any = None
+        # ADR-007: session-owned lifecycle for graph runs (see
+        # one/core/task_graph_execution_manager.py).  Lazily created.
+        self._task_graph_execution_manager: Any = None
         self._is_streaming = False
         self._is_compacting = False
         self._compaction_generation = 0
@@ -3857,14 +3860,32 @@ class AgentSession:
         summary.setdefault("content", [{"type": "text", "text": _bounded_graph_summary_text(summary)}])
         return summary
 
-    async def _run_task_graph(self, graph: Any) -> dict[str, Any]:
+    async def _run_graph_lifecycle(
+        self, graph: Any, *, on_dispatch: Any = None,
+    ) -> dict[str, Any]:
+        """Run a graph through the normal run lifecycle (manager entry point).
+
+        Used by ``TaskGraphExecutionManager`` to start a new run for an already
+        persisted graph (explicit resume or post-restart) without creating a
+        second scheduler or bypassing the session's run ownership.
+        """
+        if self._run_context is None:
+            outcome = await self._run_operation(
+                lambda: self._run_task_graph(graph, on_dispatch=on_dispatch),
+                final_state=_task_graph_node_state,
+            )
+            return outcome if isinstance(outcome, dict) else {}
+        return await self._run_task_graph(graph, on_dispatch=on_dispatch)
+
+    async def _run_task_graph(self, graph: Any, *, on_dispatch: Any = None) -> dict[str, Any]:
         """Execute *graph* and return the bounded tool summary."""
         try:
             from one.core.task_graph_executor import TaskGraphExecutor
             from one.core.task_graph_service import load_task_graph
 
             store = self.session_manager.task_graph_store() if hasattr(self.session_manager, "task_graph_store") else None
-            executor = TaskGraphExecutor(self, store=store, emit=self._emit)
+            executor = TaskGraphExecutor(self, store=store, emit=self._emit,
+                                         on_dispatch=on_dispatch)
             self._task_graph_executor = executor
             try:
                 outcome = await executor.run_graph(graph)

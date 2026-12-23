@@ -691,16 +691,19 @@ class SQLiteJobStore:
         with self._store.connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                for line, _size in state.lines:
+                for line, size in state.lines:
                     state.last_seq += 1
+                    state.stored_bytes += size
                     conn.execute(
                         "INSERT INTO job_events(job_id, seq, event_json) "
                         "VALUES (?, ?, ?)",
                         (job_id, state.last_seq, line),
                     )
+                # Truncation stops persisting events but the counter must keep
+                # counting everything the job produced: never move it backwards.
                 conn.execute(
-                    "UPDATE jobs SET events_count = ?, transcript_truncated = ? "
-                    "WHERE id = ?",
+                    "UPDATE jobs SET events_count = MAX(events_count, ?), "
+                    "transcript_truncated = ? WHERE id = ?",
                     (state.events_count, int(state.truncated), job_id),
                 )
                 conn.execute("COMMIT")

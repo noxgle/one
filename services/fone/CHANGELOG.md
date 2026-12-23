@@ -12,6 +12,19 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Added
 
+- **Poprawki po przeglądzie Phase 9 (P9-004/P9-005, T044/T045/T058/T060)** —
+  strumień SSE `GET /v1/jobs/{job_id}/events` rejestruje subskrybenta przed
+  odczytem historii i deduplikuje ramki po trwałym numerze sekwencji joba, więc
+  zdarzenie powstałe w trakcie replayu trafia do klienta dokładnie raz. Pierwsza
+  ramka `event: stream_meta` jawnie opisuje retencję: `historyTruncated`,
+  `persistedEvents`, `earliestSeq`/`latestSeq` oraz `replayUnavailable` (gdy
+  `Last-Event-ID`/`after_seq` wskazuje poza zachowany zakres). Limit transkryptu
+  jest teraz naprawdę egzekwowany przez magazyn SQLite (licznik
+  `stored_bytes`), a obcięcie transkryptu nie zatrzymuje już licznika zdarzeń
+  ani sekwencji SSE. `TaskResumeResponse` zyskuje addytywne pola `scheduled` i
+  `dispatched`, rozdzielające przyjęcie żądania od faktycznego uruchomienia
+  próby.
+
 - **Faza 9 (T029): jawne wznowienie taska i opcjonalny strumień SSE zdarzeń** —
   `resume_task` jako opcjonalna capability grafowa (`id`, `graphId`, `taskId`,
   `resumeId?`), delegowana przez `POST /v1/runs/{run_id}/tasks/{task_id}/resume`

@@ -8,6 +8,40 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG Phase 9 review fixes (P9-001…P9-005)** — pre-merge corrections to
+  the Phase 9 work, no architectural change:
+  - **Truthful resume (P9-001).** A finished run no longer hides a resume: the
+    new session-scoped `TaskGraphExecutionManager` starts a fresh run for the
+    persisted graph through the normal run lifecycle (same store, policy,
+    capacity and events — no second scheduler). `resume_task` is now async and
+    returns `accepted` / `scheduled` / `dispatched` separately; the legacy
+    `willDispatch` mirrors actual scheduling. `accepted: true` no longer implies
+    that the task runs, and with `SubagentPolicy` OFF the resume is accepted with
+    `scheduled`/`dispatched` false and `reason: subagents_disabled`.
+  - **Deterministic derived states (P9-002).** `derived_states()` is a monotone
+    fixpoint over the dependency graph: the result no longer depends on the order
+    of `graph.tasks`/`graph.dependencies`, `completed`/`failed` conditions over a
+    permanently blocked predecessor become `blocked_by_condition` instead of
+    deadlocking the executor, and `success` dependents still inherit
+    `blocked_by_failure`.
+  - **Atomic resume (P9-003).** New `TaskGraphStore.resume_and_save()` commits
+    the idempotency key and the resumed snapshot in one `BEGIN IMMEDIATE`
+    transaction; a crash can no longer leave a `resumeId` without a resumed
+    graph, and a retry with the same key finishes the operation.
+  - **SSE replay/live race and durable sequence (P9-004).** The FONE SSE stream
+    registers its subscriber before reading history and deduplicates by the
+    job's durable sequence, so an event recorded during the initial replay is
+    delivered exactly once.
+  - **Explicit SSE retention semantics (P9-005, variant A).** `job_events`
+    persistence no longer stops counting events after truncation (durations and
+    sequence stay monotonic, and the truncation limit is now actually applied by
+    the SQLite store). The stream starts with an `event: stream_meta` frame
+    carrying `historyTruncated`, `persistedEvents`, `earliestSeq`/`latestSeq` and
+    `replayUnavailable`, and documents that `Last-Event-ID` replays only the
+    persisted range. FONE `TaskResumeResponse` gains additive `scheduled` /
+    `dispatched` fields. See `website/src/content/docs/library/task-graph.md`
+    and `website/src/content/docs/guides/automation-rpc.md`.
+
 ### Added
 
 - **Subagent policy, autonomy and parent-input mediation (Task DAG Phase 8)** —

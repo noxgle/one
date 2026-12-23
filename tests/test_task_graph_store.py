@@ -266,3 +266,60 @@ def test_phase9_migration_adds_backoff_columns_and_resume_ledger(tmp_path: Path)
         store.record_resume("g1", "res-1", "b", "at-2")
     assert store.get_resume("g1", "res-1")["taskId"] == "a"
     assert store.get_resume("g1", "missing") is None
+
+
+def test_resume_and_save_is_atomic_on_graph_write_failure(tmp_path: Path) -> None:
+    """T043 / P9-003: reserve resumeId + snapshot graph in ONE transaction.
+
+    Today record_resume() commits alone, then save_graph() is a second
+    transaction: if the graph write fails, a resumeId record survives without
+    a resumed graph, and a retry reports idempotent=true for a failed task.
+    """
+    store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
+    graph = _graph()
+    store.save_graph(graph)
+    stored = store.load_graph(graph.graph_id)
+    assert stored is not None
+    failed_task = TaskGraph.from_dict({
+        **stored.to_dict(),
+        "tasks": [{**stored.tasks[0].to_dict(), "status": "failed", "externalState": "known"},
+                  stored.tasks[1].to_dict()],
+    })
+    store.save_graph(failed_task)
+    resumed_task = TaskGraph.from_dict({
+        **failed_task.to_dict(),
+        "revision": failed_task.revision + 1,
+        "tasks": [{**failed_task.tasks[0].to_dict(), "status": "pending"}, failed_task.tasks[1].to_dict()],
+    })
+
+    original_write = TaskGraphStore._write_graph
+
+    def failing_write(conn, snapshot):  # noqa: ANN001
+        raise RuntimeError("disk full")
+
+    TaskGraphStore._write_graph = staticmethod(failing_write)
+    try:
+        with pytest.raises(RuntimeError, match="disk full"):
+            store.resume_and_save("res-1", graph.graph_id, "a", "at-old", resumed_task)
+    finally:
+        TaskGraphStore._write_graph = staticmethod(original_write)
+
+    # Nothing partially committed: no idempotency key, graph still failed.
+    assert store.get_resume(graph.graph_id, "res-1") is None
+    still_failed = store.load_graph(graph.graph_id)
+    assert still_failed is not None
+    assert still_failed.task("a").status is TaskStatus.FAILED
+
+    # Retry with the same key succeeds and moves the graph to pending atomically.
+    outcome = store.resume_and_save("res-1", graph.graph_id, "a", "at-old", resumed_task)
+    assert outcome["idempotent"] is False
+    recorded = store.get_resume(graph.graph_id, "res-1")
+    assert recorded is not None and recorded["taskId"] == "a"
+    final = store.load_graph(graph.graph_id)
+    assert final is not None
+    assert final.task("a").status is TaskStatus.PENDING
+    assert final.revision == resumed_task.revision
+
+    # Same key for a different task is rejected and changes nothing.
+    with pytest.raises(ValueError, match="already bound"):
+        store.resume_and_save("res-1", graph.graph_id, "b", "at-old", resumed_task)

@@ -45,9 +45,13 @@ class TaskGraphExecutor:
         scheduler: GraphScheduler | None = None,
         dispatcher: TaskDispatcher | None = None,
         emit: Callable[[dict[str, Any]], None] | None = None,
+        on_dispatch: Callable[[str, str, str], None] | None = None,
     ) -> None:
         self.parent = parent
         self.store = store
+        # Optional hook fired right after a task gets a brand-new attempt; the
+        # session-owned execution manager uses it to report truthful dispatch.
+        self.on_dispatch = on_dispatch
         self.policy = SubagentPolicy.from_session(parent)
         self.scheduler = scheduler or GraphScheduler(policy=self.policy)
         self.emit = emit or getattr(parent, "_emit", None)
@@ -253,6 +257,11 @@ class TaskGraphExecutor:
                     attempts_by_task[node.task_id] = attempt_id
                     self._save(graph)
                     self._emit_event("task_started", graph, node.task_id, attempt_id)
+                    if self.on_dispatch is not None:
+                        try:
+                            self.on_dispatch(graph.graph_id, node.task_id, attempt_id)
+                        except Exception:
+                            pass
                     handle = asyncio.create_task(self.dispatcher.execute_task(
                         graph.task(node.task_id),
                         graph_id=graph.graph_id,

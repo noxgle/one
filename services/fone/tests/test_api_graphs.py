@@ -79,7 +79,7 @@ class StubWorker:
                     "reason": "external_state_unknown"}
         return {"accepted": True, "idempotent": False, "graphId": graph_id,
                 "taskId": task_id, "resumeId": resume_id, "status": "pending",
-                "willDispatch": True}
+                "scheduled": True, "dispatched": True, "willDispatch": True}
 
 
 def _client(tmp_path: Path, worker: StubWorker | None) -> tuple[TestClient, StubWorker | None, Job]:
@@ -380,6 +380,7 @@ def test_resume_task_delegates_to_one_and_maps_conflicts(tmp_path: Path) -> None
         assert ok.status_code == 200
         body = ok.json()
         assert body["accepted"] is True and body["willDispatch"] is True
+        assert body["scheduled"] is True and body["dispatched"] is True
         assert body["run_id"] == "run-1"
         conflict = client.post(
             "/v1/runs/run-1/tasks/unknown-state/resume",
@@ -433,6 +434,9 @@ def test_job_events_stream_replays_persisted_events_with_ids_and_filter(tmp_path
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/event-stream")
         text = response.text
+        assert "event: stream_meta\n" in text
+        assert '"historyTruncated":false' in text
+        assert '"replayUnavailable":false' in text
         assert "id: 1\nevent: task_started\n" in text
         assert "id: 3\nevent: task_started\n" in text
         assert "task_completed" not in text

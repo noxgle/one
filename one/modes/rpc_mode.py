@@ -534,7 +534,7 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 if not isinstance(task_id, str) or not task_id:
                     raise ValueError("taskId is required")
                 resume_id = cmd.get("resumeId")
-                output(success(cid, ctype, resume_task_service(
+                output(success(cid, ctype, await resume_task_service(
                     session, graph_id, task_id, resume_id=resume_id,
                 )))
             elif ctype in {"cancel_run", "cancel_run_subtree"}:
