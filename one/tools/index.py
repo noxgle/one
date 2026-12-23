@@ -206,7 +206,8 @@ all_tools: dict[str, ToolDef] = {
                 "preset":{"type":"string"},"model":{"type":"string"},
                 "tools":{"type":"array","items":{"type":"string"}},
                 "mcpServers":{"type":"array","items":{"type":"string"}},
-                "timeoutSec":{"type":"integer","minimum":0,"maximum":86400}
+                "timeoutSec":{"type":"integer","minimum":0,"maximum":86400},
+                "retryBackoffSec":{"type":"integer","minimum":0,"maximum":3600}
             },"required":["id","title"],"additionalProperties":False}}
         },"required":["tasks"],"additionalProperties":False},
     ),

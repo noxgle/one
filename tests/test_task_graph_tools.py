@@ -83,8 +83,10 @@ async def test_task_graph_status_and_replan_roundtrip(tmp_path: Path) -> None:
     assert status["ok"] is True and status["available"] is True
     assert [t["taskId"] for t in status["page"]["tasks"]] == ["t1", "t2"]
     assert status["page"]["states"]["t2"]["derived"] == "blocked"
+    # ``execute: false`` keeps this a persistence/validation round-trip.
     replanned = await agent._execute_tool_by_name("task_graph_replan", {
         "graphId": graph_id,
+        "execute": False,
         "addTasks": [{"id": "t3", "title": "Third", "dependsOn": ["t2"]}],
     })
     assert replanned["ok"] is True and replanned["revision"] == 2

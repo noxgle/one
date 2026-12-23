@@ -556,6 +556,8 @@ Base URL: `http://127.0.0.1:8080`. Wszystkie żądania JSON:
 | `GET` | `/v1/jobs/{job_id}/task-graph` | Task DAG joba (odczyt z ONE, bez lokalnej kopii) |
 | `GET` | `/v1/runs/{run_id}/task-graph` | Task DAG runu (`session_id`, `graph_id`, `revision`) |
 | `POST` | `/v1/runs/{run_id}/tasks/{task_id}/cancel` | Delegacja `cancel_task` do ONE |
+| `POST` | `/v1/runs/{run_id}/tasks/{task_id}/resume` | Delegacja jawnego, idempotentnego `resume_task` (409 dla nieznanego stanu) |
+| `GET` | `/v1/jobs/{job_id}/events` | Opcjonalny strumień SSE zdarzeń joba (`after_seq`/`Last-Event-ID`, filtr `types`) – tylko ścieżka push, bez locka workera; pierwsza ramka `stream_meta` opisuje retencję (`historyTruncated`/`replayUnavailable`) |
 | `GET`/`PUT` | `/v1/sessions/{id}/subagent-policy` | Odczyt/zmiana `SubagentPolicy` (`global`/`run`) przez RPC |
 | `GET` | `/v1/sessions/{id}/pending-parent-inputs` | Oczekujące pytania subagentów (`request_parent_input`) |
 | `POST` | `/v1/sessions/{id}/parent-inputs/{requestId}/answer` | Odpowiedź na parent input (idempotentna, nigdy nie zatwierdza narzędzia) |

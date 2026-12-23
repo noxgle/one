@@ -12,6 +12,40 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Added
 
+- **Poprawki po drugim przeglądzie Phase 9 (R9-004/R9-005/R9-006)** — metadane
+  strumienia SSE są teraz pierwszym elementem produkowanym przez
+  `JobManager.job_event_stream()` po zarejestrowaniu subskrybenta, więc nie mogą
+  być nieaktualne względem zdarzenia z okna połączenia. Limit transkryptu jest
+  liczony w bajtach UTF-8 również po restarcie magazynu
+  (`LENGTH(CAST(event_json AS BLOB))`). Błąd `append_events()` nie ginie już
+  cicho: metadane zawierają `persistenceGap`, `persistedThroughSeq`,
+  `latestProducedSeq` i `persistenceFailures`, a po luce strumień wysyła świeżą
+  ramkę `stream_meta`, żeby klient mógł wznowić po najwyższej wyprodukowanej
+  sekwencji.
+
+- **Poprawki po przeglądzie Phase 9 (P9-004/P9-005, T044/T045/T058/T060)** —
+  strumień SSE `GET /v1/jobs/{job_id}/events` rejestruje subskrybenta przed
+  odczytem historii i deduplikuje ramki po trwałym numerze sekwencji joba, więc
+  zdarzenie powstałe w trakcie replayu trafia do klienta dokładnie raz. Pierwsza
+  ramka `event: stream_meta` jawnie opisuje retencję: `historyTruncated`,
+  `persistedEvents`, `earliestSeq`/`latestSeq` oraz `replayUnavailable` (gdy
+  `Last-Event-ID`/`after_seq` wskazuje poza zachowany zakres). Limit transkryptu
+  jest teraz naprawdę egzekwowany przez magazyn SQLite (licznik
+  `stored_bytes`), a obcięcie transkryptu nie zatrzymuje już licznika zdarzeń
+  ani sekwencji SSE. `TaskResumeResponse` zyskuje addytywne pola `scheduled` i
+  `dispatched`, rozdzielające przyjęcie żądania od faktycznego uruchomienia
+  próby.
+
+- **Faza 9 (T029): jawne wznowienie taska i opcjonalny strumień SSE zdarzeń** —
+  `resume_task` jako opcjonalna capability grafowa (`id`, `graphId`, `taskId`,
+  `resumeId?`), delegowana przez `POST /v1/runs/{run_id}/tasks/{task_id}/resume`
+  (409 dla `accepted: false`, np. `external_state_unknown`; 503 bez capability).
+  Nowy `GET /v1/jobs/{job_id}/events` to opcjonalny strumień SSE nad
+  zapisanymi/na żywo `job_events`: ramki `id:`/`event:`/`data:`, wznowienie
+  przez `after_seq` lub `Last-Event-ID`, filtr `types`, zakończenie po statusie
+  terminalnym joba lub `max_seconds`; czyta wyłącznie ścieżkę push i nie
+  pozyskuje locka workera ani nie wysyła RPC. FONE nadal nie przechowuje grafu.
+
 - **Adapter polityki subagentów, mediacji pytań i approval (sekcja 19, T037)** —
   opcjonalne capabilities `get_subagent_policy`, `set_subagent_policy`,
   `get_pending_parent_inputs`, `answer_parent_input` oraz

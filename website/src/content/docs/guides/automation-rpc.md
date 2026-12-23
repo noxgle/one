@@ -42,7 +42,7 @@ and is answered with `data`:
 ```json
 {"id":"h1","type":"response","command":"get_protocol_info","success":true,
  "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
-         "oneVersion":"0.1.180","capabilities":["abort","prompt","wait_for_idle","..."]}}
+         "oneVersion":"0.1.182","capabilities":["abort","prompt","wait_for_idle","..."]}}
 ```
 
 - `protocolVersion` is the **framing** version: JSON-lines commands on stdin,
@@ -147,13 +147,31 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
   `stale: true` with an empty page instead of mixing revisions.
 - `cancel_task` (`graphId`, `taskId`) cancels a live attempt or a persisted
   unfinished logical task; it never cancels unrelated tasks.
+- `resume_task` (`graphId`, `taskId`, optional `resumeId`) explicitly resumes a
+  failed/interrupted task with known external state; unknown external state is
+  refused (`reason: external_state_unknown`), and the same `resumeId` is
+  idempotent for the same task and rejected for a different one. The response
+  separates `accepted` (request persisted), `scheduled` (a graph run owns the
+  graph) and `dispatched` (a new `TaskAttempt` was created); `accepted: true`
+  never claims that the task is running. Idempotency and the resumed snapshot
+  are committed atomically, and the run is owned by a session-scoped execution
+  manager, so a resume works after the original run ended or after a restart.
+- `task_graph_replan` also reports `scheduled`, `dispatched`, `readyCount` and
+  `executionState` (`running` | `idle_with_ready_tasks` |
+  `waiting_dependencies` | `finished`); `execute: false` persists without
+  starting work. `readyCount` never means that a task already runs.
+- Dependency conditions are the closed set `success` | `completed` | `failed`
+  (no expressions); retry backoff is per-task `retryBackoffSec`, surfaced as
+  `retryNotBefore`; `blockedByCondition` and `retryBackoffActive` appear in graph
+  metrics.
 - `run_tree_page` reads the current/last run; `run_history_page` reads a specific
   historical `runId` (`available: false` when unknown). The two are not
   interchangeable.
 - Graph progress events `task_ready`, `task_started`, `task_progress`,
   `task_completed`, `task_failed`, `task_blocked`, `task_interrupted` and the
   admission events `task_dispatch_paused` / `task_dispatch_resumed` carry
-  `graphId`, `revision`, `taskId`, `attemptId` and bounded summaries. `agent_start`
+  `graphId`, `revision`, `taskId`, `attemptId` and bounded summaries; explicit
+  resumes emit `task_resumed`. `agent_start`
   and `agent_end` carry `runId` so a client maps a job to a run explicitly.
 - Graph commands are additive capabilities listed by `get_protocol_info`;
   a build without them answers `Unknown command` like any other command. See

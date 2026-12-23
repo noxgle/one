@@ -69,6 +69,7 @@ class RpcCommand(BaseModel):
     graphId: str | None = Field(None, description="ID grafu (get_task_graph*, cancel_task).")
     taskId: str | None = Field(None, description="ID zadania (cancel_task).")
     runId: str | None = Field(None, description="ID historycznego runu (run_history_page).")
+    resumeId: str | None = Field(None, description="Idempotency key jawnego resume_task.")
     offset: int | None = Field(None, description="Offset stronicowania.")
     limit: int | None = Field(None, description="Limit stronicowania.")
     revision: int | None = Field(None, description="Oczekiwana rewizja snapshotu.")
@@ -84,7 +85,7 @@ class RpcCommand(BaseModel):
     resolution: str | None = Field(None, description="Rozstrzygnięcie parent input.")
 
     _OPTIONAL_GRAPH_FIELDS = (
-        "graphId", "taskId", "runId", "offset", "limit", "revision",
+        "graphId", "taskId", "runId", "resumeId", "offset", "limit", "revision",
         "enabled", "scope", "requestId", "cancelled", "resolution",
         "approvalId", "approved", "reason", "epoch",
     )
@@ -505,6 +506,26 @@ class TaskCancelResponse(BaseModel):
     accepted: bool
     graphId: str
     taskId: str
+    run_id: str | None = None
+
+
+class TaskResumeResponse(BaseModel):
+    """Wynik delegacji jawnego wznowienia taska do ONE.
+
+    ``accepted`` = żądanie zapisane, ``scheduled`` = przebieg grafu przejął graf,
+    ``dispatched`` = powstała nowa próba zadania. ONE nie deklaruje dispatchu,
+    który nie nastąpił (np. przy wyłączonej polityce subagentów).
+    """
+    accepted: bool
+    idempotent: bool = False
+    graphId: str
+    taskId: str
+    resumeId: str | None = None
+    status: str | None = None
+    reason: str | None = None
+    scheduled: bool = False
+    dispatched: bool = False
+    willDispatch: bool = False
     run_id: str | None = None
 
 

@@ -8,6 +8,79 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG Phase 9 review fixes (P9-001…P9-005)** — pre-merge corrections to
+  the Phase 9 work, no architectural change:
+  - **Truthful resume (P9-001).** A finished run no longer hides a resume: the
+    new session-scoped `TaskGraphExecutionManager` starts a fresh run for the
+    persisted graph through the normal run lifecycle (same store, policy,
+    capacity and events — no second scheduler). `resume_task` is now async and
+    returns `accepted` / `scheduled` / `dispatched` separately; the legacy
+    `willDispatch` mirrors actual scheduling. `accepted: true` no longer implies
+    that the task runs, and with `SubagentPolicy` OFF the resume is accepted with
+    `scheduled`/`dispatched` false and `reason: subagents_disabled`.
+  - **Deterministic derived states (P9-002).** `derived_states()` is a monotone
+    fixpoint over the dependency graph: the result no longer depends on the order
+    of `graph.tasks`/`graph.dependencies`, `completed`/`failed` conditions over a
+    permanently blocked predecessor become `blocked_by_condition` instead of
+    deadlocking the executor, and `success` dependents still inherit
+    `blocked_by_failure`.
+  - **Atomic resume (P9-003).** New `TaskGraphStore.resume_and_save()` commits
+    the idempotency key and the resumed snapshot in one `BEGIN IMMEDIATE`
+    transaction; a crash can no longer leave a `resumeId` without a resumed
+    graph, and a retry with the same key finishes the operation.
+  - **SSE replay/live race and durable sequence (P9-004).** The FONE SSE stream
+    registers its subscriber before reading history and deduplicates by the
+    job's durable sequence, so an event recorded during the initial replay is
+    delivered exactly once.
+  - **Explicit SSE retention semantics (P9-005, variant A).** `job_events`
+    persistence no longer stops counting events after truncation (durations and
+    sequence stay monotonic, and the truncation limit is now actually applied by
+    the SQLite store). The stream starts with an `event: stream_meta` frame
+    carrying `historyTruncated`, `persistedEvents`, `earliestSeq`/`latestSeq` and
+    `replayUnavailable`, and documents that `Last-Event-ID` replays only the
+    persisted range. FONE `TaskResumeResponse` gains additive `scheduled` /
+    `dispatched` fields. See `website/src/content/docs/library/task-graph.md`
+    and `website/src/content/docs/guides/automation-rpc.md`.
+
+- **Task DAG Phase 9 — round 2 (R9-001…R9-007, L1)** — second review pass on the
+  Phase 9 commit, again without architectural change:
+  - **Dispatch correlation (R9-001).** `TaskGraphExecutionManager` tracks one
+    expectation per `(graph_id, task_id, resume_id)` with the attempt baseline
+    taken before the resume. `dispatched: true` only appears when a *new*
+    attempt for the resumed task exists: dispatching another task, a run that
+    ends without dispatch and a live executor that merely exists no longer
+    count. The live-executor path observes the same signal instead of assuming
+    `dispatched = target_live`.
+  - **Fail-closed policy read.** If `SubagentPolicy` cannot be read, a resume
+    reports `scheduled: false`, `dispatched: false` with
+    `reason: policy_read_error` instead of silently allowing dispatch.
+  - **Atomic ledger on every path (R9-002).** `resume_and_save()` (one SQLite
+    transaction for the idempotency key and the snapshot) is now used for every
+    `resumeId`, including resumes observed by a live executor.
+  - **Multi-blocker determinism (R9-003).** `derived_states()` computes the
+    failure-blocked and condition-blocked sets independently to a fixpoint and
+    then classifies with a documented precedence (`blocked_by_failure` wins),
+    so graphs with several independent blockers no longer depend on task order.
+  - **SSE (R9-004/005/006).** `stream_meta` is produced by the stream itself
+    after the subscription (never before it); the transcript byte limit is
+    recomputed from UTF-8 byte length after a store restart; a failed
+    `append_events` is signalled (`persistenceGap`, `persistedThroughSeq`,
+    `latestProducedSeq`, `persistenceFailures`) and triggers a fresh
+    `stream_meta` frame instead of disappearing.
+  - **Replan executes work (L1).** `task_graph_replan` delegates to the session
+    execution manager: a running graph adopts the new revision in place, an
+    idle graph starts a run only when `ready` work exists, and `execute: false`
+    persists without executing. The response adds `readyCount`,
+    `executionState` (`running`/`idle_with_ready_tasks`/`waiting_dependencies`/
+    `finished`), `scheduled` and `dispatched`. `TaskGraphStore` refuses to
+    overwrite a newer revision with a stale snapshot, so an in-flight executor
+    cannot erase a replan.
+  - One executor per `graph_id`: a second start reuses the live run, and
+    `_run_task_graph` no longer replaces an active executor reference.
+  - Version `0.1.182` stays the single source; the portal version references
+    were corrected. See `library/task-graph.md` and
+    `guides/automation-rpc.md`.
+
 ### Added
 
 - **Subagent policy, autonomy and parent-input mediation (Task DAG Phase 8)** —
@@ -243,6 +316,27 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `FONE_PROTOCOL_HANDSHAKE=false` skips the query and `FONE_PROTOCOL_TIMEOUT` bounds
   it. Guide:
   *Automation with RPC* → *Protocol handshake*.
+
+- **Task DAG Phase 9: dependency conditions, retry backoff and explicit resume** —
+  dependency conditions are now the closed set `success` | `completed` |
+  `failed` (no expressions evaluated as code; `failed` enables cleanup/
+  compensation tasks that run only when the predecessor terminally failed).
+  Tasks may set `retryBackoffSec` (0–3600, default 0): a failed attempt eligible
+  for retry records `retryNotBefore` and is not redispatched before that time.
+  A `failed`-condition dependency whose predecessor succeeded is derived
+  `blocked_by_condition` (not runnable, not a failed task). New RPC
+  `resume_task` (`graphId`, `taskId`, optional `resumeId`) explicitly returns a
+  safely terminated task with known external state to `pending` (new attempt,
+  preserved trace, bounded `maxAttempts` extension); `external_state="unknown"`
+  is always refused. `resumeId` is idempotent per graph and bound to one task
+  (persisted `resume_requests` ledger, sidecar schema v2 with additive
+  `retry_backoff_sec`/`retry_not_before` columns). Graph metrics add
+  `blockedByCondition` and `retryBackoffActive`. FONE exposes
+  `POST /v1/runs/{run_id}/tasks/{task_id}/resume` and an optional
+  `GET /v1/jobs/{job_id}/events` SSE stream over persisted/live `job_events`
+  (`after_seq`/`Last-Event-ID`, `types` filter, no worker RPC/lock). Dynamic
+  task splitting and agent profiles are designed in ADR-006 (deferred
+  implementation, T027). See `website/src/content/docs/library/task-graph.md`.
 
 ### Fixed
 

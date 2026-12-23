@@ -700,6 +700,13 @@ class SessionWorker:
             "cancel_task", bypass_lock=True, graphId=graph_id, taskId=task_id
         )
 
+    async def resume_task(self, graph_id: str, task_id: str,
+                          resume_id: str | None = None) -> dict[str, Any]:
+        fields: dict[str, Any] = {"graphId": graph_id, "taskId": task_id}
+        if resume_id:
+            fields["resumeId"] = resume_id
+        return await self._graph_command("resume_task", bypass_lock=True, **fields)
+
     async def run_history_page(self, run_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
         return await self._graph_command("run_history_page", runId=run_id, offset=offset, limit=limit)
 

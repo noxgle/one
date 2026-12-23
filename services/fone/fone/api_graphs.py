@@ -8,10 +8,12 @@ udaje pustego grafu.
 """
 from __future__ import annotations
 
-from collections.abc import Callable
+import json
+from collections.abc import AsyncIterator, Callable
 from typing import TYPE_CHECKING, Any
 
-from fastapi import APIRouter, Path, Query
+from fastapi import APIRouter, Path, Query, Request
+from fastapi.responses import StreamingResponse
 
 from .errors import (
     CODE_CONFLICT,
@@ -26,6 +28,7 @@ from .models import (
     ExecutionTreeResponse,
     TaskCancelResponse,
     TaskGraphResponse,
+    TaskResumeResponse,
 )
 from .sessions import SessionNotFoundError, SessionRegistry
 from .worker import (
@@ -191,5 +194,90 @@ def build_graphs_router(
         if isinstance(result, dict) and result.get("accepted") is False:
             raise ApiError(409, CODE_CONFLICT, f"Task is already terminal: {task_id}")
         return {**result, "run_id": run_id}
+
+    @router.post("/runs/{run_id}/tasks/{task_id}/resume", response_model=TaskResumeResponse)
+    async def resume_run_task(
+        run_id: str,
+        task_id: str = Path(..., min_length=1),
+        session_id: str | None = Query(None),
+        graph_id: str | None = Query(None),
+        resume_id: str | None = Query(None),
+    ) -> dict[str, Any]:
+        """Delegate an explicit, idempotent task resume to ONE.
+
+        Unknown external state is refused by ONE (``accepted: false``, HTTP 409);
+        the same ``resume_id`` is idempotent.  FONE stores no graph state.
+        """
+        if not run_id:
+            raise ApiError(422, CODE_VALIDATION, "run_id is required")
+        if session_id is None:
+            raise ApiError(422, CODE_VALIDATION, "session_id query parameter is required")
+        if not graph_id:
+            raise ApiError(422, CODE_VALIDATION, "graph_id query parameter is required")
+        worker = _worker_for_session(session_id)
+        try:
+            result = await worker.resume_task(graph_id, task_id, resume_id)
+        except (GraphFeatureUnavailable, WorkerDeadError, WorkerNotRunningError,
+                ControlCommandError, TimeoutError) as exc:
+            raise _map_error(exc) from exc
+        if isinstance(result, dict) and result.get("accepted") is False:
+            reason = str(result.get("reason") or "not_resumable")
+            raise ApiError(409, CODE_CONFLICT, f"Task cannot be resumed: {reason}")
+        return {**result, "run_id": run_id}
+
+    @router.get("/jobs/{job_id}/events")
+    async def job_events_stream(
+        request: Request,
+        job_id: str,
+        after_seq: int = Query(0, ge=0),
+        types: str | None = Query(None, description="Comma-separated event types filter"),
+        max_seconds: float = Query(30.0, ge=0.1, le=300.0),
+    ) -> StreamingResponse:
+        """Optional SSE stream of persisted/live job events (no worker RPC/lock).
+
+        Replays ``job_events`` after ``after_seq`` and forwards new push events
+        until the job is terminal (or ``max_seconds`` elapses). Each frame has
+        an SSE ``id`` (job sequence number) and ``event`` equal to the event
+        type, so a client can reconnect with ``Last-Event-ID``.
+        """
+        job = job_manager.job_for_graph(job_id)
+        if job is None:
+            raise ApiError(404, CODE_NOT_FOUND, f"Job not found: {job_id}")
+        allowed = {item.strip() for item in types.split(",") if item.strip()} if types else None
+        start = after_seq
+        last_event_id = request.headers.get("last-event-id")
+        if last_event_id is not None and last_event_id.strip().isdigit():
+            start = max(start, int(last_event_id.strip()))
+
+        async def frames() -> AsyncIterator[str]:
+            yield ": connected\n\n"
+            # The stream itself subscribes first and produces ``stream_meta``
+            # after the subscription (R9-004), so metadata can never be stale
+            # relative to an event recorded in the connection window.
+            async for seq, event in job_manager.job_event_stream(
+                job_id, after_seq=start, max_seconds=max_seconds,
+            ):
+                if seq == "__stream_meta__":
+                    meta_data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                    yield f"event: stream_meta\ndata: {meta_data}\n\n"
+                    continue
+                event_type = str(event.get("type") or "event")
+                if allowed is not None and event_type not in allowed:
+                    continue
+                if await request.is_disconnected():
+                    return
+                data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                yield f"id: {seq}\nevent: {event_type}\ndata: {data}\n\n"
+            yield "event: end\ndata: {}\n\n"
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     return router

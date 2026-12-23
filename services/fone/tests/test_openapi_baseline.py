@@ -69,6 +69,10 @@ ADDED_ALLOWED: dict[str, str] = {
     "components.schemas.TaskGraphNode": "T022 (DTO zadania DAG)",
     "components.schemas.TaskGraphResponse": "T022 (DTO Task DAG)",
     "components.schemas.TaskCancelResponse": "T022 (DTO cancel_task)",
+    # Faza 9 (T029): jawne, idempotentne wznowienie taska i opcjonalny strumień SSE.
+    "paths./v1/runs/{run_id}/tasks/{task_id}/resume": "T029 (resume_task)",
+    "paths./v1/jobs/{job_id}/events": "T029 (opcjonalny SSE job events)",
+    "components.schemas.TaskResumeResponse": "T029 (DTO resume_task)",
     # Faza 8 (sekcja 19, T037): addytywne endpointy polityki, mediacji i approval.
     "paths./v1/sessions/{session_id}/subagent-policy": "T037 (polityka subagentów)",
     "paths./v1/sessions/{session_id}/pending-parent-inputs": "T037 (oczekujące pytania do rodzica)",

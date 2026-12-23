@@ -175,7 +175,211 @@ def cancel_task(session: Any, graph_id: str, task_id: str) -> dict[str, Any]:
     return {"accepted": bool(outcome.get("cancelled")), "graphId": graph_id, "taskId": task_id}
 
 
+def execution_state(session: Any, graph: Any) -> dict[str, Any]:
+    """Describe the execution state of one graph with a closed value set.
+
+    ``executionState`` is one of ``running``, ``idle_with_ready_tasks``,
+    ``waiting_dependencies`` and ``finished``.  ``readyCount`` describes
+    schedulability, never that work already started (L1/T081).
+    """
+    from one.core.task_graph_execution_manager import execution_manager
+
+    manager = execution_manager(session)
+    states = derived_states(graph)
+    ready = [task_id for task_id, item in states.items() if item["derived"] == "ready"]
+    running = manager.is_running(graph.graph_id)
+    if running:
+        state = "running"
+    elif ready:
+        state = "idle_with_ready_tasks"
+    elif all(item["derived"] in ("completed", "failed", "cancelled", "interrupted",
+                                 "blocked_by_failure", "blocked_by_condition")
+             for item in states.values()):
+        state = "finished"
+    else:
+        state = "waiting_dependencies"
+    from one.core.task_graph_scheduler import GraphScheduler
+
+    return {
+        "executionState": state,
+        "readyCount": len(ready),
+        "running": running,
+        "finished": bool(GraphScheduler().is_finished(graph)),
+    }
+
+
+async def replan_and_resume(
+    session: Any, graph: Any, *, previous: Any = None, execute: bool = True,
+) -> dict[str, Any]:
+    """Replan visibility + truthful execution report (L1/T079/T081).
+
+    The graph snapshot was already validated and persisted by the caller.  A
+    live run adopts the new revision in place; otherwise a new run is started
+    only when there is ``ready`` work and ``SubagentPolicy`` admits it.  A graph
+    with no ready work never starts an empty run.
+    """
+    from one.core.task_graph_execution_manager import execution_manager
+
+    manager = execution_manager(session)
+    info = execution_state(session, graph)
+    result: dict[str, Any] = {
+        "scheduled": False, "dispatched": False,
+        "readyCount": info["readyCount"], "finished": info["finished"],
+        "executionState": info["executionState"],
+    }
+    if not execute:
+        result["reason"] = "execute_false"
+        return result
+    if previous is not None and manager.apply_replan(previous, graph):
+        result["scheduled"] = True
+        result["executionState"] = "running"
+        return result
+    if result["readyCount"] == 0:
+        result["reason"] = "no_ready_tasks"
+        return result
+    # New work: let the manager start a run and report whether it dispatched.
+    ready_ids = [task_id for task_id, item in derived_states(graph).items()
+                 if item["derived"] == "ready"]
+    baseline = {attempt.attempt_id for task_id in ready_ids
+                for attempt in graph.attempts_for(task_id)}
+    target = ready_ids[0]
+    outcome = await manager.start(
+        graph, target_task_id=target, baseline=baseline, await_dispatch=True,
+    )
+    result.update({
+        "scheduled": bool(outcome.get("scheduled")),
+        "dispatched": bool(outcome.get("dispatched")),
+    })
+    if outcome.get("reason"):
+        result["reason"] = outcome["reason"]
+    # Recompute after the bounded wait: the run may still be progressing.
+    final = execution_state(session, graph)
+    result["executionState"] = final["executionState"]
+    result["finished"] = final["finished"]
+    return result
+
+
+async def resume_task(
+    session: Any,
+    graph_id: str,
+    task_id: str,
+    *,
+    resume_id: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly resume a safely-interrupted/failed logical task.
+
+    Refuses ``external_state == "unknown"`` (never auto-resumed); the same
+    ``resumeId`` is idempotent, and the next dispatch creates a new attempt.
+
+    The response separates the three stages truthfully (T050/T067): ``accepted``
+    means the request was validated and persisted, ``scheduled`` means an
+    execution run owns the graph, and ``dispatched`` means a brand-new
+    ``TaskAttempt`` was actually created for *this* task.  A dispatch of another
+    task, the end of a run without dispatch and the mere presence of a live
+    executor never produce ``dispatched: true``.
+    """
+    if not isinstance(graph_id, str) or not graph_id:
+        raise ValueError("graph_id must be a non-empty string")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id must be a non-empty string")
+    if resume_id is not None and (not isinstance(resume_id, str) or not resume_id or len(resume_id) > 128):
+        raise ValueError("resume_id must be a non-empty string of at most 128 chars")
+    store = _store(session)
+    if store is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    from one.core.task_graph_execution_manager import execution_manager
+
+    manager = execution_manager(session)
+    if resume_id is not None:
+        existing = store.get_resume(graph_id, resume_id)
+        if existing is not None:
+            if existing["taskId"] != task_id:
+                raise ValueError(
+                    f"resumeId {resume_id} is already bound to task {existing['taskId']}"
+                )
+            return {
+                "accepted": True, "idempotent": True, "graphId": graph_id,
+                "taskId": existing["taskId"], "resumeId": resume_id,
+                "reason": "already_recorded", "willDispatch": False,
+                "scheduled": manager.is_running(graph_id), "dispatched": False,
+            }
+    live_graph = manager.active_graph(graph_id)
+    target_live = live_graph is not None
+    graph = live_graph if target_live else store.load_graph(graph_id)
+    if graph is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    if task_id not in graph.task_map:
+        raise KeyError(f"Unknown task_id: {task_id}")
+
+    scheduler = GraphScheduler()
+    previous_attempt = graph.latest_attempt_for(task_id)
+    baseline = {attempt.attempt_id for attempt in graph.attempts_for(task_id)}
+    outcome = scheduler.resume_task(graph, task_id, resume_id=resume_id)
+    if not outcome.get("applied"):
+        return {
+            "accepted": False, "idempotent": bool(outcome.get("idempotent")),
+            "graphId": graph_id, "taskId": task_id, "resumeId": resume_id,
+            "reason": outcome.get("reason", "not_resumable"),
+            "status": outcome.get("status"),
+            "willDispatch": False, "scheduled": False, "dispatched": False,
+        }
+    previous_attempt_id = previous_attempt.attempt_id if previous_attempt is not None else ""
+    # P9-003 / T071: the idempotency key and the resumed snapshot are committed
+    # together on every resume path, including a live executor.
+    if resume_id is not None:
+        stored = store.resume_and_save(
+            resume_id, graph_id, task_id, previous_attempt_id, graph,
+        )
+        if stored.get("idempotent") and not stored.get("repaired"):
+            return {
+                "accepted": True, "idempotent": True, "graphId": graph_id,
+                "taskId": task_id, "resumeId": resume_id,
+                "reason": "already_recorded", "status": graph.task(task_id).status.value,
+                "willDispatch": False, "scheduled": manager.is_running(graph_id),
+                "dispatched": False,
+            }
+    elif target_live:
+        executor = manager.executor_for(graph_id)
+        if executor is not None:
+            executor._save(graph)  # noqa: SLF001
+    else:
+        store.save_graph(graph)
+
+    emit = getattr(session, "_emit", None)
+    if callable(emit):
+        try:
+            emit({"type": "task_resumed", "graphId": graph_id, "revision": graph.revision,
+                  "taskId": task_id, "resumeId": resume_id,
+                  "previousAttemptId": previous_attempt_id or None})
+        except Exception:
+            pass
+
+    try:
+        outcome_run = await manager.start(
+            graph, target_task_id=task_id, baseline=baseline,
+            resume_id=resume_id, await_dispatch=True,
+        )
+    except Exception as exc:  # noqa: BLE001 - resume stays accepted, never false dispatch
+        outcome_run = {"scheduled": False, "dispatched": False,
+                       "reason": f"execution_manager_unavailable:{exc.__class__.__name__}"}
+    scheduled = bool(outcome_run.get("scheduled"))
+    dispatched = bool(outcome_run.get("dispatched"))
+    result = {
+        "accepted": True, "idempotent": False, "graphId": graph_id, "taskId": task_id,
+        "resumeId": resume_id, "status": graph.task(task_id).status.value,
+        "maxAttempts": graph.task(task_id).max_attempts,
+        "scheduled": scheduled, "dispatched": dispatched,
+        # Legacy field kept additive: it now mirrors actual scheduling instead
+        # of claiming a dispatch that may not have happened.
+        "willDispatch": scheduled,
+    }
+    reason = outcome_run.get("reason")
+    if reason:
+        result["reason"] = reason
+    return result
+
+
 __all__ = [
     "MAX_GRAPH_PAGE_SIZE", "cancel_task", "create_task_graph", "graph_page",
-    "graph_summary", "load_task_graph", "save_task_graph",
+    "graph_summary", "load_task_graph", "resume_task", "save_task_graph",
 ]

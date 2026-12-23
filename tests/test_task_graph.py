@@ -52,7 +52,9 @@ def test_bounds_and_validation_of_fields() -> None:
     with pytest.raises(ValueError, match="self-dependency"):
         TaskDependency("a", "a")
     with pytest.raises(ValueError, match="condition"):
-        TaskDependency("a", "b", condition="completed")
+        TaskDependency("a", "b", condition="expr(status == 'completed')")
+    assert TaskDependency("a", "b", condition="completed").condition == "completed"
+    assert TaskDependency("a", "b", condition="failed").condition == "failed"
     long_text = "x" * (MAX_TEXT_CHARS + 100)
     node = TaskNode("a", "A", result_summary=long_text)
     assert len(node.result_summary) == MAX_TEXT_CHARS
@@ -157,3 +159,22 @@ def test_metrics_compute_observed_overlap_and_finished_for_blocked_chain() -> No
     assert metrics["concurrency"]["observedOverlapUnknown"] is False
     assert metrics["finished"] is True
     assert metrics["blockedByFailure"] == 1
+
+
+def test_metrics_report_condition_blocked_and_retry_backoff_tasks() -> None:
+    from one.core.task_graph_metrics import graph_metrics
+
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(
+            TaskNode("ok", "Ok", status=TaskStatus.COMPLETED),
+            TaskNode("cleanup", "Cleanup", status=TaskStatus.PENDING),
+            TaskNode("waits", "Waits", status=TaskStatus.PENDING, retry_backoff_sec=30,
+                     retry_not_before=10_000_000_000.0),
+        ),
+        dependencies=(TaskDependency("cleanup", "ok", condition="failed"),),
+    )
+    metrics = graph_metrics(graph)
+    assert metrics["blockedByCondition"] == 1
+    assert metrics["retryBackoffActive"] == 1  # only the pending task with retryNotBefore
+    assert metrics["readyCount"] == 0

@@ -313,3 +313,93 @@ def test_save_flushes_buffered_events(tmp_path: Path) -> None:
     assert loaded is not None
     assert loaded.events_count == len(events)
     assert job_store.get_events(job.job_id) == events
+
+
+def test_job_event_stream_reports_history_truncation_and_replay_gap(tmp_path: Path) -> None:
+    """T045 / P9-005 variant A: SSE exposes truncated history and replay gaps.
+
+    After the transcript byte limit is hit, subsequent events are not stored.
+    A client asking for an older sequence cannot replay that history, so the
+    stream metadata must say so explicitly instead of silently omitting it.
+    """
+    sqlite_store = SQLiteStore(tmp_path)
+    sqlite_store.migrate()
+    registry = SessionRegistry(tmp_path)
+    sid = registry.create().session_id
+    job_store = SQLiteJobStore(
+        sqlite_store,
+        session_provider=registry.get,
+        max_transcript_bytes=300,
+        flush_every=1,
+        flush_interval=0.0,
+    )
+    from fone.jobs import Job, JobManager
+
+    job = Job(session_id=sid, message="historii")
+    job_store.save(job)
+    manager = JobManager(registry, job_store, one_home_dir=tmp_path / "one-home")
+    events = [{"type": "task_started", "graphId": "g1", "taskId": f"t{i}", "pad": "x" * 80}
+              for i in range(10)]
+    for event in events:
+        manager._record_event(job, event)
+    job_store.flush_events(job.job_id)
+    stored = job_store.get_events(job.job_id)
+    assert 0 < len(stored) < len(events)
+
+    meta = manager.job_event_stream_meta(job.job_id, after_seq=0)
+    assert meta["historyTruncated"] is True
+    assert meta["eventsCount"] == len(events)
+    assert meta["earliestSeq"] == 1
+    assert meta["replayUnavailable"] is False
+
+    # A reconnect whose Last-Event-ID points beyond the persisted prefix
+    # cannot replay that history: flagged explicitly.
+    gap = manager.job_event_stream_meta(job.job_id, after_seq=len(stored) + 3)
+    assert gap["replayUnavailable"] is True
+    assert gap["historyTruncated"] is True
+    assert gap["requestedAfterSeq"] == len(stored) + 3
+
+    # Unknown job is still an error.
+    import pytest as _pytest
+
+    from fone.jobs import JobNotFoundError
+
+    with _pytest.raises(JobNotFoundError):
+        manager.job_event_stream_meta("missing", after_seq=0)
+
+
+def test_transcript_byte_limit_counts_utf8_bytes_after_store_restart(tmp_path: Path) -> None:
+    """T076 / R9-005: the byte limit stays a real UTF-8 byte limit after restart."""
+    sqlite_store = SQLiteStore(tmp_path)
+    sqlite_store.migrate()
+    registry = SessionRegistry(tmp_path)
+    sid = registry.create().session_id
+    path = sqlite_store.db_path
+    job_store = SQLiteJobStore(
+        sqlite_store, session_provider=registry.get,
+        max_transcript_bytes=400, flush_every=1, flush_interval=0.0,
+    )
+    job = Job(session_id=sid, message="unicode")
+    job_store.save(job)
+    # Multibyte payloads: 100 characters but ~300 bytes each.
+    events = [{"type": "message_delta", "delta": "ż" * 50 + "🙂" * 25} for _ in range(4)]
+    job_store.append_events(job.job_id, events)
+    job_store.flush_events(job.job_id)
+    stored_before = job_store.get_events(job.job_id)
+    assert 0 < len(stored_before) < len(events)
+
+    # Restart: a brand-new store instance over the same SQLite file.
+    restarted = SQLiteStore(tmp_path)
+    restarted.migrate()
+    job_store2 = SQLiteJobStore(
+        restarted, session_provider=registry.get,
+        max_transcript_bytes=400, flush_every=1, flush_interval=0.0,
+    )
+    assert Path(path).exists()
+    truncated = job_store2.append_events(job.job_id, [{"type": "message_delta", "delta": "ż" * 60}])
+    # The limit was already reached in bytes; characters alone would have room.
+    assert truncated is True
+    stored_after = job_store2.get_events(job.job_id)
+    total_bytes = sum(len(json.dumps(e, ensure_ascii=False).encode("utf-8")) for e in stored_after)
+    assert total_bytes <= 400
+    assert len(stored_after) == len(stored_before)

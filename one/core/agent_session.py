@@ -610,6 +610,9 @@ class AgentSession:
         self._run_node_id: str | None = None
         self._last_run_context: RunContext | None = None
         self._task_graph_executor: Any = None
+        # ADR-007: session-owned lifecycle for graph runs (see
+        # one/core/task_graph_execution_manager.py).  Lazily created.
+        self._task_graph_execution_manager: Any = None
         self._is_streaming = False
         self._is_compacting = False
         self._compaction_generation = 0
@@ -976,20 +979,15 @@ class AgentSession:
         if self._is_subagent():
             prompt += (
                 "\n\n# Subagent Mediation\n"
-                "You are an autonomous subagent: ask_user is unavailable and you never talk to the human "
-                "directly. You work within the assigned task and policy boundaries. If essential context or "
-                "a task decision is missing, call request_parent_input with a concise question, reason, "
-                "optional recommendation and alternatives. Its answer returns to this same task attempt. "
-                "request_parent_input is not tool approval; gated tool calls still use the approval gate."
+                "You are a subagent: ask_user is unavailable. For missing context or a task decision call "
+                "request_parent_input (not tool approval; gated calls still use the approval gate)."
             )
         else:
             prompt += (
                 "\n\n# Subagent Policy and Mediation\n"
-                "You are the Main Agent and the only human-facing surface. Subagents never call ask_user; "
-                "they send request_parent_input questions through you. When their autonomy and your own "
-                "configuration allow it, consolidate a human decision through ask_user; otherwise adopt "
-                "only a safe reversible recommendation they supplied, or leave the task explicitly blocked. "
-                "Never auto-approve a tool call because a subagent asked for context."
+                "You are the only human-facing surface: subagents send request_parent_input through you. "
+                "Consolidate via ask_user when autonomy allows, else adopt a safe reversible recommendation "
+                "or block. Never treat parent input as tool approval."
             )
 
         if self.tool_approval_enabled and self._approval_tools:
@@ -3862,14 +3860,39 @@ class AgentSession:
         summary.setdefault("content", [{"type": "text", "text": _bounded_graph_summary_text(summary)}])
         return summary
 
-    async def _run_task_graph(self, graph: Any) -> dict[str, Any]:
+    async def _run_graph_lifecycle(
+        self, graph: Any, *, on_dispatch: Any = None, on_task_result: Any = None,
+    ) -> dict[str, Any]:
+        """Run a graph through the normal run lifecycle (manager entry point).
+
+        Used by ``TaskGraphExecutionManager`` to start a new run for an already
+        persisted graph (explicit resume or post-restart) without creating a
+        second scheduler or bypassing the session's run ownership.
+        """
+        if self._run_context is None:
+            outcome = await self._run_operation(
+                lambda: self._run_task_graph(
+                    graph, on_dispatch=on_dispatch, on_task_result=on_task_result,
+                ),
+                final_state=_task_graph_node_state,
+            )
+            return outcome if isinstance(outcome, dict) else {}
+        return await self._run_task_graph(
+            graph, on_dispatch=on_dispatch, on_task_result=on_task_result,
+        )
+
+    async def _run_task_graph(
+        self, graph: Any, *, on_dispatch: Any = None, on_task_result: Any = None,
+    ) -> dict[str, Any]:
         """Execute *graph* and return the bounded tool summary."""
         try:
             from one.core.task_graph_executor import TaskGraphExecutor
             from one.core.task_graph_service import load_task_graph
 
             store = self.session_manager.task_graph_store() if hasattr(self.session_manager, "task_graph_store") else None
-            executor = TaskGraphExecutor(self, store=store, emit=self._emit)
+            executor = TaskGraphExecutor(self, store=store, emit=self._emit,
+                                         on_dispatch=on_dispatch,
+                                         on_task_result=on_task_result)
             self._task_graph_executor = executor
             try:
                 outcome = await executor.run_graph(graph)
@@ -3925,7 +3948,11 @@ class AgentSession:
         if not isinstance(graph_id, str) or not graph_id:
             return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
         from one.core.task_graph_executor import apply_replan
-        from one.core.task_graph_service import load_task_graph, save_task_graph
+        from one.core.task_graph_service import (
+            load_task_graph,
+            replan_and_resume,
+            save_task_graph,
+        )
 
         graph = load_task_graph(self, graph_id)
         if graph is None:
@@ -3941,9 +3968,28 @@ class AgentSession:
             save_task_graph(self, replanned)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}
+        execute = args.get("execute", True)
+        if not isinstance(execute, bool):
+            return {"ok": False, "error": "'execute' must be a boolean",
+                    "errorType": "InvalidTaskGraphReplan"}
+        # L1/T079: a replan is not execution.  Ask the manager to make the new
+        # revision visible to a live run or to start a run for the new ready
+        # work, and report truthfully whether any attempt started.
+        try:
+            execution = await replan_and_resume(self, replanned, previous=graph, execute=execute)
+        except Exception as exc:  # noqa: BLE001 - the replan is already persisted
+            execution = {"scheduled": False, "dispatched": False,
+                         "reason": f"execution_manager_unavailable:{exc.__class__.__name__}"}
+        summary = replanned.to_summary()
         return {"ok": True, "graphId": replanned.graph_id, "revision": replanned.revision,
-                "statusCounts": replanned.to_summary()["statusCounts"],
-                "content": [{"type": "text", "text": _bounded_graph_summary_text(replanned.to_summary())}]}
+                "statusCounts": summary["statusCounts"],
+                "readyCount": execution.get("readyCount"),
+                "finished": execution.get("finished"),
+                "executionState": execution.get("executionState"),
+                "scheduled": bool(execution.get("scheduled")),
+                "dispatched": bool(execution.get("dispatched")),
+                "reason": execution.get("reason"),
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(summary)}]}
 
     async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         from one.core.task_dispatcher import resolve_spawn

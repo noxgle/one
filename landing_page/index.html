@@ -220,6 +220,8 @@ section{padding:96px 0}
 .mode-card .mode-name{font-family:var(--mono);font-size:.875rem;font-weight:600;margin-bottom:8px;color:var(--accent)}
 .mode-card .mode-desc{font-size:.8125rem;color:var(--text-secondary);line-height:1.55}
 .mode-card .mode-tag{display:inline-block;font-family:var(--mono);font-size:.625rem;color:var(--text-muted);background:var(--bg-surface);padding:2px 8px;border-radius:4px;margin-top:12px;border:1px solid var(--border)}
+.api-grid{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border);border-radius:var(--radius-lg);overflow:hidden;border:1px solid var(--border)}
+.shape-grid{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border);border-radius:var(--radius-lg);overflow:hidden;border:1px solid var(--border)}
 .showcase-section{padding:96px 0}
 .showcase-box{
   background:var(--bg-elevated);border:1px solid var(--border);border-radius:var(--radius-lg);
@@ -322,6 +324,8 @@ footer .container{display:flex;justify-content:space-between;align-items:center;
   .feature-block.reverse .feature-visual{order:2}
   .modes-grid{grid-template-columns:1fr 1fr}
   .control-grid{grid-template-columns:1fr}
+  .api-grid{grid-template-columns:1fr 1fr}
+  .shape-grid{grid-template-columns:1fr 1fr}
   .install-section .install-grid{grid-template-columns:1fr}
   .oss-grid{grid-template-columns:1fr 1fr}
   .pipeline{flex-direction:column;gap:0}
@@ -333,6 +337,8 @@ footer .container{display:flex;justify-content:space-between;align-items:center;
   .nav-links.open{display:flex;flex-direction:column;position:absolute;top:var(--nav-h);left:0;right:0;background:rgba(10,10,11,.96);backdrop-filter:blur(16px);padding:24px;gap:20px;border-bottom:1px solid var(--border)}
   .modes-grid{grid-template-columns:1fr}
   .oss-grid{grid-template-columns:1fr}
+  .api-grid{grid-template-columns:1fr}
+  .shape-grid{grid-template-columns:1fr}
   .hero{padding-top:calc(var(--nav-h) + 48px);padding-bottom:48px}
   section{padding:64px 0}
   footer .container{flex-direction:column;align-items:flex-start}
@@ -356,6 +362,7 @@ footer .container{display:flex;justify-content:space-between;align-items:center;
       <li><a href="#features">Features</a></li>
       <li><a href="#how-it-works">How it works</a></li>
       <li><a href="#modes">Modes</a></li>
+      <li><a href="#api">API</a></li>
       <li><a href="#install">Install</a></li>
       <li><a href="https://one.noxgle.com/docs/" target="_blank" rel="noopener">Docs</a></li>
       <li><a href="https://github.com/noxgle/one" target="_blank" rel="noopener" class="nav-cta">View on GitHub</a></li>
@@ -664,6 +671,173 @@ footer .container{display:flex;justify-content:space-between;align-items:center;
   </div>
 </section>
 
+<section id="shapes">
+  <div class="container">
+    <div class="fade-up">
+      <div class="section-label">Execution shapes</div>
+      <h2 class="section-title">One agent, a main agent with children, or a task graph.</h2>
+      <p class="section-desc">All three shapes run on the same session runtime, the same capability policy, and the same evidence trail. You are not switching tools &mdash; you are choosing how wide the work is spread.</p>
+    </div>
+    <div class="shape-grid fade-up">
+      <div class="mode-card">
+        <div class="mode-name">Single agent</div>
+        <div class="mode-desc">One session, one loop: plan, act with tools, verify, report. Step limits and the run budget are captured when a run starts, so a long task cannot quietly outrun its own ceiling.</div>
+        <div class="mode-tag">plan &middot; execute &middot; verify</div>
+      </div>
+      <div class="mode-card">
+        <div class="mode-name">Main agent + subagents</div>
+        <div class="mode-desc"><code style="font-family:var(--mono);color:var(--text-primary)">spawn_subagent</code> hands a bounded subtask to an isolated child session with its own preset, model, tool list and MCP access &mdash; always intersected with the parent ceiling. Children never face the human directly; their questions come back through the main agent.</div>
+        <div class="mode-tag">subagents.maxConcurrent &middot; maxDepth</div>
+      </div>
+      <div class="mode-card">
+        <div class="mode-name">Task DAG orchestration</div>
+        <div class="mode-desc"><code style="font-family:var(--mono);color:var(--text-primary)">task_graph_create</code> stores a durable acyclic graph of up to 64 tasks with dependencies, priorities, and per-task attempts. A deterministic scheduler decides what is ready; only pending tasks can be replanned.</div>
+        <div class="mode-tag">&lt;session&gt;.jsonl.tasks</div>
+      </div>
+    </div>
+    <div class="feature-block reverse fade-up">
+      <div class="feature-text">
+        <div class="section-label">Same runtime, wider fan-out</div>
+        <h2>Delegate without handing out permissions.</h2>
+        <p>A child gets a capability ceiling, not a fresh permission set: the parent's policy, the CLI ceiling and the child preset are intersected at execution time. A Task DAG lives beside the session, keeps running and completed tasks immutable, and reports derived states such as ready, blocked, blocked_by_failure, and blocked_waiting_input instead of guessing them.</p>
+        <p style="margin-bottom:0"><a href="https://one.noxgle.com/docs/library/task-graph/" target="_blank" rel="noopener">Task DAG orchestration</a> &middot; <a href="https://one.noxgle.com/docs/library/presets/" target="_blank" rel="noopener">Presets and capability policy</a></p>
+      </div>
+      <div class="feature-visual">
+        <div class="feature-code">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div><span class="comment"># One bounded subtask in an isolated child session</span></div>
+          <div>{<span class="json-key">"tool"</span>:<span class="json-str">"spawn_subagent"</span>,<span class="json-key">"args"</span>:{</div>
+          <div>&nbsp;&nbsp;<span class="json-key">"task"</span>:<span class="json-str">"inspect the RPC contract"</span>,</div>
+          <div>&nbsp;&nbsp;<span class="json-key">"preset"</span>:<span class="json-str">"explore"</span>}}</div>
+          <div>&nbsp;</div>
+          <div><span class="comment"># A durable dependency graph, executed through subagents</span></div>
+          <div>{<span class="json-key">"tool"</span>:<span class="json-str">"task_graph_create"</span>,<span class="json-key">"args"</span>:{</div>
+          <div>&nbsp;&nbsp;<span class="json-key">"title"</span>:<span class="json-str">"release prep"</span>,<span class="json-key">"tasks"</span>:[</div>
+          <div>&nbsp;&nbsp;&nbsp;{<span class="json-key">"id"</span>:<span class="json-str">"tests"</span>,<span class="json-key">"title"</span>:<span class="json-str">"Run the full suite"</span>},</div>
+          <div>&nbsp;&nbsp;&nbsp;{<span class="json-key">"id"</span>:<span class="json-str">"docs"</span>,<span class="json-key">"title"</span>:<span class="json-str">"Regenerate inventories"</span>,</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="json-key">"dependsOn"</span>:[<span class="json-str">"tests"</span>]},</div>
+          <div>&nbsp;&nbsp;&nbsp;{<span class="json-key">"id"</span>:<span class="json-str">"package"</span>,<span class="json-key">"title"</span>:<span class="json-str">"Build artifacts"</span>,</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="json-key">"dependsOn"</span>:[<span class="json-str">"tests"</span>,<span class="json-str">"docs"</span>],</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="json-key">"maxAttempts"</span>:<span class="json-bool">2</span>,<span class="json-key">"preset"</span>:<span class="json-str">"readonly"</span>}]}}</div>
+          <div>&nbsp;</div>
+          <div><span class="comment"># Inspect it: derived views, never stored states</span></div>
+          <div>{<span class="json-key">"tool"</span>:<span class="json-str">"task_graph_status"</span>}</div>
+          <div><span class="comment"># ready &middot; blocked &middot; blocked_by_failure &middot; blocked_waiting_input</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
+<section id="api">
+  <div class="container">
+    <div class="fade-up">
+      <div class="section-label">Interfaces for code</div>
+      <h2 class="section-title">Script it. Embed it. Orchestrate it.</h2>
+      <p class="section-desc">ONE is a Python package before it is a command. Import the agent and drive it from your own process, read its JSON output, or hold a long-lived session open over JSON-lines &mdash; the same tools, presets, budgets, approvals, and sessions every mode shares. Put the agent behind HTTP with the FONE service and reach it as a job queue.</p>
+    </div>
+    <div class="api-grid fade-up">
+      <div class="mode-card">
+        <div class="mode-name">Python API</div>
+        <div class="mode-desc">Import <code style="font-family:var(--mono);color:var(--text-primary)">one</code>: await <code style="font-family:var(--mono);color:var(--text-primary)">create_agent_session()</code>, subscribe to session events, prompt, steer, compact, abort, and read run pages through the helpers in <code style="font-family:var(--mono);color:var(--text-primary)">one.core.sdk</code>.</div>
+        <div class="mode-tag">pip install one-agent</div>
+      </div>
+      <div class="mode-card">
+        <div class="mode-name">JSON output</div>
+        <div class="mode-desc">Machine-readable session messages plus a bounded <code style="font-family:var(--mono);color:var(--text-primary)">run</code> object. Previews stay bounded while full tool and MCP results remain in session evidence sidecars.</div>
+        <div class="mode-tag">one --mode json &middot; one run --json</div>
+      </div>
+      <div class="mode-card">
+        <div class="mode-name">RPC protocol</div>
+        <div class="mode-desc">JSON-lines commands on stdin &mdash; <code style="font-family:var(--mono);color:var(--text-primary)">prompt</code>, <code style="font-family:var(--mono);color:var(--text-primary)">get_state</code>, <code style="font-family:var(--mono);color:var(--text-primary)">wait_for_idle</code>, <code style="font-family:var(--mono);color:var(--text-primary)">abort</code>, <code style="font-family:var(--mono);color:var(--text-primary)">get_protocol_info</code> &mdash; answered by streamed event frames. Framing is protocol version 1.</div>
+        <div class="mode-tag">one --mode rpc</div>
+      </div>
+      <div class="mode-card">
+        <div class="mode-name">FONE service</div>
+        <div class="mode-desc">Self-hosted FastAPI and SQLite service that turns the RPC pipe into an async job API: sessions, prompts, jobs, steering, attachments, SSE event streams, Bearer auth, and rate limits, plus <code style="font-family:var(--mono);color:var(--text-primary)">/health</code>, <code style="font-family:var(--mono);color:var(--text-primary)">/ready</code>, <code style="font-family:var(--mono);color:var(--text-primary)">/metrics</code>.</div>
+        <div class="mode-tag">services/fone &middot; HTTP + SSE</div>
+      </div>
+    </div>
+    <div class="feature-block fade-up">
+      <div class="feature-text">
+        <div class="section-label">Python API</div>
+        <h2>Embed the agent in your own process.</h2>
+        <p><code style="font-family:var(--mono);color:var(--text-primary)">create_agent_session()</code> wires auth storage, the model registry, settings, resources, and a JSONL session, then hands back a live <code style="font-family:var(--mono);color:var(--text-primary)">AgentSession</code> you subscribe to and drive directly. Events arrive as plain dictionaries, so a worker, a notebook, or a test harness consumes exactly what the TUI does.</p>
+        <p style="margin-bottom:0"><a href="https://one.noxgle.com/docs/library/runs/" target="_blank" rel="noopener">Run inspection helpers</a> &middot; <a href="https://one.noxgle.com/docs/library/architecture/" target="_blank" rel="noopener">Event loop architecture</a></p>
+      </div>
+      <div class="feature-visual">
+        <div class="feature-code">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div><span class="comment"># pip install one-agent</span></div>
+          <div><span class="flag">import</span> asyncio</div>
+          <div><span class="flag">from</span> one <span class="flag">import</span> create_agent_session</div>
+          <div>&nbsp;</div>
+          <div><span class="flag">async def</span> main():</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;agent = <span class="flag">await</span> create_agent_session({<span class="string">"cwd"</span>: <span class="string">"/srv/app"</span>})</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;session = agent[<span class="string">"session"</span>]</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;off = session.subscribe(<span class="flag">lambda</span> event: print(event[<span class="string">"type"</span>]))</div>
+          <div>&nbsp;</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="flag">await</span> session.prompt(<span class="string">"fix the failing auth test"</span>)</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="flag">await</span> session.wait_for_idle()</div>
+          <div>&nbsp;&nbsp;&nbsp;&nbsp;<span class="flag">await</span> session.dispose()</div>
+          <div>&nbsp;</div>
+          <div>asyncio.run(main())</div>
+        </div>
+      </div>
+    </div>
+    <div class="feature-block reverse fade-up">
+      <div class="feature-text">
+        <div class="section-label">RPC protocol</div>
+        <h2>Long-lived sessions over JSON-lines.</h2>
+        <p>Send one command per line, read one frame per event. <code style="font-family:var(--mono);color:var(--text-primary)">get_protocol_info</code> reports the framing version, the ONE version, and the capability list, so an orchestrator can negotiate before it sends work. Approval requests, steering, and run cancellation ride the same channel.</p>
+        <p style="margin-bottom:0"><a href="https://one.noxgle.com/docs/guides/automation-rpc/" target="_blank" rel="noopener">RPC guide and framing rules</a></p>
+      </div>
+      <div class="feature-visual">
+        <div class="feature-code">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div><span class="comment"># Commands in, event frames out</span></div>
+          <div><span class="cmd">printf</span> <span class="string">'%s\n'</span> \</div>
+          <div>&nbsp;&nbsp;<span class="string">'{"id":"h1","type":"get_protocol_info"}'</span> \</div>
+          <div>&nbsp;&nbsp;<span class="string">'{"id":"p1","type":"prompt","message":"fix tests"}'</span> \</div>
+          <div>&nbsp;&nbsp;<span class="string">'{"id":"w1","type":"wait_for_idle"}'</span> <span class="flag">|</span> one --mode rpc</div>
+          <div>&nbsp;</div>
+          <div><span class="comment"># One response frame</span></div>
+          <div>{<span class="json-key">"type"</span>:<span class="json-str">"response"</span>,<span class="json-key">"command"</span>:<span class="json-str">"get_protocol_info"</span>,</div>
+          <div>&nbsp;<span class="json-key">"success"</span>:<span class="json-bool">true</span>,<span class="json-key">"data"</span>:{<span class="json-key">"protocolVersion"</span>:1,</div>
+          <div>&nbsp;&nbsp;<span class="json-key">"oneVersion"</span>:<span class="json-str">"0.1.180"</span>,<span class="json-key">"capabilities"</span>:[<span class="json-str">"abort"</span>,</div>
+          <div>&nbsp;&nbsp;<span class="json-str">"prompt"</span>,<span class="json-str">"wait_for_idle"</span>,<span class="json-str">"..."</span>]}}</div>
+        </div>
+      </div>
+    </div>
+    <div class="feature-block fade-up">
+      <div class="feature-text">
+        <div class="section-label">FONE service</div>
+        <h2>Reach the agent over HTTP.</h2>
+        <p><code style="font-family:var(--mono);color:var(--text-primary)">fone</code> lives in <code style="font-family:var(--mono);color:var(--text-primary)">services/fone</code>: a FastAPI and SQLite service that keeps ONE workers alive and exposes them as jobs. Create a session, submit a prompt, poll the job, stream events, steer or abort mid-turn. It is a separate package with its own version, it never imports ONE, and the only contract between them is JSON-lines over <code style="font-family:var(--mono);color:var(--text-primary)">one --mode rpc</code>. Self-hosted &mdash; Docker Compose behind your own host, your own Bearer keys, your own model credentials.</p>
+        <p style="margin-bottom:0"><a href="https://one.noxgle.com/docs/library/fone-service/" target="_blank" rel="noopener">FONE service guide</a> &middot; <a href="https://github.com/noxgle/one/tree/main/services/fone" target="_blank" rel="noopener">services/fone on GitHub</a></p>
+      </div>
+      <div class="feature-visual">
+        <div class="feature-code">
+          <button class="copy-btn" onclick="copyCode(this)">Copy</button>
+          <div><span class="comment"># docker compose up -d &rarr; 127.0.0.1:8080, FONE_API_KEYS</span></div>
+          <div><span class="cmd">curl</span> -X POST localhost:8080/v1/sessions \</div>
+          <div>&nbsp;&nbsp;-H <span class="string">"Authorization: Bearer $FONE_KEY"</span></div>
+          <div>&nbsp;</div>
+          <div><span class="cmd">curl</span> -X POST localhost:8080/v1/sessions/&lt;session_id&gt;/prompts \</div>
+          <div>&nbsp;&nbsp;-H <span class="string">'content-type: application/json'</span> \</div>
+          <div>&nbsp;&nbsp;-d <span class="string">'{"message":"fix the failing auth test"}'</span></div>
+          <div>&nbsp;</div>
+          <div><span class="comment"># 202 &mdash; {"job_id":"…","session_id":"…","status":"queued"}</span></div>
+          <div><span class="cmd">curl</span> <span class="string">"localhost:8080/v1/jobs/&lt;job_id&gt;?include_transcript=true"</span></div>
+          <div>&nbsp;&nbsp;-H <span class="string">"Authorization: Bearer $FONE_KEY"</span></div>
+          <div>&nbsp;</div>
+          <div><span class="cmd">curl</span> -N localhost:8080/v1/jobs/&lt;job_id&gt;/events <span class="comment"># SSE</span></div>
+        </div>
+      </div>
+    </div>
+  </div>
+</section>
+
 <section class="showcase-section">
   <div class="container">
     <div class="fade-up">
@@ -835,7 +1009,7 @@ one --help</pre>
       <div class="built-by-label">Updated by <strong>one</strong></div>
       <div class="built-by-meta">Autonomous terminal agent &middot; <span class="build-status">Task: landing page &middot; Status: completed</span></div>
       <div class="built-by-runtime">
-        agent <code>one 0.1.180</code> · model: <code>qwen4-iq3s</code> · provider: <code>llama.cpp</code> · updated <code>2026-12-21</code>
+        agent <code>one 0.1.180</code> · model: <code>qwen4-iq3s</code> · provider: <code>llama.cpp</code> · updated <code>2026-12-23</code>
       </div>
     </div>
   </div>
@@ -858,10 +1032,7 @@ const observer=new IntersectionObserver((entries)=>{
 document.querySelectorAll('.fade-up').forEach(el=>observer.observe(el));
 function copyCode(btn){
   const code=btn.parentElement;
-  let text='';
-  code.childNodes.forEach(node=>{
-    if(node.nodeType===3) text+=node.textContent;
-  });
+  const text=[...code.children].filter(el=>el!==btn).map(el=>el.innerText).join('\n').replace(/\u00a0/g,' ').replace(/^[ \t]+$/gm,'');
   navigator.clipboard.writeText(text.trim()).then(()=>showCopied(btn));
 }
 function copyBlock(btn){
