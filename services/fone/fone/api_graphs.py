@@ -251,15 +251,16 @@ def build_graphs_router(
 
         async def frames() -> AsyncIterator[str]:
             yield ": connected\n\n"
-            # Retention semantics (P9-005 variant A): replay is guaranteed only
-            # for the persisted prefix; tell the client explicitly when history
-            # was truncated and whether its cursor falls outside that range.
-            meta = job_manager.job_event_stream_meta(job_id, after_seq=start)
-            meta_data = json.dumps(meta, ensure_ascii=False, separators=(",", ":"))
-            yield f"event: stream_meta\ndata: {meta_data}\n\n"
+            # The stream itself subscribes first and produces ``stream_meta``
+            # after the subscription (R9-004), so metadata can never be stale
+            # relative to an event recorded in the connection window.
             async for seq, event in job_manager.job_event_stream(
                 job_id, after_seq=start, max_seconds=max_seconds,
             ):
+                if seq == "__stream_meta__":
+                    meta_data = json.dumps(event, ensure_ascii=False, separators=(",", ":"))
+                    yield f"event: stream_meta\ndata: {meta_data}\n\n"
+                    continue
                 event_type = str(event.get("type") or "event")
                 if allowed is not None and event_type not in allowed:
                     continue

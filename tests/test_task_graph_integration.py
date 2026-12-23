@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import inspect
 import json
 from pathlib import Path
@@ -660,3 +661,391 @@ async def test_resume_after_restart_uses_manager_and_same_key_is_not_duplicated(
     final = load_task_graph(second, graph.graph_id)
     assert final is not None
     assert len(final.attempts_for("deploy")) == 2
+
+
+# ── Runda 2 / ADR-012: dispatched correlated with the resumed task_id ─────
+
+
+def _failed_graph(agent: Any, tasks: list[dict[str, Any]], attempts: list[dict[str, Any]],
+                  dependencies: list[dict[str, Any]] | None = None) -> Any:
+    """Persist a graph whose tasks already carry terminal/pending states.
+
+    ``tasks`` are stored-shape dicts (``taskId``/``status``/...); the creation
+    call gets the minimal plan shape so limits/validation still apply.
+    """
+    from one.core.task_graph import TaskGraph
+    from one.core.task_graph_service import create_task_graph
+
+    specs = [{"id": task.get("taskId") or task.get("id"),
+              "title": task.get("title") or task.get("taskId") or task.get("id")}
+             for task in tasks]
+    stored = [{**task, "taskId": task.get("taskId") or task.get("id")} for task in tasks]
+    graph = create_task_graph(agent, specs, dependencies=dependencies)
+    store = agent.session_manager.task_graph_store()
+    store.save_graph(TaskGraph.from_dict({
+        **graph.to_dict(), "tasks": stored, "attempts": attempts,
+    }))
+    return graph
+
+
+def _deploy_session(tmp_path: Path, provider_calls: int = 0, *,
+                    graph_tools: bool = False) -> Any:
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from tests.test_subagents import _mk_agent, _Provider
+
+    tools = ["spawn_subagent", "finish"]
+    if graph_tools:
+        tools += ["task_graph_create", "task_graph_status", "task_graph_replan"]
+    agent = _mk_agent(tmp_path, tools=tools)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "hello"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "ok", "goal_success": True}})
+    ] * max(1, provider_calls))}
+    return agent
+
+
+@pytest.mark.asyncio
+async def test_resume_dispatched_ignores_dispatch_of_other_task(tmp_path: Path) -> None:
+    """T066/T067: dispatching another task must not report B as dispatched."""
+    from one.core.task_graph import TaskGraph, build_graph
+    from one.core.task_graph_execution_manager import TaskGraphExecutionManager
+
+    agent = _deploy_session(tmp_path)
+    graph = build_graph("s", [{"id": "a", "title": "A"}, {"id": "b", "title": "B"}])
+    store = agent.session_manager.task_graph_store()
+    store.save_graph(TaskGraph.from_dict({
+        **graph.to_dict(),
+        "tasks": [{"taskId": "a", "title": "A", "status": "failed", "externalState": "known"},
+                  {"taskId": "b", "title": "B", "status": "failed", "externalState": "known"}],
+        "attempts": [{"attemptId": "old-a", "taskId": "a", "number": 1, "status": "failed",
+                      "externalState": "known", "summary": "", "errorSummary": "x"},
+                     {"attemptId": "old-b", "taskId": "b", "number": 1, "status": "failed",
+                      "externalState": "known", "summary": "", "errorSummary": "x"}],
+    }))
+    manager = TaskGraphExecutionManager(agent)
+    persisted = store.load_graph(graph.graph_id)
+    assert persisted is not None
+
+    async def fake_run(g: Any, *, on_dispatch: Any = None,
+                       on_task_result: Any = None) -> dict[str, Any]:
+        # Only task A is (re)dispatched; B never gets a new attempt.
+        if on_dispatch is not None:
+            on_dispatch(g.graph_id, "a", "new-a")
+        return {}
+
+    agent._run_graph_lifecycle = fake_run  # type: ignore[method-assign]
+    outcome = await manager.start(persisted, target_task_id="b",
+                                  baseline={"old-b"}, resume_id="r-b")
+    assert outcome["scheduled"] is True
+    assert outcome["dispatched"] is False
+    assert outcome["reason"] == "no_dispatch"
+    assert not any(a.attempt_id == "new-a" for a in [])  # no phantom attempt for B
+    final = store.load_graph(graph.graph_id)
+    assert final is not None
+    assert [a.attempt_id for a in final.attempts_for("b")] == ["old-b"]
+
+
+@pytest.mark.asyncio
+async def test_resume_reports_no_dispatch_when_graph_ends_blocked(tmp_path: Path) -> None:
+    """T066/T067: a run that ends without dispatching B reports dispatched=false."""
+    from one.core.task_graph_service import resume_task
+
+    agent = _deploy_session(tmp_path)
+    graph = _failed_graph(
+        agent,
+        [{"id": "a", "title": "A", "status": "interrupted", "externalState": "unknown"},
+         {"id": "b", "title": "B", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old-a", "taskId": "a", "number": 1, "status": "interrupted",
+          "externalState": "unknown", "summary": "", "errorSummary": "timeout"},
+         {"attemptId": "old-b", "taskId": "b", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+        dependencies=[{"taskId": "b", "dependsOn": "a"}],
+    )
+    outcome = await resume_task(agent, graph.graph_id, "b", resume_id="blocked-1")
+    assert outcome["accepted"] is True
+    assert outcome["scheduled"] is True
+    assert outcome["dispatched"] is False
+    assert outcome["reason"] in {"no_dispatch", "dispatch_pending"}
+    stored = agent.session_manager.task_graph_store().load_graph(graph.graph_id)
+    assert stored is not None
+    assert [a.attempt_id for a in stored.attempts_for("b")] == ["old-b"]
+
+
+@pytest.mark.asyncio
+async def test_resume_reports_executor_error_without_dispatch(tmp_path: Path) -> None:
+    """T066/T067: an executor error resolves the wait as dispatched=false."""
+    from one.core.task_graph_service import resume_task
+
+    agent = _deploy_session(tmp_path)
+    graph = _failed_graph(
+        agent,
+        [{"id": "deploy", "title": "Deploy", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old", "taskId": "deploy", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+    )
+
+    async def boom(g: Any, *, on_dispatch: Any = None,
+                   on_task_result: Any = None) -> dict[str, Any]:
+        raise RuntimeError("executor exploded")
+
+    agent._run_graph_lifecycle = boom  # type: ignore[method-assign]
+    outcome = await resume_task(agent, graph.graph_id, "deploy", resume_id="err-1")
+    assert outcome["accepted"] is True
+    assert outcome["scheduled"] is True
+    assert outcome["dispatched"] is False
+    assert outcome["reason"] == "executor_error"
+
+
+@pytest.mark.asyncio
+async def test_resume_dispatched_when_live_executor_creates_new_attempt(tmp_path: Path) -> None:
+    """T068: the live-executor path reports dispatched only after a new attempt."""
+    import json as _json
+    from types import SimpleNamespace
+
+    from one.core.task_graph_service import load_task_graph, resume_task
+    from tests.test_subagents import _Provider
+
+    agent = _deploy_session(tmp_path)
+    graph = _failed_graph(
+        agent,
+        [{"id": "a", "title": "A", "status": "running"},
+         {"id": "b", "title": "B", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old-b", "taskId": "b", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+    )
+    live = agent.session_manager.task_graph_store().load_graph(graph.graph_id)
+    assert live is not None
+    # A live executor exists for this graph and dispatches B shortly after.
+    agent._task_graph_executor = SimpleNamespace(graph=live)
+
+    async def dispatch_b() -> None:
+        await asyncio.sleep(0.05)
+        agent.providers = {"openai": _Provider([
+            _json.dumps({"tool": "finish", "args": {"summary": "b done", "goal_success": True}}),
+        ])}
+        from one.core.task_graph_executor import TaskGraphExecutor
+
+        executor = TaskGraphExecutor(agent, store=agent.session_manager.task_graph_store())
+        executor.graph = live
+        executor.on_dispatch = lambda gid, tid, aid: agent._task_graph_execution_manager and None
+        # Simulate the executor creating the attempt for B.
+        attempt_id = f"{live.graph_id}-b-live"
+        executor.scheduler.mark_dispatched(live, "b", attempt_id=attempt_id)
+        agent._task_graph_execution_manager.notify_dispatch(live.graph_id, "b", attempt_id)
+
+    asyncio.create_task(dispatch_b())
+    outcome = await resume_task(agent, graph.graph_id, "b", resume_id="live-1")
+    assert outcome["accepted"] is True
+    assert outcome["scheduled"] is True
+    assert outcome["dispatched"] is True
+    assert "dispatch" not in str(outcome.get("reason") or "")
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    assert "old-b" in [a.attempt_id for a in stored.attempts_for("b")]
+
+
+@pytest.mark.asyncio
+async def test_resume_policy_read_error_fails_closed(tmp_path: Path) -> None:
+    """T069: a SubagentPolicy read error never becomes scheduled/dispatched."""
+
+    from one.core.subagent_policy import SubagentPolicy
+    from one.core.task_graph_service import resume_task
+
+    agent = _deploy_session(tmp_path)
+    graph = _failed_graph(
+        agent,
+        [{"id": "deploy", "title": "Deploy", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old", "taskId": "deploy", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+    )
+    import inspect
+
+    original = inspect.getattr_static(SubagentPolicy, "from_session")
+
+    def broken(cls, session):  # noqa: ANN001, ARG001
+        raise RuntimeError("policy store unavailable")
+
+    SubagentPolicy.from_session = classmethod(broken)  # type: ignore[method-assign]
+    try:
+        outcome = await resume_task(agent, graph.graph_id, "deploy", resume_id="p-1")
+    finally:
+        # Restore the descriptor exactly as it was (bound classmethod).
+        SubagentPolicy.from_session = original  # type: ignore[method-assign]
+    assert outcome["accepted"] is True
+    assert outcome["scheduled"] is False
+    assert outcome["dispatched"] is False
+    assert outcome["reason"] == "policy_read_error"
+    stored = agent.session_manager.task_graph_store().load_graph(graph.graph_id)
+    assert stored is not None
+    assert [a.attempt_id for a in stored.attempts_for("deploy")] == ["old"]
+
+
+@pytest.mark.asyncio
+async def test_two_concurrent_resumes_of_different_tasks_are_correlated(tmp_path: Path) -> None:
+    """T067: concurrent resumes produce separate, correctly correlated results."""
+    from one.core.task_graph_service import resume_task
+
+    agent = _deploy_session(tmp_path, provider_calls=4)
+    graph = _failed_graph(
+        agent,
+        [{"id": "a", "title": "A", "status": "failed", "externalState": "known"},
+         {"id": "b", "title": "B", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old-a", "taskId": "a", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"},
+         {"attemptId": "old-b", "taskId": "b", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+    )
+    first, second = await asyncio.gather(
+        resume_task(agent, graph.graph_id, "a", resume_id="ra"),
+        resume_task(agent, graph.graph_id, "b", resume_id="rb"),
+    )
+    # Each result is bound to its own task and its own truthful dispatch flag.
+    assert first["taskId"] == "a" and first["graphId"] == graph.graph_id
+    assert second["taskId"] == "b" and second["graphId"] == graph.graph_id
+    stored = agent.session_manager.task_graph_store().load_graph(graph.graph_id)
+    assert stored is not None
+    for outcome, task_id in ((first, "a"), (second, "b")):
+        new_attempts = [a.attempt_id for a in stored.attempts_for(task_id)
+                        if a.attempt_id != f"old-{task_id}"]
+        assert bool(new_attempts) is bool(outcome["dispatched"]), outcome
+    # At least one concurrent resume really ran and both keys are recorded.
+    assert first["dispatched"] or second["dispatched"]
+    assert stored is not None
+    assert agent.session_manager.task_graph_store().get_resume(graph.graph_id, "ra")
+    assert agent.session_manager.task_graph_store().get_resume(graph.graph_id, "rb")
+
+
+@pytest.mark.asyncio
+async def test_replan_executes_new_ready_work(tmp_path: Path) -> None:
+    """T078/T079: a replan on a finished graph starts a new attempt and child session."""
+    import json as _json
+
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _Provider
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "a done", "goal_success": True}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "b done", "goal_success": True}}),
+    ])}
+    first = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "tasks": [{"id": "a", "title": "A"}]})
+    assert first["ok"] is True
+    graph_id = first["graphId"]
+    before = load_task_graph(agent, graph_id)
+    assert before is not None and before.task("a").status is TaskStatus.COMPLETED
+    assert len(before.attempts_for("a")) == 1
+
+    # Replan adds B without dependencies: it must actually run.
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id,
+        "addTasks": [{"id": "b", "title": "B"}],
+    })
+    assert outcome["ok"] is True
+    assert outcome["scheduled"] is True
+    assert outcome["dispatched"] is True
+    assert outcome["executionState"] == "running"
+    for _ in range(100):
+        after = load_task_graph(agent, graph_id)
+        if after is not None and after.task("b").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    after = load_task_graph(agent, graph_id)
+    assert after is not None
+    assert after.task("b").status is TaskStatus.COMPLETED
+    assert len(after.attempts_for("b")) == 1
+    assert after.attempts_for("b")[0].session_id is not None
+
+
+@pytest.mark.asyncio
+async def test_replan_without_ready_work_does_not_start_empty_run(tmp_path: Path) -> None:
+    """T079: a replan with no ready work reports waiting instead of scheduling."""
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    graph = create_task_graph(agent, [
+        {"id": "a", "title": "A", "status": "running"},
+        {"id": "b", "title": "B", "dependsOn": ["a"]},
+    ])
+    store = agent.session_manager.task_graph_store()
+    from one.core.task_graph import TaskGraph
+
+    store.save_graph(TaskGraph.from_dict({
+        **graph.to_dict(),
+        "tasks": [{"taskId": "a", "title": "A", "status": "running"},
+                  {"taskId": "b", "title": "B", "status": "pending"}],
+    }))
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph.graph_id,
+        "addTasks": [{"id": "c", "title": "C", "dependsOn": ["b"]}],
+    })
+    assert outcome["ok"] is True
+    assert outcome["readyCount"] == 0
+    assert outcome["scheduled"] is False and outcome["dispatched"] is False
+    assert outcome["reason"] == "no_ready_tasks"
+    assert outcome["executionState"] == "waiting_dependencies"
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None and stored.task("c").status is TaskStatus.PENDING
+
+
+@pytest.mark.asyncio
+async def test_replan_execute_false_never_runs_work(tmp_path: Path) -> None:
+    """T079: `execute: false` persists the change and reports no execution."""
+    from one.core.task_graph_service import create_task_graph
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    graph = create_task_graph(agent, [{"id": "a", "title": "A"}])
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph.graph_id,
+        "execute": False,
+        "addTasks": [{"id": "b", "title": "B"}],
+    })
+    assert outcome["ok"] is True
+    assert outcome["scheduled"] is False and outcome["dispatched"] is False
+    assert outcome["reason"] == "execute_false"
+    assert outcome["executionState"] == "idle_with_ready_tasks"
+
+
+@pytest.mark.asyncio
+async def test_manager_keeps_one_run_per_graph(tmp_path: Path) -> None:
+    """T080: a second start reuses the live run instead of starting another."""
+    from one.core.task_graph_execution_manager import TaskGraphExecutionManager
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    graph = _failed_graph(
+        agent,
+        [{"id": "a", "title": "A", "status": "failed", "externalState": "known"}],
+        [{"attemptId": "old", "taskId": "a", "number": 1, "status": "failed",
+          "externalState": "known", "summary": "", "errorSummary": "x"}],
+    )
+    persisted = agent.session_manager.task_graph_store().load_graph(graph.graph_id)
+    assert persisted is not None
+    started = asyncio.Event()
+    release = asyncio.Event()
+    runs = {"count": 0}
+
+    async def slow_run(g: Any, *, on_dispatch: Any = None, on_task_result: Any = None) -> dict[str, Any]:
+        runs["count"] += 1
+        started.set()
+        await release.wait()
+        return {}
+
+    agent._run_graph_lifecycle = slow_run  # type: ignore[method-assign]
+    manager = TaskGraphExecutionManager(agent)
+    first = asyncio.create_task(manager.start(persisted, target_task_id="a",
+                                              baseline={"old"}, await_dispatch=False))
+    await asyncio.wait_for(started.wait(), 2)
+    second = await manager.start(persisted, target_task_id="a",
+                                 baseline={"old"}, await_dispatch=False)
+    first.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await first
+    release.set()
+    assert runs["count"] == 1
+    assert second["scheduled"] is True
+    assert second["reason"] == "already_running"

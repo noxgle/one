@@ -457,6 +457,8 @@ async def _live_stream_events(manager: JobManager, job: Job) -> list[str]:
     chunks: list[str] = []
     async for seq, event in manager.job_event_stream(job.job_id, after_seq=0, max_seconds=1.0,
                                                      poll_interval=0.01):
+        if seq == "__stream_meta__":
+            continue
         chunks.append(f"{seq}:{event['type']}")
         if event["type"] == "task_completed":
             break

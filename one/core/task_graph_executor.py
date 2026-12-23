@@ -46,12 +46,17 @@ class TaskGraphExecutor:
         dispatcher: TaskDispatcher | None = None,
         emit: Callable[[dict[str, Any]], None] | None = None,
         on_dispatch: Callable[[str, str, str], None] | None = None,
+        on_task_result: Callable[[str, Any], None] | None = None,
     ) -> None:
         self.parent = parent
         self.store = store
-        # Optional hook fired right after a task gets a brand-new attempt; the
-        # session-owned execution manager uses it to report truthful dispatch.
+        # Optional hooks fired right after a task gets a brand-new attempt and
+        # after its attempt is finalized; the session-owned execution manager
+        # uses them to report truthful dispatch and to wait for one target task.
         self.on_dispatch = on_dispatch
+        self.on_task_result = on_task_result
+        #: Set by the manager once the expected task reached a terminal state.
+        self.stop_requested = False
         self.policy = SubagentPolicy.from_session(parent)
         self.scheduler = scheduler or GraphScheduler(policy=self.policy)
         self.emit = emit or getattr(parent, "_emit", None)
@@ -137,6 +142,11 @@ class TaskGraphExecutor:
                              error=result.error_summary, errorType=result.error_type,
                              externalState=result.external_state)
         self._emit_ready_and_blocked(graph)
+        if self.on_task_result is not None:
+            try:
+                self.on_task_result(task_id, result)
+            except Exception:
+                pass
 
     # ── Main loop ───────────────────────────────────────────────────────
     async def run_graph(
@@ -157,7 +167,7 @@ class TaskGraphExecutor:
         cancel_registry: dict[str, asyncio.Task[Any]] = self._cancel_registry
         started_at = time.monotonic()
         try:
-            while True:
+            while not self.stop_requested:
                 if timeout is not None and time.monotonic() - started_at >= timeout:
                     await self._cancel_active(graph, active, cancel_registry)
                     for task_id, attempt_id in list(attempts_by_task.items()):
@@ -299,17 +309,20 @@ class TaskGraphExecutor:
                         if sleep_for > 0:
                             await asyncio.sleep(sleep_for)
                         continue
-                    # No runnable task and nothing active: deadlocked/inconsistent graph.
-                    pending = [task.task_id for task in graph.tasks if task.status is TaskStatus.PENDING]
+                    # No runnable task and nothing active.  A graph that is
+                    # logically finished (every remaining task terminal or
+                    # permanently blocked) ends the run; anything else is a
+                    # genuine deadlock and must stay a readable error.
+                    if self.scheduler.is_finished(graph):
+                        break
+                    states = derived_states(graph)
+                    pending = [task.task_id for task in graph.tasks
+                               if task.status is TaskStatus.PENDING]
                     if pending:
-                        unblockable = [task_id for task_id in pending
-                                       if states[task_id]["derived"]
-                                       not in ("blocked_by_failure", "blocked_by_condition")]
-                        if unblockable:
-                            raise RuntimeError(
-                                "Task graph has no runnable task while not finished: "
-                                + ", ".join(sorted(unblockable))
-                            )
+                        raise RuntimeError(
+                            "Task graph has no runnable task while not finished: "
+                            + ", ".join(sorted(pending))
+                        )
                     break
                 wait_timeout: float | None = None
                 if timeout is not None:

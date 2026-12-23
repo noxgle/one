@@ -159,19 +159,21 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
     when the predecessor terminated without success (for example a
     compensation/cleanup task).
 
-    The computation is a monotone fixpoint over the dependency graph, so the
-    result is a function of the topology only and never of the order of
-    ``graph.tasks`` or ``graph.dependencies``:
+    Two blocking sets are computed independently to a monotone fixpoint:
 
-    * a predecessor that terminated without success (failed/interrupted/
-      cancelled) blocks ``success`` dependents as ``blocked_by_failure``;
-    * any predecessor that can never become terminal (itself blocked by
-      failure or by an unmet condition) makes every dependent condition
-      permanently unsatisfiable: ``success`` propagates the condition block,
-      while ``completed``/``failed`` become ``blocked_by_condition`` with
-      ``condition_not_met:<dep>:<condition>``;
-    * a ``failed`` condition on a predecessor that already succeeded is
-      ``blocked_by_condition`` (never ready, never a failure).
+    * ``failure_blocked`` — a predecessor terminated without success
+      (failed/interrupted/cancelled) or is itself failure-blocked.  It
+      propagates through ``success`` dependencies only.
+    * ``condition_blocked`` — a ``failed`` dependency whose predecessor already
+      succeeded, or any dependency that can never become terminal (a blocked
+      predecessor), which makes ``completed``/``failed`` unsatisfiable too.
+
+    Both sets are then classified with an explicit, documented precedence:
+    ``blocked_by_failure`` wins over ``blocked_by_condition`` when a task has
+    both kinds of cause.  Because the classification is a fixpoint over the
+    topology (not the first blocker encountered while iterating
+    ``graph.tasks``), the result never depends on the order of ``graph.tasks``
+    or ``graph.dependencies``.
     """
     statuses = {task.task_id: task.status for task in graph.tasks}
     by_task: dict[str, list[str]] = {task.task_id: [] for task in graph.tasks}
@@ -182,18 +184,15 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
     for deps in by_task.values():
         deps.sort()
     terminal = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED}
-    # Failure-blocking seeds: tasks that terminated without success.  Their
-    # `success` dependents inherit the failure block transitively.
-    blocked_reason: dict[str, str] = {}
-    for task in graph.tasks:
-        if task.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
-            blocked_reason[task.task_id] = "dependency_failed"
-        elif task.status is TaskStatus.CANCELLED:
-            blocked_reason[task.task_id] = "dependency_cancelled"
-    # Condition-blocking: a `failed` dependency whose predecessor completed
-    # successfully (or any dependency that can never become terminal) can never
-    # become ready.  Reported separately from failure so it does not look failed.
-    condition_reason: dict[str, str] = {}
+    failed_states = {TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED}
+    # Seeds: tasks that already terminated without success.
+    failure_blocked: dict[str, str] = {
+        task.task_id: ("dependency_cancelled" if task.status is TaskStatus.CANCELLED
+                       else "dependency_failed")
+        for task in graph.tasks
+        if task.status in failed_states
+    }
+    condition_blocked: dict[str, str] = {}
     changed = True
     while changed:
         changed = False
@@ -201,39 +200,35 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
             if task.status is not TaskStatus.PENDING:
                 continue
             task_id = task.task_id
-            if task_id in blocked_reason or task_id in condition_reason:
-                continue
             for dep in by_task[task_id]:
                 condition = conditions.get((task_id, dep), "success")
                 dep_status = statuses[dep]
-                if dep in blocked_reason:
-                    if condition == "success":
-                        # A failure-blocked predecessor never completes, so the
-                        # success-dependent task inherits the failure block.
-                        blocked_reason[task_id] = blocked_reason[dep]
+                dep_terminal = dep_status in terminal
+                if condition == "success" and dep in failure_blocked:
+                    if task_id not in failure_blocked:
+                        failure_blocked[task_id] = failure_blocked[dep]
                         changed = True
-                        break
-                    if dep_status in terminal:
-                        # The predecessor really terminated without success:
-                        # `failed` (when it failed) and `completed` accept that.
-                        if condition == "failed" and dep_status is not TaskStatus.COMPLETED:
-                            continue
-                        if condition == "completed":
-                            continue
-                    condition_reason[task_id] = f"condition_not_met:{dep}:{condition}"
-                    changed = True
-                    break
-                if dep in condition_reason:
-                    if condition == "success":
-                        condition_reason[task_id] = condition_reason[dep]
-                    else:
-                        condition_reason[task_id] = f"condition_not_met:{dep}:{condition}"
-                    changed = True
-                    break
+                # A dependency that can never become terminal makes every
+                # non-success condition unsatisfiable as well.
+                dep_unreachable = dep in failure_blocked or dep in condition_blocked
+                condition_satisfied_by_terminal = (
+                    dep_terminal and (
+                        condition == "completed"
+                        or (condition == "failed" and dep_status is not TaskStatus.COMPLETED)
+                    )
+                )
+                if condition != "success" and dep_unreachable and not condition_satisfied_by_terminal:
+                    if task_id not in condition_blocked:
+                        condition_blocked[task_id] = f"condition_not_met:{dep}:{condition}"
+                        changed = True
+                if condition == "success" and dep in condition_blocked:
+                    if task_id not in condition_blocked:
+                        condition_blocked[task_id] = condition_blocked[dep]
+                        changed = True
                 if condition == "failed" and dep_status is TaskStatus.COMPLETED:
-                    condition_reason[task_id] = f"condition_not_met:{dep}:failed"
-                    changed = True
-                    break
+                    if task_id not in condition_blocked:
+                        condition_blocked[task_id] = f"condition_not_met:{dep}:failed"
+                        changed = True
     result: dict[str, dict[str, Any]] = {}
     for task in graph.tasks:
         deps = by_task[task.task_id]
@@ -244,10 +239,12 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
         elif task.status != TaskStatus.PENDING:
             derived = task.status.value
             reason = None
-        elif task.task_id in blocked_reason:
-            derived, reason = "blocked_by_failure", blocked_reason[task.task_id]
-        elif task.task_id in condition_reason:
-            derived, reason = "blocked_by_condition", condition_reason[task.task_id]
+        elif task.task_id in failure_blocked:
+            # Documented precedence: a real upstream failure wins over an
+            # unsatisfiable condition when both apply.
+            derived, reason = "blocked_by_failure", failure_blocked[task.task_id]
+        elif task.task_id in condition_blocked:
+            derived, reason = "blocked_by_condition", condition_blocked[task.task_id]
         else:
             waiting: list[str] = []
             for dep in deps:

@@ -42,7 +42,7 @@ and is answered with `data`:
 ```json
 {"id":"h1","type":"response","command":"get_protocol_info","success":true,
  "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
-         "oneVersion":"0.1.181","capabilities":["abort","prompt","wait_for_idle","..."]}}
+         "oneVersion":"0.1.182","capabilities":["abort","prompt","wait_for_idle","..."]}}
 ```
 
 - `protocolVersion` is the **framing** version: JSON-lines commands on stdin,
@@ -156,6 +156,10 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
   never claims that the task is running. Idempotency and the resumed snapshot
   are committed atomically, and the run is owned by a session-scoped execution
   manager, so a resume works after the original run ended or after a restart.
+- `task_graph_replan` also reports `scheduled`, `dispatched`, `readyCount` and
+  `executionState` (`running` | `idle_with_ready_tasks` |
+  `waiting_dependencies` | `finished`); `execute: false` persists without
+  starting work. `readyCount` never means that a task already runs.
 - Dependency conditions are the closed set `success` | `completed` | `failed`
   (no expressions); retry backoff is per-task `retryBackoffSec`, surfaced as
   `retryNotBefore`; `blockedByCondition` and `retryBackoffActive` appear in graph

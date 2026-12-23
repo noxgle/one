@@ -42,6 +42,45 @@ pre-1.0 (breaking changes may occur in 0.x releases).
     `dispatched` fields. See `website/src/content/docs/library/task-graph.md`
     and `website/src/content/docs/guides/automation-rpc.md`.
 
+- **Task DAG Phase 9 — round 2 (R9-001…R9-007, L1)** — second review pass on the
+  Phase 9 commit, again without architectural change:
+  - **Dispatch correlation (R9-001).** `TaskGraphExecutionManager` tracks one
+    expectation per `(graph_id, task_id, resume_id)` with the attempt baseline
+    taken before the resume. `dispatched: true` only appears when a *new*
+    attempt for the resumed task exists: dispatching another task, a run that
+    ends without dispatch and a live executor that merely exists no longer
+    count. The live-executor path observes the same signal instead of assuming
+    `dispatched = target_live`.
+  - **Fail-closed policy read.** If `SubagentPolicy` cannot be read, a resume
+    reports `scheduled: false`, `dispatched: false` with
+    `reason: policy_read_error` instead of silently allowing dispatch.
+  - **Atomic ledger on every path (R9-002).** `resume_and_save()` (one SQLite
+    transaction for the idempotency key and the snapshot) is now used for every
+    `resumeId`, including resumes observed by a live executor.
+  - **Multi-blocker determinism (R9-003).** `derived_states()` computes the
+    failure-blocked and condition-blocked sets independently to a fixpoint and
+    then classifies with a documented precedence (`blocked_by_failure` wins),
+    so graphs with several independent blockers no longer depend on task order.
+  - **SSE (R9-004/005/006).** `stream_meta` is produced by the stream itself
+    after the subscription (never before it); the transcript byte limit is
+    recomputed from UTF-8 byte length after a store restart; a failed
+    `append_events` is signalled (`persistenceGap`, `persistedThroughSeq`,
+    `latestProducedSeq`, `persistenceFailures`) and triggers a fresh
+    `stream_meta` frame instead of disappearing.
+  - **Replan executes work (L1).** `task_graph_replan` delegates to the session
+    execution manager: a running graph adopts the new revision in place, an
+    idle graph starts a run only when `ready` work exists, and `execute: false`
+    persists without executing. The response adds `readyCount`,
+    `executionState` (`running`/`idle_with_ready_tasks`/`waiting_dependencies`/
+    `finished`), `scheduled` and `dispatched`. `TaskGraphStore` refuses to
+    overwrite a newer revision with a stale snapshot, so an in-flight executor
+    cannot erase a replan.
+  - One executor per `graph_id`: a second start reuses the live run, and
+    `_run_task_graph` no longer replaces an active executor reference.
+  - Version `0.1.182` stays the single source; the portal version references
+    were corrected. See `library/task-graph.md` and
+    `guides/automation-rpc.md`.
+
 ### Added
 
 - **Subagent policy, autonomy and parent-input mediation (Task DAG Phase 8)** —

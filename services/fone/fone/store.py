@@ -670,9 +670,11 @@ class SQLiteJobStore:
         if job_row is None:
             raise StoreError(f"Job not found in store: {job_id}")
 
+        # The Python limit is in UTF-8 bytes, so measure bytes rather than
+        # Unicode characters (SQLite ``LENGTH(TEXT)`` counts characters).
         event_row = conn.execute(
             "SELECT COALESCE(MAX(seq), 0) AS last_seq, "
-            "COALESCE(SUM(LENGTH(event_json)), 0) AS stored_bytes "
+            "COALESCE(SUM(LENGTH(CAST(event_json AS BLOB))), 0) AS stored_bytes "
             "FROM job_events WHERE job_id = ?",
             (job_id,),
         ).fetchone()

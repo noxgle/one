@@ -219,7 +219,13 @@ class TaskGraphStore:
             conn.close()
 
     def save_graph(self, graph: TaskGraph) -> None:
-        """Atomically replace one graph snapshot and all its rows."""
+        """Atomically replace one graph snapshot and all its rows.
+
+        Revision guard (L1/T080): a snapshot older than the stored one is never
+        written over it.  An in-flight executor that still holds an outdated
+        graph object cannot erase a replan; the caller gets a readable error
+        instead of a silent rollback of the graph.
+        """
         if not isinstance(graph, TaskGraph):
             raise ValueError("save_graph requires a TaskGraph")
         from one.core.task_graph_validator import validate_graph
@@ -229,6 +235,7 @@ class TaskGraphStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._guard_revision(conn, graph)
                 self._write_graph(conn, graph)
                 conn.execute("COMMIT")
             except Exception:
@@ -236,6 +243,17 @@ class TaskGraphStore:
                 raise
         finally:
             conn.close()
+
+    @staticmethod
+    def _guard_revision(conn: sqlite3.Connection, graph: TaskGraph) -> None:
+        row = conn.execute(
+            "SELECT revision FROM graph_runs WHERE graph_id = ?", (graph.graph_id,)
+        ).fetchone()
+        if row is not None and int(row["revision"]) > graph.revision:
+            raise TaskGraphStoreError(
+                f"Refusing to overwrite revision {int(row['revision'])} of graph "
+                f"{graph.graph_id} with stale revision {graph.revision}"
+            )
 
     @staticmethod
     def _write_graph(conn: sqlite3.Connection, graph: TaskGraph) -> None:
@@ -504,6 +522,7 @@ class TaskGraphStore:
         try:
             conn.execute("BEGIN IMMEDIATE")
             try:
+                self._guard_revision(conn, graph)
                 existing = conn.execute(
                     "SELECT * FROM resume_requests WHERE graph_id = ? AND resume_id = ?",
                     (graph_id, resume_id),

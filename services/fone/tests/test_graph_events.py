@@ -315,6 +315,8 @@ def test_job_event_stream_does_not_lose_event_injected_during_replay(tmp_path: P
         stream = manager.job_event_stream(job.job_id, after_seq=0, max_seconds=0.3,
                                           poll_interval=0.01)
         async for seq, event in stream:
+            if seq == "__stream_meta__":
+                continue
             received.append(f"{seq}:{event['type']}")
             if len(received) >= 2:
                 break

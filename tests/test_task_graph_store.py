@@ -323,3 +323,23 @@ def test_resume_and_save_is_atomic_on_graph_write_failure(tmp_path: Path) -> Non
     # Same key for a different task is rejected and changes nothing.
     with pytest.raises(ValueError, match="already bound"):
         store.resume_and_save("res-1", graph.graph_id, "b", "at-old", resumed_task)
+
+
+def test_store_refuses_stale_revision_snapshot(tmp_path: Path) -> None:
+    """T080 / L1: an in-flight executor cannot overwrite a newer replan."""
+    from one.core.task_graph_store import TaskGraphStoreError
+
+    store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
+    graph = _graph()
+    store.save_graph(graph)
+    newer = TaskGraph.from_dict({**graph.to_dict(), "revision": graph.revision + 1})
+    store.save_graph(newer)
+    stale = TaskGraph.from_dict({**graph.to_dict(), "revision": graph.revision})
+    with pytest.raises(TaskGraphStoreError, match="stale revision"):
+        store.save_graph(stale)
+    kept = store.load_graph(graph.graph_id)
+    assert kept is not None and kept.revision == newer.revision
+    # resume_and_save applies the same guard.
+    with pytest.raises(TaskGraphStoreError, match="stale revision"):
+        store.resume_and_save("r-stale", graph.graph_id, "a", "at-old", stale)
+    assert store.get_resume(graph.graph_id, "r-stale") is None

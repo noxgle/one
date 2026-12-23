@@ -73,7 +73,30 @@ A resume response reports three separate stages:
 `accepted: true` never means that the task is running. With `SubagentPolicy`
 OFF the resume is accepted but `scheduled`/`dispatched` are false and
 `reason: subagents_disabled` is returned; the same applies after a restart when
-a new run cannot be admitted.
+a new run cannot be admitted, and when the policy cannot be read at all
+(`reason: policy_read_error`, fail-closed). `dispatched` is correlated with the
+resumed `task_id`: dispatching a different task, a run that ends without
+dispatching, or the mere presence of a live executor never report `true`.
+
+### Replan execution
+
+`task_graph_replan` persists the new revision and then asks the session
+execution manager to execute it. A running graph adopts the revision in place;
+otherwise a run starts only when there is `ready` work and admission is open.
+The response is additive:
+
+| Field | Meaning |
+| --- | --- |
+| `readyCount` | tasks currently derivable as `ready` — schedulable, not started |
+| `executionState` | `running`, `idle_with_ready_tasks`, `waiting_dependencies` or `finished` |
+| `scheduled` | a run owns (or adopted) the graph |
+| `dispatched` | a new `TaskAttempt` was created for the new work |
+| `reason` | `execute_false`, `no_ready_tasks`, policy reason, etc. |
+
+`task_graph_replan` accepts `execute` (default `true`); `execute: false`
+persists the plan without starting any work. The store refuses to write a
+snapshot older than the stored revision, so an in-flight executor cannot erase
+a replan.
 
 ### Explicit resume
 
@@ -146,9 +169,12 @@ SSE delivery guarantees are explicit rather than implied:
 - the transcript is bounded. After the byte limit is hit, events are still
   delivered live but are no longer persisted, so a reconnect can replay only
   the persisted prefix;
-- the first frame is `event: stream_meta` with `historyTruncated`,
-  `persistedEvents`, `earliestSeq`/`latestSeq` and `replayUnavailable`
-  (true when `Last-Event-ID`/`after_seq` points past the persisted range).
+- the first frame is `event: stream_meta`, produced by the stream itself
+  *after* the subscription, with `historyTruncated`, `persistedEvents`,
+  `persistedThroughSeq`/`latestProducedSeq`, `earliestSeq`/`latestSeq`,
+  `replayUnavailable` and `persistenceGap` (a failed `append_events` is
+  signalled explicitly instead of disappearing); the metadata is re-emitted
+  after a persistence failure so the client can resume after the gap.
   `Last-Event-ID` is therefore a "replay within the persisted range" cursor, not
   a guarantee of complete history; for reliable tracking use a separate durable
   event log (variant B, still backlog).

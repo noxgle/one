@@ -12,6 +12,17 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Added
 
+- **Poprawki po drugim przeglądzie Phase 9 (R9-004/R9-005/R9-006)** — metadane
+  strumienia SSE są teraz pierwszym elementem produkowanym przez
+  `JobManager.job_event_stream()` po zarejestrowaniu subskrybenta, więc nie mogą
+  być nieaktualne względem zdarzenia z okna połączenia. Limit transkryptu jest
+  liczony w bajtach UTF-8 również po restarcie magazynu
+  (`LENGTH(CAST(event_json AS BLOB))`). Błąd `append_events()` nie ginie już
+  cicho: metadane zawierają `persistenceGap`, `persistedThroughSeq`,
+  `latestProducedSeq` i `persistenceFailures`, a po luce strumień wysyła świeżą
+  ramkę `stream_meta`, żeby klient mógł wznowić po najwyższej wyprodukowanej
+  sekwencji.
+
 - **Poprawki po przeglądzie Phase 9 (P9-004/P9-005, T044/T045/T058/T060)** —
   strumień SSE `GET /v1/jobs/{job_id}/events` rejestruje subskrybenta przed
   odczytem historii i deduplikuje ramki po trwałym numerze sekwencji joba, więc
