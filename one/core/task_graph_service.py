@@ -198,10 +198,13 @@ def execution_state(session: Any, graph: Any) -> dict[str, Any]:
         state = "finished"
     else:
         state = "waiting_dependencies"
+    from one.core.task_graph_scheduler import GraphScheduler
+
     return {
         "executionState": state,
         "readyCount": len(ready),
         "running": running,
+        "finished": bool(GraphScheduler().is_finished(graph)),
     }
 
 
@@ -221,7 +224,8 @@ async def replan_and_resume(
     info = execution_state(session, graph)
     result: dict[str, Any] = {
         "scheduled": False, "dispatched": False,
-        "readyCount": info["readyCount"], "executionState": info["executionState"],
+        "readyCount": info["readyCount"], "finished": info["finished"],
+        "executionState": info["executionState"],
     }
     if not execute:
         result["reason"] = "execute_false"
@@ -249,7 +253,9 @@ async def replan_and_resume(
     if outcome.get("reason"):
         result["reason"] = outcome["reason"]
     # Recompute after the bounded wait: the run may still be progressing.
-    result["executionState"] = execution_state(session, graph)["executionState"]
+    final = execution_state(session, graph)
+    result["executionState"] = final["executionState"]
+    result["finished"] = final["finished"]
     return result
 
 

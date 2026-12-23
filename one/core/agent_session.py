@@ -3984,6 +3984,7 @@ class AgentSession:
         return {"ok": True, "graphId": replanned.graph_id, "revision": replanned.revision,
                 "statusCounts": summary["statusCounts"],
                 "readyCount": execution.get("readyCount"),
+                "finished": execution.get("finished"),
                 "executionState": execution.get("executionState"),
                 "scheduled": bool(execution.get("scheduled")),
                 "dispatched": bool(execution.get("dispatched")),

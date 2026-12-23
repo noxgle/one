@@ -989,6 +989,7 @@ async def test_replan_without_ready_work_does_not_start_empty_run(tmp_path: Path
     assert outcome["scheduled"] is False and outcome["dispatched"] is False
     assert outcome["reason"] == "no_ready_tasks"
     assert outcome["executionState"] == "waiting_dependencies"
+    assert outcome["finished"] is False
     stored = load_task_graph(agent, graph.graph_id)
     assert stored is not None and stored.task("c").status is TaskStatus.PENDING
 
@@ -1009,6 +1010,7 @@ async def test_replan_execute_false_never_runs_work(tmp_path: Path) -> None:
     assert outcome["scheduled"] is False and outcome["dispatched"] is False
     assert outcome["reason"] == "execute_false"
     assert outcome["executionState"] == "idle_with_ready_tasks"
+    assert outcome["finished"] is False
 
 
 @pytest.mark.asyncio

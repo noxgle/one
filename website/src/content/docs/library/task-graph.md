@@ -88,6 +88,7 @@ The response is additive:
 | Field | Meaning |
 | --- | --- |
 | `readyCount` | tasks currently derivable as `ready` — schedulable, not started |
+| `finished` | `GraphScheduler.is_finished(graph)` — no further work can run without a replan |
 | `executionState` | `running`, `idle_with_ready_tasks`, `waiting_dependencies` or `finished` |
 | `scheduled` | a run owns (or adopted) the graph |
 | `dispatched` | a new `TaskAttempt` was created for the new work |
