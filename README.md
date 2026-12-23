@@ -59,6 +59,9 @@ in this repository. It includes:
 - [Providers and authentication](website/src/content/docs/handbook/providers-and-authentication.md)
 - [Safety and cooperation](website/src/content/docs/handbook/cooperation-and-safety.md),
   [presets and readonly](website/src/content/docs/library/presets.md)
+- [Task DAG orchestration](website/src/content/docs/library/task-graph.md) —
+  durable plans with task-to-task dependencies, subagent admission policy and
+  parent-input mediation
 - [CLI](website/src/content/docs/reference/cli.md),
   [settings](website/src/content/docs/reference/settings.md),
   [tools](website/src/content/docs/reference/tools.md),
@@ -95,7 +98,10 @@ portal entry is [The FONE service](website/src/content/docs/library/fone-service
 ## Safety and maturity
 
 ONE tools, extensions and MCP servers run with your permissions. For an untrusted
-repository use `one --no-extensions --no-mcp`. `--preset readonly` restricts
+repository use `one --no-extensions --no-mcp`. `--no-subagents` is a hard
+ceiling for the whole process: subagent admission stays OFF even if settings or
+a run override ask for it, and subagents never call `ask_user` directly — they
+use the mediated `request_parent_input` channel. `--preset readonly` restricts
 ONE-mediated actions; it is **not an OS or network sandbox**. State, sessions,
 reports and checkpoints may contain sensitive data. Never commit credentials.
 

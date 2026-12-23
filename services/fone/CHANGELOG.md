@@ -12,6 +12,40 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Added
 
+- **Adapter polityki subagentów, mediacji pytań i approval (sekcja 19, T037)** —
+  opcjonalne capabilities `get_subagent_policy`, `set_subagent_policy`,
+  `get_pending_parent_inputs`, `answer_parent_input` oraz
+  `get_pending_approvals`, `approval_resolve` są wykrywane w handshake i nie
+  należą do `FONE_REQUIRED_COMMANDS`; starszy ONE nadal startuje i obsługuje
+  standardowe endpointy, a nowe endpointy zwracają kontrolowany
+  `feature_unavailable` (503). Nowe endpointy:
+  `GET/PUT /v1/sessions/{id}/subagent-policy`,
+  `GET /v1/sessions/{id}/pending-parent-inputs`,
+  `POST /v1/sessions/{id}/parent-inputs/{requestId}/answer`,
+  `GET /v1/sessions/{id}/pending-approvals`,
+  `POST /v1/sessions/{id}/approvals/{approvalId}/resolve`. FONE pozostaje
+  wyłącznie adapterem: nie przechowuje własnej polityki, kolejki pytań ani
+  stanu approval; odpowiedzi `answer_parent_input` i `approval_resolve`
+  omijają lock aktywnego promptu. Kontrakt w `docs/RPC_USAGE.md`.
+
+- **Graph API v1 i referencje job → run/graph (T019–T023)** — addytywna
+  migracja `004_job_run_refs.sql` dodaje nullable `jobs.one_run_id` oraz
+  `jobs.graph_id` (FONE nie przechowuje DAG ani nie uruchamia subagentów;
+  tabele `tasks`/`dependencies`/`attempts` pozostają wyłącznie w ONE).
+  Zdarzenia `task_*` i `agent_start`/`agent_end` z `runId` są pushowane przez
+  istniejący kanał `on_event` i zapisywane w `job_events`; `job_id` jest
+  jawnie mapowany na `one_run_id`/`graph_id` z tych zdarzeń, nigdy z
+  `session_id`. Opcjonalne komendy grafowe (`get_task_graph`,
+  `get_task_graph_page`, `cancel_task`, `run_tree_page`, `run_history_page`)
+  są wykrywane w handshake jako capabilities i nie należą do
+  `FONE_REQUIRED_COMMANDS`: starszy ONE nadal startuje i obsługuje standardowe
+  endpointy, a endpointy grafowe zwracają kontrolowany status
+  `feature_unavailable` (503). Nowe endpointy REST:
+  `GET /v1/jobs/{job_id}/execution-tree`, `GET /v1/runs/{run_id}/execution-tree`,
+  `GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph`,
+  `POST /v1/runs/{run_id}/tasks/{task_id}/cancel` (deleguje do `cancel_task`).
+  Kontrakt RPC: `docs/RPC_USAGE.md`.
+
 - **Migracja do monorepo `one`** — fone mieszka w `services/fone/`, a obraz buduje
   `one-agent` z kodu tego samego commitu (`docker build -f services/fone/Dockerfile .`
   z korzenia repo). `ARG ONE_AGENT_VERSION` jest teraz **pinem kompatybilności**,

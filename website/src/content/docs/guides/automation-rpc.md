@@ -42,7 +42,7 @@ and is answered with `data`:
 ```json
 {"id":"h1","type":"response","command":"get_protocol_info","success":true,
  "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
-         "oneVersion":"0.1.179","capabilities":["abort","prompt","wait_for_idle","..."]}}
+         "oneVersion":"0.1.180","capabilities":["abort","prompt","wait_for_idle","..."]}}
 ```
 
 - `protocolVersion` is the **framing** version: JSON-lines commands on stdin,
@@ -106,6 +106,58 @@ independent channels exist; do not conflate them.
 - Axis control: `get_tool_approval` (now includes `agentAutonomous`),
   `get_agent_autonomy`, `set_tool_approval`, and `set_agent_autonomy`, each with
   a boolean `enabled`. Setting one axis never changes the other.
+
+### Subagent policy and parent-input mediation
+
+- `get_subagent_policy` returns the effective admission snapshot:
+  `effectiveEnabled`, `processCapabilityEnabled`, `settingsEnabled`,
+  `runEnabled`, `hardDisabled`, `pausedReason`, `dispatchPaused`, and
+  `source` (`enabled`, `settings`, `run`, or `process_capability`).
+- `set_subagent_policy` accepts `enabled` (boolean) and optional `scope`
+  (`global` default, or `run` for a per-run override). `--no-subagents` is a
+  hard ceiling reported as `hardDisabled: true`; the snapshot remains OFF.
+- `get_pending_parent_inputs` lists correlated `requestId` / `taskId` /
+  `attemptId` / `graphId` requests. `answer_parent_input` accepts
+  `requestId`, optional `answer`, `cancelled`, and `resolution`
+  (`answered` | `recommended` | `blocked`); duplicate answers are idempotent.
+  It never approves a tool and never opens an `ask_user` UI question.
+- Subagents are forced autonomous: direct `ask_user` calls fail with
+  `AskUserUnavailableInSubagent`; they use `request_parent_input`. Only the
+  Main Agent can ask the human, and only when `agent.autonomous` is off.
+- Approval requests retain `origin` plus optional `sessionId`, `taskId`,
+  `attemptId`, `graphId`, `runNodeId`, and `subagent` fields. Answering a
+  question never resolves an approval.
+- `parent_input_requested`, `parent_input_resolved`, and
+  `parent_input_cancelled` are additive session events. While waiting, the
+  DAG attempt is `waiting_for_parent_input` and is not failed; an OFF policy
+  reports `task_dispatch_paused` / `dispatchPaused: subagents_disabled` while
+  ready tasks stay pending.
+
+The TUI status snapshot carries the same policy under `subagentsPolicy` and
+reports `pendingParentInputs` plus `pendingParentInputsWaitSeconds` (age of the
+oldest pending request, `null` when nothing is pending). RPC `get_state` exposes
+`subagentPolicy` and `pendingParentInputs`; use `get_pending_parent_inputs` for
+the full correlated request list (including `createdAt` / `sourceRunNodeId`).
+
+### Task DAG and run tree
+
+- `get_task_graph` (`graphId?`) returns graph metadata, derived states and
+  `metrics`/diagnostics (no task rows). `get_task_graph_page` accepts `graphId?`,
+  `offset`, `limit` (1–50) and `revision`; a mismatched `revision` returns
+  `stale: true` with an empty page instead of mixing revisions.
+- `cancel_task` (`graphId`, `taskId`) cancels a live attempt or a persisted
+  unfinished logical task; it never cancels unrelated tasks.
+- `run_tree_page` reads the current/last run; `run_history_page` reads a specific
+  historical `runId` (`available: false` when unknown). The two are not
+  interchangeable.
+- Graph progress events `task_ready`, `task_started`, `task_progress`,
+  `task_completed`, `task_failed`, `task_blocked`, `task_interrupted` and the
+  admission events `task_dispatch_paused` / `task_dispatch_resumed` carry
+  `graphId`, `revision`, `taskId`, `attemptId` and bounded summaries. `agent_start`
+  and `agent_end` carry `runId` so a client maps a job to a run explicitly.
+- Graph commands are additive capabilities listed by `get_protocol_info`;
+  a build without them answers `Unknown command` like any other command. See
+  [Task DAG orchestration](../library/task-graph.md).
 
 Approval requires a client that can answer; if none is attached the request
 fails closed. Keep stdout protocol-only in every case.

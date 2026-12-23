@@ -95,7 +95,7 @@ case "$suite" in
             tests/test_tui_spinner_footer.py tests/test_tui_streaming.py \
             tests/test_tui_sustained.py tests/test_tui_transcript.py \
             tests/test_tui_transcript_journal.py tests/test_tui_long_session.py \
-            tests/test_agent_runtime_facade.py "$@"
+            tests/test_agent_runtime_facade.py tests/test_task_graph_tui.py "$@"
         ;;
     providers)
         set -- tests/test_providers.py tests/test_provider_payloads.py tests/test_extra_providers.py \
@@ -118,7 +118,9 @@ case "$suite" in
             tests/test_web_connect.py tests/test_web_connect_runtime.py \
             tests/test_clipboard_image.py tests/test_image_attachments.py \
             tests/test_subagent_metadata_header.py tests/test_subagent_model_availability.py \
-            tests/test_subagent_monitor.py tests/test_write_tool_diagnostic.py "$@"
+            tests/test_subagent_monitor.py tests/test_task_graph_tools.py \
+            tests/test_subagent_policy.py tests/test_parent_input.py \
+            tests/test_write_tool_diagnostic.py "$@"
         ;;
     auth)
         set -- tests/test_auth_and_cli.py tests/test_auth_precedence.py tests/test_login_validation.py \
@@ -141,12 +143,13 @@ case "$suite" in
             tests/test_test_changed.py tests/test_sdk_smoke.py "$@"
         ;;
     rpc)
-        set -- tests/test_rpc_mode.py tests/test_rpc_snapshots.py "$@"
+        set -- tests/test_rpc_mode.py tests/test_rpc_snapshots.py tests/test_task_graph_rpc.py "$@"
         ;;
     core)
         set -- tests/test_agent_prefix_stability.py tests/test_agent_retry_abort.py \
             tests/test_agent_steering.py tests/test_agent_timeouts_limits.py \
             tests/test_agent_tool_calls.py tests/test_agent_tool_parsing.py tests/test_activity_watchdog.py \
+            tests/test_subagent_policy.py tests/test_parent_input.py \
             tests/test_budget.py tests/test_capability_error_policy.py tests/test_context_budget.py \
             tests/test_elapsed_timing.py tests/test_event_snapshots.py tests/test_settings.py \
             tests/test_settings_prompt_cache.py tests/test_steering_mode_queue.py \
@@ -188,7 +191,10 @@ case "$suite" in
         set -- tests/test_run_budget.py tests/test_run_budget_runtime.py tests/test_run_cancellation.py \
             tests/test_run_context.py tests/test_run_history.py tests/test_run_integration.py \
             tests/test_run_monitor.py tests/test_run_pricing.py tests/test_run_runtime.py \
-            tests/test_run_usage.py "$@"
+            tests/test_run_usage.py tests/test_task_graph.py tests/test_task_graph_validator.py \
+            tests/test_task_graph_scheduler.py tests/test_task_graph_store.py \
+            tests/test_task_graph_integration.py tests/test_task_graph_baseline.py \
+            tests/test_subagent_policy.py tests/test_parent_input.py "$@"
         ;;
     doctor)
         set -- tests/test_doctor_checks.py tests/test_doctor_cli.py tests/test_doctor_migrations.py \

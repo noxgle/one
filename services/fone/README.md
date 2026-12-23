@@ -551,12 +551,31 @@ Base URL: `http://127.0.0.1:8080`. Wszystkie żądania JSON:
 | `POST` | `/v1/sessions/{id}/abort` | Przerwij turę sesji |
 | `GET` | `/v1/sessions/{id}/messages` | Historia wiadomości |
 | `GET` | `/v1/sessions/{id}/pending-questions` | Pytania oczekujące na odpowiedź |
+| `GET` | `/v1/jobs/{job_id}/execution-tree` | Drzewo wykonania joba (historia przez `run_history_page`, fallback `run_tree_page` bez `one_run_id`) |
+| `GET` | `/v1/runs/{run_id}/execution-tree` | Historyczne drzewo wykonania runu |
+| `GET` | `/v1/jobs/{job_id}/task-graph` | Task DAG joba (odczyt z ONE, bez lokalnej kopii) |
+| `GET` | `/v1/runs/{run_id}/task-graph` | Task DAG runu (`session_id`, `graph_id`, `revision`) |
+| `POST` | `/v1/runs/{run_id}/tasks/{task_id}/cancel` | Delegacja `cancel_task` do ONE |
+| `GET`/`PUT` | `/v1/sessions/{id}/subagent-policy` | Odczyt/zmiana `SubagentPolicy` (`global`/`run`) przez RPC |
+| `GET` | `/v1/sessions/{id}/pending-parent-inputs` | Oczekujące pytania subagentów (`request_parent_input`) |
+| `POST` | `/v1/sessions/{id}/parent-inputs/{requestId}/answer` | Odpowiedź na parent input (idempotentna, nigdy nie zatwierdza narzędzia) |
+| `GET` | `/v1/sessions/{id}/pending-approvals` | Aktywne approval z atrybucją źródła |
+| `POST` | `/v1/sessions/{id}/approvals/{approvalId}/resolve` | Rozstrzygnięcie approval (`approved`/`reason`/`epoch`) |
 | `POST` | `/prompt`, `/prompt/stream`, `/abort` | Legacy, deprecated — używaj API v1 |
+
+Endpointy grafu i polityki/mediacji/approval są addytywnymi, **opcjonalnymi**
+capabilities: starszy ONE bez tych komend nadal startuje, a te endpointy zwracają
+kontrolowany `feature_unavailable` (HTTP 503). FONE pozostaje adapterem — nie
+przechowuje DAG, polityki, kolejki pytań ani stanu approval. Kontrakt:
+[`docs/RPC_USAGE.md`](docs/RPC_USAGE.md).
 
 ### Stany joba
 
 `queued`, `running`, `succeeded`, `failed`, `timeout`, `aborted`, `interrupted`,
 `awaiting_input`. Stany terminalne: wszystkie poza `queued` i `running`.
+Zdarzenia `task_*` i `agent_start`/`agent_end` z `runId` są zapisywane w
+`job_events`; `JobManager` mapuje `job_id` na `one_run_id`/`graph_id` wyłącznie
+z jawnych zdarzeń, nigdy z `session_id`.
 
 ### Błędy
 
@@ -575,7 +594,7 @@ Ujednolicony kształt:
 Kody: `validation` (422), `unauthorized` (401), `forbidden` (403),
 `rate_limited` (429), `not_found` (404), `conflict` (409),
 `session_limit` / `queue_full` (409), `timeout` (504), `upstream_error`,
-`worker_unavailable` (409), `internal`.
+`worker_unavailable` (409), `feature_unavailable` (503), `internal`.
 
 `worker_unavailable` (job `failed` lub 409 na sterowaniu sesją) znaczy, że proces
 agenta dla tej sesji nie wstał: crash-loop, uszkodzony plik sesji, brak uprawnień
@@ -811,7 +830,7 @@ Więcej: [`docs/RUNBOOK.md`](docs/RUNBOOK.md).
 | `fone/rpc_bridge.py` | JSON-lines po stdio, korelacja `id`, timeouty, abort |
 | `fone/store.py` | SQLite (WAL), migracje, transkrypty |
 | `fone/sessions.py` | Rejestr sesji i workspace'y |
-| `fone/api_*.py` | Endpointy HTTP v1 i legacy |
+| `fone/api_*.py` | Endpointy HTTP v1 i legacy (`api_graphs.py` — Task DAG/execution tree, `api_subagents.py` — polityka/parent-input/approval) |
 | `fone/auth.py`, `fone/ratelimit.py`, `fone/http_hardening.py` | Bezpieczeństwo HTTP |
 | `fone/logging_conf.py`, `fone/metrics.py`, `fone/redact.py` | Logi, metryki, redakcja |
 | `Dockerfile`, `compose.yml` | Obraz non-root i uruchomienie kontenera |

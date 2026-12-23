@@ -1,0 +1,619 @@
+"""Durable Task DAG domain models, independent of providers and the agent loop.
+
+Invariants (T002):
+- The task graph is acyclic; ``task_id`` values are unique within a graph.
+- ``ready``, ``blocked`` and ``blocked_by_failure`` are *derived* views, never
+  persisted task statuses.  Persisted statuses are ``pending``, ``running``,
+  ``completed``, ``failed``, ``cancelled`` and ``interrupted``.
+- Tasks that are ``running`` or ``completed`` are immutable in replan; their
+  attempt trace and dependency edges cannot be rewritten.
+- A task attempt is idempotent by ``attempt_id``: replaying a completion event
+  cannot finalize the same attempt or task twice.
+- Identifiers are deliberately distinct: ``job_id`` (FONE job), ``run_id`` and
+  ``run_node_id`` (RunContext execution tree), ``graph_id`` (this Task DAG),
+  ``task_id`` (logical DAG node), ``attempt_id`` (one execution try) and
+  ``session_id`` (AgentSession JSONL transcript).  Only ``TaskAttempt`` links a
+  logical task to its ``run_node_id`` + ``session_id``; no task-to-task edge is
+  added to ``RunContext``.
+- Results cross the task boundary only as a bounded, redacted ``TaskResult``
+  plus explicit ``ArtifactRef`` references; full histories and raw tool output
+  are never stored in task graph tables.
+"""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+import re
+import time
+from dataclasses import dataclass
+from enum import StrEnum
+from typing import Any
+
+from one.core.provider_login import _redact_credentials
+from one.tools.common import sanitize_display_text
+
+MAX_TASKS = 64
+MAX_DEPENDENCIES = 256
+MAX_ATTEMPTS_PER_TASK = 5
+MAX_ARTIFACTS_PER_ATTEMPT = 16
+MAX_TITLE_CHARS = 200
+MAX_DESCRIPTION_CHARS = 8000
+MAX_TEXT_CHARS = 2000
+MAX_ID_CHARS = 128
+MAX_ATTEMPT_ID_CHARS = 320
+MAX_TOOLS_PER_TASK = 32
+MAX_URL_CHARS = 2048
+MAX_ARTIFACT_REF_CHARS = 2048
+
+_TASK_ID_RE = re.compile(rf"^[A-Za-z0-9_.:-]{{1,{MAX_ID_CHARS}}}$")
+
+
+class TaskStatus(StrEnum):
+    PENDING = "pending"
+    RUNNING = "running"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+    INTERRUPTED = "interrupted"
+    WAITING_FOR_PARENT_INPUT = "waiting_for_parent_input"
+
+
+TERMINAL_TASK_STATUSES = frozenset({
+    TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED,
+})
+ACTIVE_TASK_STATUSES = frozenset({TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT})
+
+
+def bounded_redacted(value: Any, limit: int = MAX_TEXT_CHARS) -> str:
+    """Return a bounded, control-sanitized and credential-redacted string."""
+    if value is None:
+        return ""
+    text = _redact_credentials(sanitize_display_text(str(value)))
+    text = re.sub(r"(sk-[A-Za-z0-9]{8,}|Bearer\s+[A-Za-z0-9._\-~+/=]+)", "REDACTED", text)
+    if len(text) > limit:
+        text = text[: max(0, limit - 1)] + "…"
+    return text
+
+
+def validate_task_id(value: Any, *, field_name: str = "task_id") -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{field_name} must be a non-empty string")
+    if not _TASK_ID_RE.match(value):
+        raise ValueError(f"{field_name} has invalid characters or exceeds {MAX_ID_CHARS} chars")
+    return value
+
+
+def validate_condition(value: Any) -> str:
+    if value != "success":
+        raise ValueError("task dependency condition must be 'success'")
+    return "success"
+
+
+@dataclass(slots=True)
+class TaskDependency:
+    task_id: str
+    depends_on: str
+    condition: str = "success"
+
+    def __post_init__(self) -> None:
+        self.task_id = validate_task_id(self.task_id, field_name="dependency task_id")
+        self.depends_on = validate_task_id(self.depends_on, field_name="depends_on")
+        self.condition = validate_condition(self.condition)
+        if self.task_id == self.depends_on:
+            raise ValueError("self-dependency is not allowed")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"taskId": self.task_id, "dependsOn": self.depends_on, "condition": self.condition}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskDependency:
+        return cls(
+            task_id=str(raw.get("taskId", "")),
+            depends_on=str(raw.get("dependsOn", "")),
+            condition=str(raw.get("condition", "success")),
+        )
+
+
+@dataclass(slots=True)
+class ArtifactRef:
+    kind: str
+    ref: str
+    label: str = ""
+    media_type: str = ""
+    size_bytes: int | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.kind, str) or not self.kind.strip() or len(self.kind) > 64:
+            raise ValueError("artifact kind must be a non-empty string of at most 64 chars")
+        if not isinstance(self.ref, str) or not self.ref.strip():
+            raise ValueError("artifact ref must be a non-empty string")
+        self.kind = self.kind.strip()
+        self.ref = bounded_redacted(self.ref, MAX_ARTIFACT_REF_CHARS)
+        self.label = bounded_redacted(self.label, MAX_TITLE_CHARS)
+        self.media_type = bounded_redacted(self.media_type, 128)
+        if self.size_bytes is not None:
+            if type(self.size_bytes) is not int or self.size_bytes < 0:
+                raise ValueError("artifact size_bytes must be a non-negative integer or None")
+            self.size_bytes = min(self.size_bytes, 10**18)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"kind": self.kind, "ref": self.ref, "label": self.label,
+                "mediaType": self.media_type, "sizeBytes": self.size_bytes}
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ArtifactRef:
+        return cls(
+            kind=raw.get("kind"),
+            ref=raw.get("ref"),
+            label=raw.get("label", ""),
+            media_type=raw.get("mediaType", raw.get("media_type", "")),
+            size_bytes=raw.get("sizeBytes", raw.get("size_bytes")),
+        )
+
+
+@dataclass(slots=True)
+class TaskNode:
+    task_id: str
+    title: str
+    description: str = ""
+    status: TaskStatus = TaskStatus.PENDING
+    priority: int = 0
+    max_attempts: int = 1
+    preset: str | None = None
+    model: str | None = None
+    tools: tuple[str, ...] | None = None
+    mcp_servers: tuple[str, ...] | None = None
+    timeout_sec: int | None = None
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    result_summary: str = ""
+    error_summary: str = ""
+    external_state: str = "none"
+    order: int = 0
+
+    def __post_init__(self) -> None:
+        self.task_id = validate_task_id(self.task_id)
+        if not isinstance(self.title, str) or not self.title.strip():
+            raise ValueError("task title must be a non-empty string")
+        self.title = bounded_redacted(self.title, MAX_TITLE_CHARS)
+        if not isinstance(self.description, str):
+            raise ValueError("task description must be a string")
+        self.description = bounded_redacted(self.description, MAX_DESCRIPTION_CHARS)
+        if not isinstance(self.status, TaskStatus):
+            self.status = TaskStatus(str(self.status))
+        if type(self.priority) is not int or not -1_000_000 <= self.priority <= 1_000_000:
+            raise ValueError("task priority must be an integer within bounds")
+        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= MAX_ATTEMPTS_PER_TASK:
+            raise ValueError(f"task max_attempts must be an integer between 1 and {MAX_ATTEMPTS_PER_TASK}")
+        if self.preset is not None and (not isinstance(self.preset, str) or not self.preset.strip() or len(self.preset) > 128):
+            raise ValueError("task preset must be a non-empty string of at most 128 chars or None")
+        if self.model is not None and (not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 256):
+            raise ValueError("task model must be a non-empty string of at most 256 chars or None")
+        for name in ("tools", "mcp_servers"):
+            value = getattr(self, name)
+            if value is not None:
+                if not isinstance(value, (list, tuple)) or len(value) > MAX_TOOLS_PER_TASK:
+                    raise ValueError(f"task {name} must be a bounded list of strings or None")
+                cleaned = tuple(str(item) for item in value)
+                if any(not item.strip() or len(item) > 128 for item in cleaned):
+                    raise ValueError(f"task {name} entries must be non-empty strings")
+                setattr(self, name, cleaned)
+        if self.timeout_sec is not None and (type(self.timeout_sec) is not int or not 0 <= self.timeout_sec <= 86_400):
+            raise ValueError("task timeout_sec must be a non-negative integer up to 86400 or None")
+        self.result_summary = bounded_redacted(self.result_summary, MAX_TEXT_CHARS)
+        self.error_summary = bounded_redacted(self.error_summary, MAX_TEXT_CHARS)
+        if self.external_state not in {"none", "known", "unknown"}:
+            raise ValueError("task external_state must be none, known or unknown")
+        if type(self.order) is not int or self.order < 0:
+            raise ValueError("task order must be a non-negative integer")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "taskId": self.task_id, "title": self.title, "description": self.description,
+            "status": self.status.value, "priority": self.priority, "maxAttempts": self.max_attempts,
+            "preset": self.preset, "model": self.model,
+            "tools": list(self.tools) if self.tools is not None else None,
+            "mcpServers": list(self.mcp_servers) if self.mcp_servers is not None else None,
+            "timeoutSec": self.timeout_sec, "createdAt": self.created_at, "updatedAt": self.updated_at,
+            "resultSummary": self.result_summary, "errorSummary": self.error_summary,
+            "externalState": self.external_state, "order": self.order,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskNode:
+        tools = raw.get("tools")
+        servers = raw.get("mcpServers", raw.get("mcp_servers"))
+        if tools is not None and not isinstance(tools, list):
+            raise ValueError("task tools must be a list of strings or None")
+        if servers is not None and not isinstance(servers, list):
+            raise ValueError("task mcpServers must be a list of strings or None")
+        return cls(
+            task_id=str(raw.get("taskId", raw.get("task_id", ""))),
+            title=str(raw.get("title", "")),
+            description=str(raw.get("description", "")),
+            status=TaskStatus(str(raw.get("status", "pending"))),
+            priority=raw.get("priority", 0),
+            max_attempts=raw.get("maxAttempts", raw.get("max_attempts", 1)),
+            preset=raw.get("preset"), model=raw.get("model"),
+            tools=tuple(tools) if isinstance(tools, list) else None,
+            mcp_servers=tuple(servers) if isinstance(servers, list) else None,
+            timeout_sec=raw.get("timeoutSec", raw.get("timeout_sec")),
+            created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
+            updated_at=float(raw.get("updatedAt", raw.get("updated_at", 0.0)) or 0.0),
+            result_summary=str(raw.get("resultSummary", raw.get("result_summary", "")) or ""),
+            error_summary=str(raw.get("errorSummary", raw.get("error_summary", "")) or ""),
+            external_state=str(raw.get("externalState", raw.get("external_state", "none"))),
+            order=raw.get("order", 0),
+        )
+
+
+@dataclass(slots=True)
+class TaskAttempt:
+    attempt_id: str
+    task_id: str
+    number: int
+    status: TaskStatus = TaskStatus.PENDING
+    started_at: float | None = None
+    ended_at: float | None = None
+    run_node_id: str | None = None
+    session_id: str | None = None
+    summary: str = ""
+    error_summary: str = ""
+    error_type: str | None = None
+    artifacts: tuple[ArtifactRef, ...] = ()
+    external_state: str = "none"
+    timed_out: bool = False
+
+    def __post_init__(self) -> None:
+        if (not isinstance(self.attempt_id, str) or not self.attempt_id.strip()
+                or len(self.attempt_id) > MAX_ATTEMPT_ID_CHARS):
+            raise ValueError(f"attempt_id must be a non-empty string of at most {MAX_ATTEMPT_ID_CHARS} chars")
+        self.task_id = validate_task_id(self.task_id)
+        if type(self.number) is not int or self.number < 1:
+            raise ValueError("attempt number must be a positive integer")
+        if not isinstance(self.status, TaskStatus):
+            self.status = TaskStatus(str(self.status))
+        if self.status == TaskStatus.PENDING:
+            raise ValueError("TaskAttempt cannot remain pending; use TaskStatus.RUNNING or terminal")
+        if not isinstance(self.artifacts, (list, tuple)) or len(self.artifacts) > MAX_ARTIFACTS_PER_ATTEMPT:
+            raise ValueError(f"attempt artifacts must be a bounded list (max {MAX_ARTIFACTS_PER_ATTEMPT})")
+        self.artifacts = tuple(self.artifacts)
+        if any(not isinstance(item, ArtifactRef) for item in self.artifacts):
+            raise ValueError("attempt artifacts must be ArtifactRef instances")
+        self.summary = bounded_redacted(self.summary, MAX_TEXT_CHARS)
+        self.error_summary = bounded_redacted(self.error_summary, MAX_TEXT_CHARS)
+        if self.error_type is not None:
+            self.error_type = bounded_redacted(self.error_type, 128) or None
+        if self.external_state not in {"none", "known", "unknown"}:
+            raise ValueError("attempt external_state must be none, known or unknown")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "attemptId": self.attempt_id, "taskId": self.task_id, "number": self.number,
+            "status": self.status.value, "startedAt": self.started_at, "endedAt": self.ended_at,
+            "runNodeId": self.run_node_id, "sessionId": self.session_id,
+            "summary": self.summary, "errorSummary": self.error_summary, "errorType": self.error_type,
+            "artifacts": [item.to_dict() for item in self.artifacts],
+            "externalState": self.external_state, "timedOut": self.timed_out,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskAttempt:
+        raw_artifacts = raw.get("artifacts") or []
+        artifacts = tuple(
+            ArtifactRef.from_dict(item) for item in raw_artifacts
+            if isinstance(item, dict)
+        )
+        return cls(
+            attempt_id=str(raw.get("attemptId", raw.get("attempt_id", ""))),
+            task_id=str(raw.get("taskId", raw.get("task_id", ""))),
+            number=raw.get("number", 1),
+            status=TaskStatus(str(raw.get("status", "interrupted"))),
+            started_at=raw.get("startedAt", raw.get("started_at")),
+            ended_at=raw.get("endedAt", raw.get("ended_at")),
+            run_node_id=raw.get("runNodeId", raw.get("run_node_id")),
+            session_id=raw.get("sessionId", raw.get("session_id")),
+            summary=str(raw.get("summary", "") or ""),
+            error_summary=str(raw.get("errorSummary", raw.get("error_summary", "")) or ""),
+            error_type=raw.get("errorType", raw.get("error_type")),
+            artifacts=artifacts,
+            external_state=str(raw.get("externalState", raw.get("external_state", "none"))),
+            timed_out=bool(raw.get("timedOut", raw.get("timed_out", False))),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResult:
+    """The only result contract between a task attempt and the graph scheduler."""
+
+    ok: bool
+    summary: str = ""
+    error_summary: str = ""
+    error_type: str | None = None
+    artifacts: tuple[ArtifactRef, ...] = ()
+    session_id: str | None = None
+    run_node_id: str | None = None
+    external_state: str = "none"
+    timed_out: bool = False
+    cancelled: bool = False
+
+    def __post_init__(self) -> None:
+        if type(self.ok) is not bool:
+            raise ValueError("TaskResult.ok must be a bool")
+        if not isinstance(self.artifacts, (list, tuple)) or len(self.artifacts) > MAX_ARTIFACTS_PER_ATTEMPT:
+            raise ValueError(f"TaskResult.artifacts must be bounded (max {MAX_ARTIFACTS_PER_ATTEMPT})")
+        if any(not isinstance(item, ArtifactRef) for item in self.artifacts):
+            raise ValueError("TaskResult.artifacts must be ArtifactRef instances")
+        object.__setattr__(self, "artifacts", tuple(self.artifacts))
+        object.__setattr__(self, "summary", bounded_redacted(self.summary, MAX_TEXT_CHARS))
+        object.__setattr__(self, "error_summary", bounded_redacted(self.error_summary, MAX_TEXT_CHARS))
+        object.__setattr__(self, "error_type", bounded_redacted(self.error_type, 128) or None if self.error_type else None)
+        if self.external_state not in {"none", "known", "unknown"}:
+            raise ValueError("TaskResult.external_state must be none, known or unknown")
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok, "summary": self.summary, "errorSummary": self.error_summary,
+            "errorType": self.error_type, "artifacts": [item.to_dict() for item in self.artifacts],
+            "sessionId": self.session_id, "runNodeId": self.run_node_id,
+            "externalState": self.external_state, "timedOut": self.timed_out,
+            "cancelled": self.cancelled,
+        }
+
+    @classmethod
+    def from_subagent_result(cls, payload: dict[str, Any], *, run_node_id: str | None = None) -> TaskResult:
+        """Map the existing subagent lifecycle dict; model text alone never means success."""
+        raw_ok = payload.get("ok") is True and payload.get("finished") is not False
+        error_type = payload.get("errorType")
+        error_text = payload.get("error")
+        if raw_ok:
+            error_text = None
+            error_type = None
+        external = payload.get("externalState")
+        if external not in {"none", "known", "unknown"}:
+            if raw_ok:
+                external = "none"
+            elif error_type in {"SubagentProviderUnavailable", "InvalidTaskGraph",
+                               "TaskGraphUnavailable", "RunAdmissionError",
+                               "subagents_disabled"}:
+                external = "none"
+            else:
+                external = "unknown"
+        timed_out = bool(payload.get("timedOut")) or error_type in {"SubagentIdleTimeout", "SubagentMaxDuration", "SubagentTimeout"}
+        cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
+        if timed_out:
+            external = "unknown"
+        return cls(
+            ok=raw_ok and not timed_out and not cancelled,
+            summary=str(payload.get("summary") or payload.get("output") or ""),
+            error_summary=str(error_text or ""),
+            error_type=str(error_type) if error_type else None,
+            session_id=str(payload["sessionId"]) if payload.get("sessionId") else None,
+            run_node_id=run_node_id,
+            external_state=external,
+            timed_out=timed_out,
+            cancelled=cancelled,
+        )
+
+
+@dataclass(slots=True)
+class TaskGraph:
+    graph_id: str
+    session_id: str
+    title: str = ""
+    revision: int = 0
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    tasks: tuple[TaskNode, ...] = ()
+    dependencies: tuple[TaskDependency, ...] = ()
+    attempts: tuple[TaskAttempt, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.graph_id, str) or not self.graph_id.strip() or len(self.graph_id) > MAX_ID_CHARS:
+            raise ValueError("graph_id must be a non-empty string")
+        if not isinstance(self.session_id, str) or not self.session_id.strip():
+            raise ValueError("session_id must be a non-empty string")
+        self.title = bounded_redacted(self.title, MAX_TITLE_CHARS)
+        if type(self.revision) is not int or self.revision < 0:
+            raise ValueError("graph revision must be a non-negative integer")
+        if not isinstance(self.tasks, (list, tuple)) or len(self.tasks) > MAX_TASKS:
+            raise ValueError(f"graph supports at most {MAX_TASKS} tasks")
+        if not all(isinstance(item, TaskNode) for item in self.tasks):
+            raise ValueError("graph tasks must be TaskNode instances")
+        self.tasks = tuple(self.tasks)
+        if len({item.task_id for item in self.tasks}) != len(self.tasks):
+            raise ValueError("task_id values must be unique within a graph")
+        if not isinstance(self.dependencies, (list, tuple)) or len(self.dependencies) > MAX_DEPENDENCIES:
+            raise ValueError(f"graph supports at most {MAX_DEPENDENCIES} dependencies")
+        if not all(isinstance(item, TaskDependency) for item in self.dependencies):
+            raise ValueError("graph dependencies must be TaskDependency instances")
+        self.dependencies = tuple(self.dependencies)
+        if not isinstance(self.attempts, (list, tuple)):
+            raise ValueError("graph attempts must be a list")
+        if not all(isinstance(item, TaskAttempt) for item in self.attempts):
+            raise ValueError("graph attempts must be TaskAttempt instances")
+        self.attempts = tuple(self.attempts)
+        if len({item.attempt_id for item in self.attempts}) != len(self.attempts):
+            raise ValueError("attempt_id values must be unique within a graph")
+
+    @property
+    def task_map(self) -> dict[str, TaskNode]:
+        return {task.task_id: task for task in self.tasks}
+
+    def task(self, task_id: str) -> TaskNode:
+        for task in self.tasks:
+            if task.task_id == task_id:
+                return task
+        raise KeyError(task_id)
+
+    def attempt(self, attempt_id: str) -> TaskAttempt:
+        for attempt in self.attempts:
+            if attempt.attempt_id == attempt_id:
+                return attempt
+        raise KeyError(attempt_id)
+
+    def dependencies_for(self, task_id: str) -> list[TaskDependency]:
+        return [dep for dep in self.dependencies if dep.task_id == task_id]
+
+    def dependents_of(self, task_id: str) -> list[str]:
+        return [dep.task_id for dep in self.dependencies if dep.depends_on == task_id]
+
+    def attempts_for(self, task_id: str) -> list[TaskAttempt]:
+        return [attempt for attempt in self.attempts if attempt.task_id == task_id]
+
+    def latest_attempt_for(self, task_id: str) -> TaskAttempt | None:
+        attempts = self.attempts_for(task_id)
+        return max(attempts, key=lambda item: item.number) if attempts else None
+
+    def replace_task(self, node: TaskNode) -> None:
+        self.tasks = tuple(node if item.task_id == node.task_id else item for item in self.tasks)
+        self.touch()
+
+    def replace_attempt(self, attempt: TaskAttempt) -> None:
+        found = False
+        updated: list[TaskAttempt] = []
+        for item in self.attempts:
+            if item.attempt_id == attempt.attempt_id:
+                updated.append(attempt)
+                found = True
+            else:
+                updated.append(item)
+        if not found:
+            updated.append(attempt)
+        self.attempts = tuple(updated)
+        self.touch()
+
+    def touch(self, now: float | None = None, *, bump: bool = True) -> None:
+        if bump:
+            self.revision += 1
+        self.updated_at = time.time() if now is None else now
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "graphId": self.graph_id, "sessionId": self.session_id, "title": self.title,
+            "revision": self.revision, "createdAt": self.created_at, "updatedAt": self.updated_at,
+            "tasks": [task.to_dict() for task in self.tasks],
+            "dependencies": [dep.to_dict() for dep in self.dependencies],
+            "attempts": [attempt.to_dict() for attempt in self.attempts],
+        }
+
+    def to_summary(self) -> dict[str, Any]:
+        counts: dict[str, int] = {}
+        for task in self.tasks:
+            counts[task.status.value] = counts.get(task.status.value, 0) + 1
+        return {
+            "graphId": self.graph_id, "sessionId": self.session_id, "title": self.title,
+            "revision": self.revision, "createdAt": self.created_at, "updatedAt": self.updated_at,
+            "taskCount": len(self.tasks), "dependencyCount": len(self.dependencies),
+            "statusCounts": counts,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskGraph:
+        def _entries(key: str) -> list[Any]:
+            value = raw.get(key)
+            if value is None:
+                return []
+            if not isinstance(value, list):
+                raise ValueError(f"task graph {key} must be a list")
+            if any(not isinstance(item, dict) for item in value):
+                raise ValueError(f"task graph {key} entries must be objects")
+            return value
+
+        tasks = tuple(TaskNode.from_dict(item) for item in _entries("tasks"))
+        dependencies = tuple(TaskDependency.from_dict(item) for item in _entries("dependencies"))
+        attempts = tuple(TaskAttempt.from_dict(item) for item in _entries("attempts"))
+        return cls(
+            graph_id=str(raw.get("graphId", raw.get("graph_id", ""))),
+            session_id=str(raw.get("sessionId", raw.get("session_id", ""))),
+            title=str(raw.get("title", "") or ""),
+            revision=raw.get("revision", 0),
+            created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
+            updated_at=float(raw.get("updatedAt", raw.get("updated_at", 0.0)) or 0.0),
+            tasks=tasks, dependencies=dependencies, attempts=attempts,
+        )
+
+
+def new_task_node(task_id: str, title: str, **kwargs: Any) -> TaskNode:
+    now = time.time()
+    return TaskNode(task_id=task_id, title=title, created_at=now, updated_at=now, **kwargs)
+
+
+def build_graph(
+    session_id: str,
+    tasks: list[dict[str, Any]],
+    *,
+    title: str = "",
+    graph_id: str | None = None,
+    dependencies: list[dict[str, Any]] | None = None,
+) -> TaskGraph:
+    """Build a validated graph from the compact tool/RPC specification."""
+    from uuid import uuid4
+
+    now = time.time()
+    nodes: list[TaskNode] = []
+    raw_deps: list[Any] = list(dependencies or [])
+    for index, raw in enumerate(tasks):
+        if not isinstance(raw, dict):
+            raise ValueError(f"tasks[{index}] must be an object")
+        task_id = raw.get("id", raw.get("taskId"))
+        title_value = raw.get("title") or raw.get("description") or task_id
+        depends = raw.get("dependsOn", raw.get("depends_on", raw.get("dependencies")))
+        node_kwargs: dict[str, Any] = {
+            "description": raw.get("description", raw.get("prompt", "")),
+            "priority": raw.get("priority", 0),
+            "max_attempts": raw.get("maxAttempts", raw.get("max_attempts", 1)),
+            "preset": raw.get("preset"),
+            "model": raw.get("model"),
+            "tools": raw.get("tools"),
+            "mcp_servers": raw.get("mcp_servers", raw.get("mcpServers")),
+            "timeout_sec": raw.get("timeoutSec", raw.get("timeout_sec", raw.get("timeout"))),
+            "order": raw.get("order", index),
+            "created_at": now,
+            "updated_at": now,
+        }
+        nodes.append(TaskNode(task_id=validate_task_id(task_id, field_name=f"tasks[{index}].id"),
+                              title=str(title_value), **node_kwargs))
+        if depends:
+            if isinstance(depends, str):
+                depends = [depends]
+            if not isinstance(depends, list):
+                raise ValueError(f"tasks[{index}].dependsOn must be a list of task ids")
+            for dependency in depends:
+                raw_deps.append({"taskId": task_id, "dependsOn": dependency})
+    deps: list[TaskDependency] = []
+    seen_edges: set[tuple[str, str]] = set()
+    for index, raw in enumerate(raw_deps):
+        if not isinstance(raw, dict):
+            raise ValueError(f"dependencies[{index}] must be an object")
+        dep = TaskDependency.from_dict(raw)
+        edge = (dep.task_id, dep.depends_on)
+        if edge in seen_edges:
+            raise ValueError(f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}")
+        seen_edges.add(edge)
+        deps.append(dep)
+    graph = TaskGraph(
+        graph_id=graph_id or f"graph-{uuid4().hex[:16]}",
+        session_id=session_id,
+        title=title,
+        revision=1,
+        created_at=now,
+        updated_at=now,
+        tasks=tuple(nodes),
+        dependencies=tuple(deps),
+    )
+    from one.core.task_graph_validator import validate_graph
+
+    validate_graph(graph)
+    return graph
+
+
+# Silence unused-import lint warnings for optional fields kept for type consistency.
+__all__ = [
+    "ACTIVE_TASK_STATUSES", "ArtifactRef", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
+    "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
+    "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
+    "TaskResult", "TaskStatus", "bounded_redacted", "build_graph", "new_task_node",
+    "validate_task_id",
+]

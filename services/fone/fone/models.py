@@ -64,10 +64,38 @@ class RpcCommand(BaseModel):
     question_id: str | None = Field(None, description="ID pytania do odpowiedzi (dla answer_question).")
     answer: str | None = Field(None, description="Odpowiedź użytkownika (dla answer_question).")
     attachments: list[str] | None = Field(None, description="Ścieżki do załączników obrazów (dla prompt).")
+    # Opcjonalne pola komend grafowych (T016–T022). Wysyłane tylko gdy ustawione;
+    # model musi je serializować, bo ONE czyta graphId/taskId/runId/offset/limit/revision.
+    graphId: str | None = Field(None, description="ID grafu (get_task_graph*, cancel_task).")
+    taskId: str | None = Field(None, description="ID zadania (cancel_task).")
+    runId: str | None = Field(None, description="ID historycznego runu (run_history_page).")
+    offset: int | None = Field(None, description="Offset stronicowania.")
+    limit: int | None = Field(None, description="Limit stronicowania.")
+    revision: int | None = Field(None, description="Oczekiwana rewizja snapshotu.")
+    # Opcjonalne pola polityki subagentów i mediacji pytań (sekcja 19).
+    enabled: bool | None = Field(None, description="Polityka subagentów: enabled.")
+    scope: str | None = Field(None, description="Zakres polityki: global|run.")
+    approvalId: str | None = Field(None, description="ID zatwierdzenia (approval_resolve).")
+    approved: bool | None = Field(None, description="Decyzja approval_resolve.")
+    reason: str | None = Field(None, description="Powód decyzji approval_resolve.")
+    epoch: int | None = Field(None, description="Epoka approval_resolve.")
+    requestId: str | None = Field(None, description="ID żądania parent input.")
+    cancelled: bool | None = Field(None, description="Czy odpowiedź anuluje żądanie.")
+    resolution: str | None = Field(None, description="Rozstrzygnięcie parent input.")
+
+    _OPTIONAL_GRAPH_FIELDS = (
+        "graphId", "taskId", "runId", "offset", "limit", "revision",
+        "enabled", "scope", "requestId", "cancelled", "resolution",
+        "approvalId", "approved", "reason", "epoch",
+    )
 
     def to_json_line(self) -> str:
-        """Serializuj do pojedynczego wiersza JSON."""
-        return self.model_dump_json()
+        """Serializuj do pojedynczego wiersza JSON (pomija nieużywane pola grafowe)."""
+        data = json.loads(self.model_dump_json())
+        for key in self._OPTIONAL_GRAPH_FIELDS:
+            if data.get(key) is None:
+                data.pop(key, None)
+        return json.dumps(data, ensure_ascii=False, separators=(",", ":"))
 
 
 class RpcResponse(BaseModel):
@@ -206,6 +234,9 @@ class ProtocolStatus(BaseModel):
     )
     missingCommands: list[str] = Field(
         default_factory=list, description="Komendy wymagane przez fone, których nie zadeklarowano."
+    )
+    graphAvailable: bool | None = Field(
+        None, description="Czy handshake zgłosił opcjonalne komendy grafowe; None gdy nieznane."
     )
     error: str | None = Field(
         None, description="Zredagowany, ograniczony długością komunikat wyjaśniający werdykt."
@@ -354,6 +385,8 @@ class JobResponse(BaseModel):
     question: str | None = None
     events_count: int
     transcript_truncated: bool = False
+    one_run_id: str | None = None
+    graph_id: str | None = None
     created_at: float
     started_at: float | None = None
     finished_at: float | None = None
@@ -389,3 +422,179 @@ class AttachmentUploadResponse(BaseModel):
     paths: list[str] = Field(
         ..., description="Ścieżki zapisanych plików na serwerze."
     )
+
+
+# ── Graph API v1 (T022) ──────────────────────────────────────────────────
+
+
+class ExecutionTreeNode(BaseModel):
+    """Węzeł drzewa wykonania RunContext (DTO z ONE, bez referencji runtime)."""
+    model_config = ConfigDict(extra="allow")
+
+    nodeId: str | None = None
+    parentNodeId: str | None = None
+    sessionId: str | None = None
+    depth: int | None = None
+    state: str | None = None
+    reason: str | None = None
+
+
+class ExecutionTreeResponse(BaseModel):
+    """Stronicowany widok execution tree dla joba albo runu."""
+    job_id: str | None = None
+    run_id: str | None = None
+    available: bool = True
+    historical: bool = False
+    revision: int | None = None
+    offset: int = 0
+    nextOffset: int | None = None
+    totalNodes: int = 0
+    nodes: list[ExecutionTreeNode] = Field(default_factory=list)
+
+
+class TaskGraphDependency(BaseModel):
+    taskId: str
+    dependsOn: str
+    condition: str = "success"
+
+
+class TaskGraphAttempt(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    attemptId: str
+    taskId: str | None = None
+    number: int | None = None
+    status: str | None = None
+    runNodeId: str | None = None
+    sessionId: str | None = None
+
+
+class TaskGraphNode(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    taskId: str
+    title: str | None = None
+    status: str | None = None
+    derived: str | None = None
+    derivedReason: str | None = None
+    attempts: list[TaskGraphAttempt] = Field(default_factory=list)
+
+
+class TaskGraphResponse(BaseModel):
+    """Read-only snapshot Task DAG z ONE (FONE nie przechowuje zależności)."""
+    available: bool = True
+    graphId: str | None = None
+    session_id: str | None = None
+    one_session_id: str | None = None
+    title: str | None = None
+    revision: int | None = None
+    taskCount: int = 0
+    dependencyCount: int = 0
+    statusCounts: dict[str, int] = Field(default_factory=dict)
+    offset: int = 0
+    nextOffset: int | None = None
+    totalTasks: int | None = None
+    stale: bool = False
+    tasks: list[TaskGraphNode] = Field(default_factory=list)
+    dependencies: list[TaskGraphDependency] = Field(default_factory=list)
+    states: dict[str, Any] = Field(default_factory=dict)
+
+
+class TaskCancelResponse(BaseModel):
+    """Wynik delegacji anulowania taska do ONE."""
+    accepted: bool
+    graphId: str
+    taskId: str
+    run_id: str | None = None
+
+
+# ── Subagent policy / parent-input mediation / approvals (opcjonalne) ─────
+
+
+class SubagentPolicyResponse(BaseModel):
+    enabled: bool
+    effectiveEnabled: bool
+    processCapabilityEnabled: bool
+    settingsEnabled: bool
+    runEnabled: bool
+    hardDisabled: bool
+    pausedReason: str | None = None
+    dispatchPaused: str | None = None
+    source: str | None = None
+
+
+class SubagentPolicyUpdateRequest(BaseModel):
+    enabled: bool
+    scope: str = "global"
+
+
+class ParentInputRequestItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    requestId: str
+    taskId: str | None = None
+    attemptId: str | None = None
+    graphId: str | None = None
+    question: str | None = None
+    reason: str | None = None
+    blocking: bool | None = None
+    recommendation: str | None = None
+    alternatives: list[str] = Field(default_factory=list)
+    sourceSessionId: str | None = None
+    sourceRunNodeId: str | None = None
+    parentSessionId: str | None = None
+    status: str | None = None
+    answer: str | None = None
+    cancelled: bool | None = None
+    resolution: str | None = None
+
+
+class ParentInputListResponse(BaseModel):
+    session_id: str
+    available: bool = True
+    requests: list[ParentInputRequestItem] = Field(default_factory=list)
+
+
+class ParentInputAnswerRequest(BaseModel):
+    answer: str = ""
+    cancelled: bool = False
+    resolution: str = "answered"
+
+
+class ParentInputAnswerResponse(BaseModel):
+    accepted: bool
+    requestId: str
+    idempotent: bool = False
+    status: str | None = None
+    resolution: str | None = None
+    answeredBy: str | None = None
+
+
+class ApprovalResolveRequest(BaseModel):
+    approved: bool
+    reason: str = ""
+    epoch: int
+
+
+class ApprovalResolveResponse(BaseModel):
+    accepted: bool
+
+
+class PendingApprovalItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    approvalId: str
+    tool: str
+    origin: str | None = None
+    epoch: int | None = None
+    sessionId: str | None = None
+    taskId: str | None = None
+    attemptId: str | None = None
+    graphId: str | None = None
+    runNodeId: str | None = None
+    subagent: bool | None = None
+
+
+class PendingApprovalsResponse(BaseModel):
+    session_id: str
+    approvals: list[PendingApprovalItem] = Field(default_factory=list)

@@ -20,10 +20,12 @@ plan work, delegate to subagents and preserve sessions.
 
 - **Use ONE:** [TUI and slash commands](handbook/choose-a-mode.md),
   [sessions and models](handbook/sessions-and-configuration.md),
-  [images](handbook/images.md), [checkpoints](library/checkpoints.md).
+  [images](handbook/images.md), [checkpoints](library/checkpoints.md),
+  [Task DAG orchestration](library/task-graph.md).
 - **Configure:** [providers](handbook/providers-and-authentication.md),
   [settings inventory](reference/settings.md), [run budgets](library/runs.md),
-  [context and compaction](library/compaction.md).
+  [context and compaction](library/compaction.md),
+  [subagent admission and parent-input mediation](handbook/cooperation-and-safety.md).
 - **Extend:** [MCP](handbook/integrations.md), [skills](library/skills.md),
   [extensions](library/extensions.md), [presets](library/presets.md).
 - **Automate:** [CLI inventory](reference/cli.md), [tool schemas](reference/tools.md),

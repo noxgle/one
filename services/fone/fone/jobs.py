@@ -83,6 +83,8 @@ class Job:
     transcript_truncated: bool = False
     transcript_loaded: bool = True
     idempotency_key: str | None = None
+    one_run_id: str | None = None
+    graph_id: str | None = None
 
     def to_dict(self, include_transcript: bool = False) -> dict[str, Any]:
         """Zwróć reprezentację API, opcjonalnie z pełnym transcriptem."""
@@ -93,6 +95,8 @@ class Job:
             "error": ({"code": self.error_code, "message": self.error_message}
                       if self.error_code is not None else None),
             "question": self.question,
+            "one_run_id": self.one_run_id,
+            "graph_id": self.graph_id,
             "events_count": max(self.events_count, len(self.transcript)),
             "transcript_truncated": self.transcript_truncated,
             "created_at": self.created_at, "started_at": self.started_at,
@@ -339,6 +343,10 @@ class JobManager:
                   limit: int | None = None) -> list[Job]:
         return self.store.list(session_id, status, limit)
 
+    def job_for_graph(self, job_id: str) -> Job | None:
+        """Zwróć job do odczytu graph API (bez uruchamiania workera)."""
+        return self.store.get(job_id)
+
     async def abort(self, job_id: str) -> Job:
         """Anuluj job oczekujący lub przekaż abort aktualnemu workerowi."""
         job = self.store.get(job_id)
@@ -450,12 +458,29 @@ class JobManager:
             self._workers[session_id] = worker
         return worker
 
+    @staticmethod
+    def _capture_references(job: Job, event: dict[str, Any]) -> None:
+        """Ustaw referencje job -> one_run_id/graph_id z jawnych zdarzen ONE.
+
+        Nigdy z session_id. Duplikat zdarzenia nie nadpisuje ustalonego mapowania.
+        """
+        event_type = event.get("type")
+        if event_type in {"agent_start", "agent_end"} and job.one_run_id is None:
+            run_id = event.get("runId")
+            if isinstance(run_id, str) and run_id:
+                job.one_run_id = run_id
+        if isinstance(event_type, str) and event_type.startswith("task_") and job.graph_id is None:
+            graph_id = event.get("graphId")
+            if isinstance(graph_id, str) and graph_id:
+                job.graph_id = graph_id
+
     def _record_event(self, job: Job, event: dict[str, Any]) -> None:
         """Dopisz pojedynczy event do magazynu (callback bridge'a).
 
         Błąd persystencji nie może przerwać czytania stdout procesu `one`:
         logujemy go, a job kończy się z tym, co udało się zapisać.
         """
+        self._capture_references(job, event)
         job.events_count += 1
         if job.transcript_truncated:
             return

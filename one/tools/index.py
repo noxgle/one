@@ -18,7 +18,11 @@ from .ls import ls_tool
 from .plan import plan_tool
 from .read import read_tool
 from .read_image import read_image_tool
+from .request_parent_input import request_parent_input_tool
 from .spawn_subagent import spawn_subagent_tool
+from .task_graph_create import task_graph_create_tool
+from .task_graph_replan import task_graph_replan_tool
+from .task_graph_status import task_graph_status_tool
 from .web_connect import web_connect_tool
 from .write import write_tool
 
@@ -87,7 +91,9 @@ def native_tool_definitions(
 
 
 DEFAULT_TOOL_NAMES: list[str] = [
-    "read", "read_image", "bash", "edit", "write", "grep", "find", "ls", "web_connect", "evidence_read", "finish", "plan", "spawn_subagent", "ask_user", "apply_patch",
+    "read", "read_image", "bash", "edit", "write", "grep", "find", "ls", "web_connect", "evidence_read",
+    "finish", "plan", "spawn_subagent", "task_graph_create",
+    "task_graph_status", "task_graph_replan", "ask_user", "apply_patch",
 ]
 
 all_tools: dict[str, ToolDef] = {
@@ -157,6 +163,23 @@ all_tools: dict[str, ToolDef] = {
             "additionalProperties": False,
         },
     ),
+    "request_parent_input": ToolDef(
+        "request_parent_input",
+        "Subagent-only internal channel: ask your parent chain for missing context or a task decision instead of calling ask_user. Describe the question, reason, whether it blocks progress, optional recommendation and alternatives. Does not approve tools and never opens a human UI channel directly.",
+        request_parent_input_tool,
+        {
+            "type": "object",
+            "properties": {
+                "question": {"type": "string", "minLength": 1},
+                "reason": {"type": "string"},
+                "blocking": {"type": "boolean"},
+                "recommendation": {"type": "string"},
+                "alternatives": {"type": "array", "maxItems": 8, "items": {"type": "string"}},
+            },
+            "required": ["question"],
+            "additionalProperties": False,
+        },
+    ),
     "spawn_subagent": ToolDef(
         "spawn_subagent",
         "Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {\"task\":\"inspect X\"}; {\"tasks\":[\"inspect X\",\"inspect Y\"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout; 0 selects the configured idle timeout rather than disabling it). Returns the subagent summary, success flag and session id.",
@@ -168,6 +191,46 @@ all_tools: dict[str, ToolDef] = {
         "Fetch one HTTP(S) URL with GET. Args: required 'url'; optional mode 'auto', 'raw', or 'text'.",
         web_connect_tool,
         {"type": "object", "properties": {"url": {"type": "string", "minLength": 1}, "mode": {"type": "string", "enum": ["auto", "raw", "text"]}}, "required": ["url"], "additionalProperties": False},
+    ),
+    "task_graph_create": ToolDef(
+        "task_graph_create",
+        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional execute (default true). Returns bounded task results and the persisted graphId/revision.",
+        task_graph_create_tool,
+        {"type":"object","properties":{
+            "title":{"type":"string"},
+            "execute":{"type":"boolean"},
+            "tasks":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{
+                "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
+                "description":{"type":"string"},"dependsOn":{"type":"array","items":{"type":"string","minLength":1}},
+                "priority":{"type":"integer"},"maxAttempts":{"type":"integer","minimum":1,"maximum":5},
+                "preset":{"type":"string"},"model":{"type":"string"},
+                "tools":{"type":"array","items":{"type":"string"}},
+                "mcpServers":{"type":"array","items":{"type":"string"}},
+                "timeoutSec":{"type":"integer","minimum":0,"maximum":86400}
+            },"required":["id","title"],"additionalProperties":False}}
+        },"required":["tasks"],"additionalProperties":False},
+    ),
+    "task_graph_status": ToolDef(
+        "task_graph_status",
+        "Read the persisted Task DAG status (tasks, derived ready/blocked/blocked_by_failure states, attempts, dependencies). Args: optional graphId, offset, limit.",
+        task_graph_status_tool,
+        {"type":"object","properties":{
+            "graphId":{"type":"string","minLength":1},
+            "offset":{"type":"integer","minimum":0},
+            "limit":{"type":"integer","minimum":1,"maximum":50}
+        },"additionalProperties":False},
+    ),
+    "task_graph_replan": ToolDef(
+        "task_graph_replan",
+        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies?.",
+        task_graph_replan_tool,
+        {"type":"object","properties":{
+            "graphId":{"type":"string","minLength":1},
+            "addTasks":{"type":"array","items":{"type":"object"}},
+            "updateTasks":{"type":"array","items":{"type":"object"}},
+            "removeTasks":{"type":"array","items":{"type":"string","minLength":1}},
+            "dependencies":{"type":"array","items":{"type":"object"}}
+        },"required":["graphId"],"additionalProperties":False},
     ),
 }
 

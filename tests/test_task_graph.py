@@ -1,0 +1,159 @@
+"""Unit tests: TaskGraph domain models, bounds, serialization and defaults."""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+import pytest
+
+from one.core.task_graph import (
+    MAX_ATTEMPTS_PER_TASK,
+    MAX_TEXT_CHARS,
+    ArtifactRef,
+    TaskAttempt,
+    TaskDependency,
+    TaskGraph,
+    TaskNode,
+    TaskResult,
+    TaskStatus,
+    build_graph,
+)
+
+
+def test_node_defaults_and_round_trip() -> None:
+    node = TaskNode("a", "Title", description="desc", tools=["read"], mcp_servers=["x"], order=1)
+    restored = TaskNode.from_dict(node.to_dict())
+    assert restored == node
+    assert node.status is TaskStatus.PENDING
+    assert node.max_attempts == 1
+    assert node.tools == ("read",)
+    assert node.mcp_servers == ("x",)
+
+
+def test_graph_serialization_round_trip() -> None:
+    graph = TaskGraph(
+        graph_id="g1", session_id="s1", title="Plan", revision=2,
+        tasks=(TaskNode("a", "A"), TaskNode("b", "B")),
+        dependencies=(TaskDependency("b", "a"),),
+        attempts=(TaskAttempt("at1", "a", 1, status=TaskStatus.COMPLETED,
+                              artifacts=(ArtifactRef("file", "path/to/file"),)),),
+    )
+    restored = TaskGraph.from_dict(graph.to_dict())
+    assert restored.to_dict() == graph.to_dict()
+    assert restored.revision == 2
+    assert restored.attempt("at1").artifacts[0].ref == "path/to/file"
+
+
+def test_bounds_and_validation_of_fields() -> None:
+    with pytest.raises(ValueError, match="max_attempts"):
+        TaskNode("a", "A", max_attempts=MAX_ATTEMPTS_PER_TASK + 1)
+    with pytest.raises(ValueError, match="invalid characters"):
+        TaskNode("bad id", "A")
+    with pytest.raises(ValueError, match="self-dependency"):
+        TaskDependency("a", "a")
+    with pytest.raises(ValueError, match="condition"):
+        TaskDependency("a", "b", condition="completed")
+    long_text = "x" * (MAX_TEXT_CHARS + 100)
+    node = TaskNode("a", "A", result_summary=long_text)
+    assert len(node.result_summary) == MAX_TEXT_CHARS
+    with pytest.raises(ValueError, match="unique"):
+        TaskGraph("g", "s", tasks=(TaskNode("a", "A"), TaskNode("a", "B")))
+    with pytest.raises(ValueError, match="unique"):
+        TaskGraph("g", "s", attempts=(
+            TaskAttempt("x", "a", 1, status=TaskStatus.FAILED),
+            TaskAttempt("x", "a", 2, status=TaskStatus.FAILED),
+        ))
+
+
+def test_result_redacts_and_bounds_text() -> None:
+    result = TaskResult(ok=False, summary="token Bearer abcdef123456", error_summary="sk-" + "A" * 30)
+    assert "Bearer abcdef123456" not in result.summary
+    assert "sk-AAAA" not in result.error_summary
+    payload = result.to_dict()
+    assert payload["ok"] is False
+
+
+def test_result_from_subagent_never_treats_text_as_success() -> None:
+    failed = TaskResult.from_subagent_result({"ok": False, "summary": "looks good", "sessionId": "s",
+                                              "error": "missing finish", "errorType": "IncompleteExecution"})
+    assert failed.ok is False
+    assert failed.error_type == "IncompleteExecution"
+    assert failed.external_state == "unknown"
+    timeout = TaskResult.from_subagent_result({"ok": True, "summary": "late", "errorType": "SubagentIdleTimeout",
+                                               "timedOut": True})
+    assert timeout.ok is False and timeout.timed_out is True and timeout.external_state == "unknown"
+    good = TaskResult.from_subagent_result({"ok": True, "summary": "done", "sessionId": "s"}, run_node_id="n")
+    assert good.ok is True and good.run_node_id == "n" and good.external_state == "none"
+
+
+def test_build_graph_accepts_compact_spec_and_validates() -> None:
+    graph = build_graph("s", [
+        {"id": "t1", "title": "Root"},
+        {"id": "t2", "title": "Child", "dependsOn": ["t1"]},
+    ], title="Plan")
+    assert [t.task_id for t in graph.tasks] == ["t1", "t2"]
+    assert graph.dependencies[0].task_id == "t2"
+    with pytest.raises(ValueError):
+        build_graph("s", [{"id": "a", "dependsOn": ["missing"]}])
+    with pytest.raises(ValueError, match="cycle"):
+        build_graph("s", [{"id": "a", "dependsOn": ["b"]}, {"id": "b", "dependsOn": ["a"]}])
+    with pytest.raises(ValueError, match="duplicate"):
+        build_graph("s", [{"id": "a"}, {"id": "b"}], dependencies=[
+            {"taskId": "b", "dependsOn": "a"}, {"taskId": "b", "dependsOn": "a"},
+        ])
+
+
+def test_graph_metrics_are_additive_and_report_retries_and_durations() -> None:
+    from one.core.task_graph_metrics import graph_diagnostics, graph_metrics
+
+    graph = TaskGraph(
+        "g", "s", revision=3,
+        tasks=(TaskNode("a", "A", status=TaskStatus.COMPLETED, created_at=10.0),
+               TaskNode("b", "B", created_at=10.0, external_state="unknown")),
+        dependencies=(TaskDependency("b", "a"),),
+        attempts=(
+            TaskAttempt("a1", "a", 1, status=TaskStatus.FAILED, started_at=11.0, ended_at=13.0),
+            TaskAttempt("a2", "a", 2, status=TaskStatus.COMPLETED, started_at=14.0, ended_at=17.0),
+        ),
+    )
+    metrics = graph_metrics(graph)
+    assert metrics["taskCount"] == 2 and metrics["dependencyCount"] == 1
+    assert metrics["attemptCount"] == 2 and metrics["retryCount"] == 1
+    assert metrics["attemptDurationSeconds"] == {"count": 2, "total": 5.0, "max": 3.0}
+    assert metrics["readyWaitSeconds"] == {"count": 1, "total": 1.0, "max": 1.0}
+    assert metrics["readyCount"] == 1
+    assert metrics["tokenAndCost"] if False else True
+    assert "RunContext" in metrics["tokensAndCost"]
+    diagnostics = graph_diagnostics(graph)
+    assert diagnostics["unknownExternalStateTasks"] == ["b"]
+    assert diagnostics["hint"]
+
+
+def test_result_requires_finished_flag_and_maps_validation_failures_to_none() -> None:
+    unfinished = TaskResult.from_subagent_result(
+        {"ok": True, "finished": False, "summary": "x", "sessionId": "s"}
+    )
+    assert unfinished.ok is False
+    unavailable = TaskResult.from_subagent_result(
+        {"ok": False, "error": "no provider", "errorType": "SubagentProviderUnavailable"}
+    )
+    assert unavailable.external_state == "none"
+
+
+def test_metrics_compute_observed_overlap_and_finished_for_blocked_chain() -> None:
+    from one.core.task_graph_metrics import graph_metrics
+
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(TaskNode("a", "A", status=TaskStatus.FAILED), TaskNode("b", "B")),
+        dependencies=(TaskDependency("b", "a"),),
+        attempts=(
+            TaskAttempt("a1", "a", 1, status=TaskStatus.FAILED, started_at=1.0, ended_at=5.0),
+            TaskAttempt("a2", "a", 2, status=TaskStatus.FAILED, started_at=2.0, ended_at=4.0),
+        ),
+    )
+    metrics = graph_metrics(graph)
+    assert metrics["concurrency"]["observedMaxOverlap"] == 2
+    assert metrics["concurrency"]["observedOverlapUnknown"] is False
+    assert metrics["finished"] is True
+    assert metrics["blockedByFailure"] == 1

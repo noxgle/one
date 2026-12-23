@@ -197,6 +197,7 @@ def test_evaluate_reports_protocol_range_mismatch() -> None:
     assert payload["state"] == STATE_MISMATCH
     assert "capabilities" not in payload
     assert payload["foneProtocolVersion"] == FONE_SUPPORTED_PROTOCOL_VERSION
+    assert payload["graphAvailable"] is None
 
 
 def test_evaluate_reports_missing_required_commands() -> None:
@@ -258,6 +259,7 @@ def test_verdict_is_memorized_for_status_and_metrics() -> None:
     assert status["oneProtocolVersion"] == 1
     assert status["oneVersion"] == "0.1.178"
     assert status["missingCommands"] == []
+    assert status["graphAvailable"] is False
     assert status["error"] is None
 
     lines = protocol_handshake_metric_lines()

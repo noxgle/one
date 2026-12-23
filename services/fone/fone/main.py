@@ -12,10 +12,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from . import __version__
 from .api_attachments import build_attachments_router
+from .api_graphs import build_graphs_router
 from .api_jobs import build_jobs_router
 from .api_legacy import build_legacy_prompt_router
 from .api_session_control import build_session_control_router
 from .api_sessions import build_sessions_router
+from .api_subagents import build_subagents_router
 from .attachments import AttachmentStore
 from .auth import install_auth
 from .config import AppConfig, ConfigError, load_api_keys
@@ -416,6 +418,20 @@ app.include_router(
     build_sessions_router(registry, get_worker=job_manager.get_worker)
 )
 app.include_router(build_attachments_router(attachment_store, registry))
+app.include_router(
+    build_graphs_router(
+        registry,
+        job_manager=job_manager,
+        get_worker=job_manager.get_worker,
+    )
+)
+app.include_router(
+    build_subagents_router(
+        registry,
+        job_manager=job_manager,
+        get_worker=job_manager.get_worker,
+    )
+)
 app.include_router(
     build_jobs_router(job_manager, attachment_resolver=attachment_store.resolve)
 )

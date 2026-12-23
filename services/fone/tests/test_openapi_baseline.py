@@ -53,6 +53,38 @@ ADDED_ALLOWED: dict[str, str] = {
     # schematu. Całe poddrzewo jest dozwolone — to wyłącznie nowy model,
     # żaden istniejący schemat ani wymagane pole nie zostały ruszone.
     "components.schemas.ProtocolStatus": "T043 review (typowane DTO /status.protocol)",
+    # Faza 6 (T019): addytywne referencje job -> one_run_id/graph_id (nullable).
+    "components.schemas.JobResponse.properties.one_run_id": "T019 (referencja job -> one_run_id)",
+    "components.schemas.JobResponse.properties.graph_id": "T019 (referencja job -> graph_id)",
+    # Faza 6 (T022): addytywne endpointy grafowe i ich modele odpowiedzi.
+    "paths./v1/jobs/{job_id}/execution-tree": "T022 (execution tree joba)",
+    "paths./v1/jobs/{job_id}/task-graph": "T022 (Task DAG joba)",
+    "paths./v1/runs/{run_id}/execution-tree": "T022 (historyczny execution tree)",
+    "paths./v1/runs/{run_id}/task-graph": "T022 (Task DAG runu)",
+    "paths./v1/runs/{run_id}/tasks/{task_id}/cancel": "T022 (delegacja cancel_task)",
+    "components.schemas.ExecutionTreeNode": "T022 (DTO węzła execution tree)",
+    "components.schemas.ExecutionTreeResponse": "T022 (DTO execution tree)",
+    "components.schemas.TaskGraphDependency": "T022 (DTO krawędzi DAG)",
+    "components.schemas.TaskGraphAttempt": "T022 (DTO próby zadania)",
+    "components.schemas.TaskGraphNode": "T022 (DTO zadania DAG)",
+    "components.schemas.TaskGraphResponse": "T022 (DTO Task DAG)",
+    "components.schemas.TaskCancelResponse": "T022 (DTO cancel_task)",
+    # Faza 8 (sekcja 19, T037): addytywne endpointy polityki, mediacji i approval.
+    "paths./v1/sessions/{session_id}/subagent-policy": "T037 (polityka subagentów)",
+    "paths./v1/sessions/{session_id}/pending-parent-inputs": "T037 (oczekujące pytania do rodzica)",
+    "paths./v1/sessions/{session_id}/parent-inputs/{request_id}/answer": "T037 (odpowiedź na parent input)",
+    "paths./v1/sessions/{session_id}/pending-approvals": "T037 (oczekujące approval)",
+    "paths./v1/sessions/{session_id}/approvals/{approval_id}/resolve": "T037 (rozstrzygnięcie approval)",
+    "components.schemas.SubagentPolicyResponse": "T037 (DTO polityki subagentów)",
+    "components.schemas.SubagentPolicyUpdateRequest": "T037 (request polityki subagentów)",
+    "components.schemas.ParentInputRequestItem": "T037 (DTO żądania parent input)",
+    "components.schemas.ParentInputListResponse": "T037 (lista parent input)",
+    "components.schemas.ParentInputAnswerRequest": "T037 (request odpowiedzi parent input)",
+    "components.schemas.ParentInputAnswerResponse": "T037 (odpowiedź parent input)",
+    "components.schemas.PendingApprovalItem": "T037 (DTO approval z atrybucją źródła)",
+    "components.schemas.PendingApprovalsResponse": "T037 (lista approval)",
+    "components.schemas.ApprovalResolveRequest": "T037 (request approval_resolve)",
+    "components.schemas.ApprovalResolveResponse": "T037 (odpowiedź approval_resolve)",
 }
 
 #: Ścieżki dozwolone jako **zmienione** — wyłącznie tekst opisowy, bez wpływu na
@@ -252,7 +284,18 @@ def test_allow_list_entries_are_explicit_and_not_blanket_wildcards() -> None:
         for entry in allowed:
             assert entry, f"{label}: pusty wpis allow-listy"
             parts = entry.split(".")
-            assert len(parts) >= 3, f"{label}: wpis {entry!r} jest zbyt ogólnikowy (maskuje kontrakt)"
+            # Nowe endpointy są addytywne jako całe poddrzewo `paths.<route>`
+            # (trasa zawiera kropki w parametrach, np. `{job_id}`), więc dla
+            # nich kryterium jest konkretna, pełna ścieżka endpointu, nie liczba
+            # członów po kropce. Wpis `paths` / `components.schemas` nadal FAILuje.
+            is_full_route = (
+                label == "ADDED_ALLOWED"
+                and entry.startswith("paths./")
+                and len(entry.removeprefix("paths./").strip("/")) >= 8
+            )
+            assert len(parts) >= 3 or is_full_route, (
+                f"{label}: wpis {entry!r} jest zbyt ogólnikowy (maskuje kontrakt)"
+            )
             if label == "ADDED_ALLOWED":
                 assert _resolve(baseline, entry) is None, (
                     f"{label}: wpis {entry!r} istnieje w baseline — to zmiana, nie dodanie"

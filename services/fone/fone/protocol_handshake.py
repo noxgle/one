@@ -72,6 +72,39 @@ FONE_REQUIRED_COMMANDS: frozenset[str] = frozenset(
     }
 )
 
+#: Opcjonalne komendy grafu (Task DAG / execution tree). Brak tych capabilities
+#: nie jest błędem: starsze buildy ONE nadal obsługują standardowe endpointy,
+#: a endpointy grafowe zwracają jawny status ``feature_unavailable``.
+FONE_OPTIONAL_GRAPH_COMMANDS: frozenset[str] = frozenset(
+    {
+        "get_task_graph",
+        "get_task_graph_page",
+        "cancel_task",
+        "run_tree_page",
+        "run_history_page",
+    }
+)
+
+#: Opcjonalne komendy polityki subagentów i mediacji pytań (sekcja 19).
+#: FONE jest tylko adapterem: nie ma własnej kopii polityki ani kolejki pytań.
+FONE_OPTIONAL_POLICY_COMMANDS: frozenset[str] = frozenset(
+    {
+        "get_subagent_policy",
+        "set_subagent_policy",
+        "get_pending_parent_inputs",
+        "answer_parent_input",
+    }
+)
+
+#: Opcjonalne komendy approval (istnieją w protokole RPC, ale starsze ONE może
+#: ich nie deklarować; FONE nie może wtedy udawać, że kolejka jest pusta).
+FONE_OPTIONAL_APPROVAL_COMMANDS: frozenset[str] = frozenset(
+    {
+        "get_pending_approvals",
+        "approval_resolve",
+    }
+)
+
 #: Stan werdyktu raportowany w ``/status`` i w ``fone_one_protocol_state``.
 #: ``not_queried`` = handshake jeszcze nie biegł, ``disabled`` = odpytywanie
 #: wyłączone konfiguracją. Pełny zbiór jest opisany w ``docs/RPC_USAGE.md``.
@@ -132,6 +165,16 @@ class ProtocolHandshakeVerdict:
     one_version: str | None = None
     capability_count: int | None = None
     missing_commands: tuple[str, ...] = ()
+    graph_capabilities: tuple[str, ...] = ()
+    graph_available: bool | None = None
+    policy_capabilities: tuple[str, ...] = ()
+    policy_available: bool | None = None
+    approval_capabilities: tuple[str, ...] = ()
+    approval_available: bool | None = None
+    #: Pełny zbiór capabilities ostatniej odpowiedzi (tylko w pamięci procesu;
+    #: nigdy nie trafia do DTO ``/status``). Pozwala workerowi sprawdzić dowolną
+    #: opcjonalną komendę bez zgadywania z listy grafowej.
+    advertised_commands: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
         """DTO dla ``/status``: bez pełnej listy capabilities i bez surowych ramek."""
@@ -144,6 +187,18 @@ class ProtocolHandshakeVerdict:
             "oneVersion": self.one_version,
             "capabilityCount": self.capability_count,
             "missingCommands": list(self.missing_commands),
+            "graphAvailable": (
+                self.graph_available if self.graph_available is not None
+                else (bool(self.graph_capabilities) if self.state == STATE_OK else None)
+            ),
+            "policyAvailable": (
+                self.policy_available if self.policy_available is not None
+                else (bool(self.policy_capabilities) if self.state == STATE_OK else None)
+            ),
+            "approvalAvailable": (
+                self.approval_available if self.approval_available is not None
+                else (bool(self.approval_capabilities) if self.state == STATE_OK else None)
+            ),
             "error": redact(self.error)[:_MAX_ERROR_CHARS] if self.error else None,
         }
 
@@ -238,6 +293,9 @@ def evaluate_protocol_info(result: Any) -> ProtocolHandshakeVerdict:
 
     # Zakres bez min/max degeneruje do samej `protocolVersion`: build zgłaszający
     # obcą wersję bez pól zakresu NIE może dostać werdyktu `ok` (review T043).
+    graph_caps = tuple(sorted(capabilities & FONE_OPTIONAL_GRAPH_COMMANDS))
+    policy_caps = tuple(sorted(capabilities & FONE_OPTIONAL_POLICY_COMMANDS))
+    approval_caps = tuple(sorted(capabilities & FONE_OPTIONAL_APPROVAL_COMMANDS))
     one_low = low if low is not None else version
     one_high = high if high is not None else version
     if not (one_low <= FONE_SUPPORTED_PROTOCOL_VERSION <= one_high):
@@ -252,6 +310,10 @@ def evaluate_protocol_info(result: Any) -> ProtocolHandshakeVerdict:
             max_protocol_version=high,
             one_version=one_version,
             capability_count=len(capabilities),
+            graph_capabilities=graph_caps,
+            policy_capabilities=policy_caps,
+            approval_capabilities=approval_caps,
+            advertised_commands=tuple(sorted(capabilities)),
         )
 
     missing = tuple(sorted(FONE_REQUIRED_COMMANDS - capabilities))
@@ -269,6 +331,10 @@ def evaluate_protocol_info(result: Any) -> ProtocolHandshakeVerdict:
             one_version=one_version,
             capability_count=len(capabilities),
             missing_commands=missing,
+            graph_capabilities=graph_caps,
+            policy_capabilities=policy_caps,
+            approval_capabilities=approval_caps,
+            advertised_commands=tuple(sorted(capabilities)),
         )
 
     return ProtocolHandshakeVerdict(
@@ -278,6 +344,10 @@ def evaluate_protocol_info(result: Any) -> ProtocolHandshakeVerdict:
         max_protocol_version=high,
         one_version=one_version,
         capability_count=len(capabilities),
+        graph_capabilities=graph_caps,
+        policy_capabilities=policy_caps,
+        approval_capabilities=approval_caps,
+        advertised_commands=tuple(sorted(capabilities)),
     )
 
 
@@ -357,6 +427,21 @@ def record_protocol_handshake_disabled() -> ProtocolHandshakeVerdict:
 def last_protocol_handshake() -> ProtocolHandshakeVerdict:
     """Ostatni zapamiętany werdykt bez żadnego RPC (dla /status i /metrics)."""
     return _last_verdict
+
+
+def optional_policy_capabilities() -> tuple[str, ...]:
+    """Zwróć opcjonalne komendy polityki/mediacji z ostatniego handshake'u."""
+    return _last_verdict.policy_capabilities
+
+
+def optional_graph_capabilities() -> tuple[str, ...]:
+    """Zwróć opcjonalne komendy grafowe zadeklarowane przez ostatni handshake."""
+    return _last_verdict.graph_capabilities
+
+
+def advertised_capabilities() -> tuple[str, ...]:
+    """Zwróć wszystkie komendy zadeklarowane w ostatnim ``get_protocol_info``."""
+    return _last_verdict.advertised_commands
 
 
 def protocol_handshake_age_seconds() -> float | None:

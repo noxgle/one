@@ -95,6 +95,73 @@ channel), and in `one run` unless `--answer-file` is supplied.
 - `Ctrl+A` toggles tool approval.
 - `/approval` and `/autonomous` manage each axis; `/cooperation` is the pair alias.
 
+## Subagent policy and parent-input mediation
+
+Three independent control axes apply when subagents are used:
+
+- `subagents.enabled` / `SubagentPolicy` — admission of new subagent runs for
+  both the Task DAG scheduler and direct `spawn_subagent`. `--no-subagents` is
+  a hard process ceiling that no run override or model decision can raise.
+  Effective admission is `process_capability_enabled AND settings_enabled AND
+  run_enabled`, where `settings_enabled` is the existing `subagents.enabled`
+  session setting (there is no separate durable global policy layer). The
+  snapshot reports which source paused dispatch (`process_capability`,
+  `settings`, or `run`).
+- `agent.autonomous` — whether a Main Agent may ask the human through
+  `ask_user`. Children never call `ask_user`: they are forced autonomous at
+  runtime, even if a provider emits a direct call or an old tool list contains
+  it. The Main Agent is the only human-facing surface.
+- `tools.approval` — independent tool gating inherited at child creation. It
+  is not bypassed by autonomy, parent-input mediation, Task DAG dispatch, or
+  an answer to `ask_user`. Approval requests keep their origin
+  (`sessionId`, `taskId`, `attemptId`, `graphId`, `runNodeId`) so a parent,
+  task, or subagent identity is never collapsed into "main".
+
+Turning subagent policy OFF never cancels already-running children. It stops
+new attempts, leaves ready DAG tasks pending/ready, emits
+`task_dispatch_paused` (`dispatch_paused: subagents_disabled`), and does not
+retry or fail tasks because of the toggle. Turning it back ON re-evaluates
+readiness and resumes dispatch without duplicating an attempt. Cancellation
+remains an explicit `cancel_run` / `cancel_run_subtree` / `cancel_task` action.
+
+A subagent that lacks essential context or a task decision calls
+`request_parent_input` instead of `ask_user`. The request is persisted in the
+session JSONL as a `parent_input` entry, correlated by `requestId`, `taskId`,
+and `attemptId`, and mediated up the parent chain; each ancestor gets a chance
+before the Main Agent. Only when the Main Agent's own autonomy allows it does
+it consolidate a human decision through `ask_user`. An autonomous Main Agent
+adopts only an explicit safe recommendation from the request (resolution
+`recommended`) or finalizes an explicit blocker (`resolution: blocked`); it
+never guesses and never auto-approves a tool call.
+
+While a blocking request waits, the DAG attempt is
+`waiting_for_parent_input` (derived `blocked_waiting_input`) rather than
+`failed`; the child watchdog treats an explicit parent-input wait as
+coordination, not idleness. After an answer, the same attempt continues with
+its original `attempt_id`; no new DAG dependency or attempt is created.
+`parent_input_requested`, `parent_input_resolved`, and
+`parent_input_cancelled` are additive RPC/TUI events. Requests survive
+session restart as pending records. A non-blocking request is recorded and
+mediated without pausing the attempt.
+
+In the TUI all three kinds of subagent traffic stay in the single transcript
+surface and are visually distinct: a context question is shown as
+`[Mediation] context question from task … · attempt … · graph … · run node …
+· agent …` (with its reason and recommendation when supplied), a tool approval
+uses the Approve/Reject overlay headed `PENDING TOOL APPROVAL` with `Agent:` and
+`Source:` lines, and a child result stays a normal tool result. `/parent-inputs`
+lists open requests, and the sidebar shows the pending count plus the age of the
+oldest request (`pendingParentInputsWaitSeconds`). Policy changes, dispatch
+pauses, and resumes appear as `[Policy]` and `[Graph]` status lines, and the
+`/graph` summary adds `waiting for parent input: N` and `dispatch paused: …`
+when present.
+
+The RPC surface exposes `get_subagent_policy`, `set_subagent_policy` (global
+or run scope), `get_pending_parent_inputs`, `answer_parent_input`, and the
+existing approval protocol now carrying source attribution. Answering parent
+input never approves a tool; `answer_question` remains a human answer to
+`ask_user`, not an approval.
+
 ## Modes without an approval channel
 
 `--mode text`, `--mode json`, and `--print` have no interactive approval

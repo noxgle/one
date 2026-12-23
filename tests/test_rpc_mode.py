@@ -130,7 +130,12 @@ async def test_rpc_get_state_snapshot(tmp_path: Path, monkeypatch: pytest.Monkey
     assert data["autoCompactionEnabled"] is True
     assert data["messageCount"] == 0
     assert data["pendingMessageCount"] == 0
-    assert data["activeTools"] == ["read", "read_image", "bash", "edit", "write", "grep", "find", "ls", "evidence_read", "finish", "plan", "ask_user", "spawn_subagent", "apply_patch", "web_connect"]
+    assert data["activeTools"] == [
+        "read", "read_image", "bash", "edit", "write", "grep", "find", "ls",
+        "evidence_read", "finish", "plan", "ask_user", "spawn_subagent",
+        "apply_patch", "web_connect",
+        "task_graph_create", "task_graph_status", "task_graph_replan",
+    ]
     assert data["autoRetryEnabled"] == session.auto_retry_enabled
     # Task 4 — lastSubagentTimeout diagnostic field is present.
     assert "lastSubagentTimeout" in data
@@ -1510,3 +1515,129 @@ class _NeverProvider:
 
         await asyncio.sleep(30)
         raise AssertionError("unreachable in this test")
+
+
+@pytest.mark.asyncio
+async def test_rpc_subagent_policy_commands_report_sources_and_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = _mk_session(tmp_path)
+    responses = await _run_rpc(
+        monkeypatch, capsys, session,
+        [
+            json.dumps({"type": "get_subagent_policy", "id": "p1"}),
+            json.dumps({"type": "set_subagent_policy", "id": "p2", "enabled": False, "scope": "global"}),
+            json.dumps({"type": "set_subagent_policy", "id": "p3", "enabled": False, "scope": "run"}),
+            json.dumps({"type": "set_subagent_policy", "id": "p4", "enabled": "yes"}),
+            json.dumps({"type": "get_subagent_policy", "id": "p5"}),
+        ],
+    )
+    initial = _resp(responses, "get_subagent_policy", "p1")["data"]
+    assert initial["effectiveEnabled"] is True and initial["source"] == "enabled"
+    assert initial["hardDisabled"] is False and initial["dispatchPaused"] is None
+    after_settings = _resp(responses, "set_subagent_policy", "p2")["data"]
+    assert after_settings["effectiveEnabled"] is False
+    assert after_settings["settingsEnabled"] is False and after_settings["source"] == "settings"
+    assert after_settings["pausedReason"] == "subagents_disabled"
+    after_run = _resp(responses, "set_subagent_policy", "p3")["data"]
+    assert after_run["effectiveEnabled"] is False and after_run["runEnabled"] is False
+    assert _resp(responses, "set_subagent_policy", "p4")["success"] is False
+    assert _resp(responses, "get_subagent_policy", "p5")["data"]["effectiveEnabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_rpc_subagent_policy_hard_ceiling_cannot_be_lifted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = _mk_session(tmp_path)
+    session._subagents_hard_disabled = True
+    responses = await _run_rpc(
+        monkeypatch, capsys, session,
+        [
+            json.dumps({"type": "get_subagent_policy", "id": "p1"}),
+            json.dumps({"type": "set_subagent_policy", "id": "p2", "enabled": True}),
+            json.dumps({"type": "set_subagent_policy", "id": "p3", "enabled": True, "scope": "run"}),
+        ],
+    )
+    policy = _resp(responses, "get_subagent_policy", "p1")["data"]
+    assert policy["effectiveEnabled"] is False and policy["hardDisabled"] is True
+    assert policy["source"] == "process_capability"
+    ok = _resp(responses, "set_subagent_policy", "p2")
+    # A hard-disabled session cannot be raised by the model or a run knob;
+    # the command reports success while the effective snapshot stays OFF.
+    assert ok["success"] is True and ok["data"]["effectiveEnabled"] is False
+    assert _resp(responses, "set_subagent_policy", "p3")["success"] is True
+    assert _resp(responses, "set_subagent_policy", "p3")["data"]["effectiveEnabled"] is False
+
+
+@pytest.mark.asyncio
+async def test_rpc_parent_input_pending_and_answer_correlation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from one.core.parent_input import ParentInputRequest
+
+    session = _mk_session(tmp_path)
+    session._parent_inputs["req-rpc"] = ParentInputRequest(  # noqa: SLF001
+        request_id="req-rpc", question="Which environment?", reason="test",
+        task_id="task-1", attempt_id="attempt-1", graph_id="graph-1",
+    )
+    responses = await _run_rpc(
+        monkeypatch, capsys, session,
+        [
+            json.dumps({"type": "get_pending_parent_inputs", "id": "l1"}),
+            json.dumps({"type": "answer_parent_input", "id": "a1", "requestId": "req-rpc",
+                        "answer": "staging"}),
+            json.dumps({"type": "answer_parent_input", "id": "a2", "requestId": "req-rpc",
+                        "answer": "duplicate"}),
+            json.dumps({"type": "answer_parent_input", "id": "a3", "requestId": "missing",
+                        "answer": "x"}),
+            json.dumps({"type": "answer_parent_input", "id": "a4", "requestId": "req-rpc"}),
+            json.dumps({"type": "get_pending_parent_inputs", "id": "l2"}),
+        ],
+    )
+    pending = _resp(responses, "get_pending_parent_inputs", "l1")["data"]
+    assert [item["requestId"] for item in pending["requests"]] == ["req-rpc"]
+    assert pending["requests"][0]["attemptId"] == "attempt-1"
+    first = _resp(responses, "answer_parent_input", "a1")["data"]
+    assert first["accepted"] is True and first["resolution"] == "answered"
+    assert first["answeredBy"] == "human"
+    duplicate = _resp(responses, "answer_parent_input", "a2")["data"]
+    assert duplicate["idempotent"] is True
+    assert _resp(responses, "answer_parent_input", "a3")["success"] is False
+    assert _resp(responses, "answer_parent_input", "a4")["success"] is False
+    assert _resp(responses, "get_pending_parent_inputs", "l2")["data"]["requests"] == []
+    assert session.get_parent_input("req-rpc")["answer"] == "staging"  # type: ignore[index]
+    # Answering parent input never approves a tool.
+    assert session.tool_approval_enabled is False
+
+
+@pytest.mark.asyncio
+async def test_rpc_approval_request_keeps_child_task_source_attribution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from one.core.agent_session import AgentSession, approval_callback_origin
+
+    session = _mk_session(tmp_path)
+    session.set_tool_approval_enabled(True)
+    child = AgentSession(
+        SessionManager.in_memory(str(tmp_path)), session.settings_manager, session.model_registry,
+        _FakeLoader(str(tmp_path)), session.model, "medium", tools=["write", "finish"],
+    )
+    child._task_graph_task_id = "task-7"  # noqa: SLF001
+    child._task_graph_attempt_id = "attempt-7"  # noqa: SLF001
+    child._task_graph_graph_id = "graph-7"  # noqa: SLF001
+    child._is_subagent_session = True  # noqa: SLF001
+    child.bind_approval_callback(session.approval_callback)
+    # Bind the RPC transport through the normal command path so the child
+    # callback can be invoked while a prompt is active.
+    source_fields = child.approval_source_fields()
+    assert source_fields["taskId"] == "task-7" and source_fields["attemptId"] == "attempt-7"
+    assert source_fields["graphId"] == "graph-7" and source_fields["subagent"] is True
+    assert source_fields["sessionId"] == child.session_id
+    # approval_resolve stays correlated and never accepts ask_user answers.
+    responses = await _run_rpc(
+        monkeypatch, capsys, session,
+        [json.dumps({"type": "get_pending_approvals", "id": "p1"})],
+    )
+    assert _resp(responses, "get_pending_approvals", "p1")["data"]["approvals"] == []
+    del approval_callback_origin

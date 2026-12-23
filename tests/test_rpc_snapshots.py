@@ -212,6 +212,10 @@ def _normalize_event(obj: dict[str, Any]) -> dict[str, Any]:
         # cannot be a golden value.
         if "prefixHash" in cleaned:
             cleaned["prefixHash"] = "<prefix-hash>"
+    # Run identity is generated per actual invocation; the snapshot still pins
+    # that agent_start/agent_end carry a runId field (FONE maps job -> run from it).
+    if isinstance(cleaned.get("runId"), str):
+        cleaned["runId"] = "<run-id>"
     if cleaned.get("command") == "get_protocol_info" and isinstance(cleaned.get("data"), dict):
         # The handshake snapshot is a protocol contract: protocolVersion and the
         # capability list stay golden.  `oneVersion` is the application release

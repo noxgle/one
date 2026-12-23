@@ -70,8 +70,10 @@ Najważniejsze cechy:
 │   ├── api_jobs.py           # /v1/sessions/{id}/prompts, /v1/jobs
 │   ├── api_attachments.py    # /v1/sessions/{id}/attachments
 │   ├── api_session_control.py# steer/follow-up/abort/messages/questions
+│   ├── api_graphs.py         # execution tree, Task DAG, cancel_task
+│   ├── api_subagents.py      # subagent policy, parent-input, approvals
 │   ├── api_legacy.py         # /prompt, /prompt/stream (deprecated)
-│   └── migrations/           # 001..003 SQL
+│   └── migrations/           # 001..004 SQL (004: jobs.one_run_id/graph_id)
 ├── tests/                    # pytest; `integration` domyślnie deselected
 └── .venv/                    # Lokalne środowisko Python 3.12 (ignorowane)
 ```

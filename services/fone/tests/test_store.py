@@ -47,16 +47,16 @@ def test_empty_database_migrates_to_head(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path)
     assert store.schema_version() == 0
 
-    assert store.migrate() == 3
-    assert store.schema_version() == 3
-    assert _version_rows(store.db_path) == [1, 2, 3]
+    assert store.migrate() == 4
+    assert store.schema_version() == 4
+    assert _version_rows(store.db_path) == [1, 2, 3, 4]
 
 
 def test_migrate_is_idempotent(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path)
-    assert store.migrate() == 3
-    assert store.migrate() == 3
-    assert _version_rows(store.db_path) == [1, 2, 3]
+    assert store.migrate() == 4
+    assert store.migrate() == 4
+    assert _version_rows(store.db_path) == [1, 2, 3, 4]
 
 
 def test_expected_schema_columns(tmp_path: Path) -> None:
@@ -79,7 +79,7 @@ def test_expected_schema_columns(tmp_path: Path) -> None:
         "id", "session_id", "status", "message", "attachments_json",
         "result_text", "error_code", "error_msg", "question",
         "created_at", "started_at", "finished_at", "idempotency_key",
-        "events_count", "transcript_truncated",
+        "events_count", "transcript_truncated", "one_run_id", "graph_id",
     } <= set(_columns(store.db_path, "jobs"))
     assert {"job_id", "seq", "event_json"} <= set(_columns(store.db_path, "job_events"))
 
@@ -110,8 +110,8 @@ def test_v1_fixture_migrates_to_head_and_preserves_data(tmp_path: Path) -> None:
     finally:
         conn.close()
 
-    assert store.migrate() == 3
-    assert _version_rows(store.db_path) == [1, 2, 3]
+    assert store.migrate() == 4
+    assert _version_rows(store.db_path) == [1, 2, 3, 4]
     assert "idempotency_key" in _columns(store.db_path, "jobs")
 
     with store.connection() as conn:
@@ -144,13 +144,15 @@ def test_v2_database_gains_transcript_metadata(tmp_path: Path) -> None:
         )
 
     store = SQLiteStore(tmp_path)
-    assert store.migrate() == 3
+    assert store.migrate() == 4
 
     with store.connection() as conn:
         row = conn.execute("SELECT * FROM jobs WHERE id = ?", (job_id,)).fetchone()
     assert row["message"] == "stary job"
     assert row["events_count"] == 0
     assert row["transcript_truncated"] == 0
+    assert row["one_run_id"] is None
+    assert row["graph_id"] is None
 
 
 def test_idempotency_key_is_unique_only_when_set(tmp_path: Path) -> None:
@@ -255,7 +257,7 @@ os._exit(9)
     assert result.returncode == 9, result.stderr
 
     assert store.integrity_check() == "ok"
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
     with store.connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM crash_probe").fetchone()[0] == 0
 

@@ -1,5 +1,5 @@
 {"command": "prompt", "id": "p1", "success": true, "type": "response"}
-{"requestId": "p1", "turnId": "turn-1", "type": "agent_start"}
+{"requestId": "p1", "runId": "<run-id>", "turnId": "turn-1", "type": "agent_start"}
 {"message": {"content": "check the repo", "role": "user"}, "type": "message_start"}
 {"message": {"content": "check the repo", "role": "user"}, "type": "message_end"}
 {"attempt": 1, "type": "turn_start"}

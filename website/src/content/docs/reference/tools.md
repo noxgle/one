@@ -440,6 +440,46 @@ Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3,
 }
 ```
 
+## request_parent_input
+
+Subagent-only internal channel: ask your parent chain for missing context or a task decision instead of calling ask_user. Describe the question, reason, whether it blocks progress, optional recommendation and alternatives. Does not approve tools and never opens a human UI channel directly.
+
+Default list: no.
+
+Prompt syntax: `{question, reason?, blocking?, recommendation?, alternatives?}  # Subagent-only internal channel to the parent chain (never the human UI). Ask your parent for missing context or a task decision; does not approve tools and does not open ask_user`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "question": {
+      "type": "string",
+      "minLength": 1
+    },
+    "reason": {
+      "type": "string"
+    },
+    "blocking": {
+      "type": "boolean"
+    },
+    "recommendation": {
+      "type": "string"
+    },
+    "alternatives": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "question"
+  ],
+  "additionalProperties": false
+}
+```
+
 ## spawn_subagent
 
 Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout; 0 selects the configured idle timeout rather than disabling it). Returns the subagent summary, success flag and session id.
@@ -571,6 +611,175 @@ Prompt syntax: `{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text`
   },
   "required": [
     "url"
+  ],
+  "additionalProperties": false
+}
+```
+
+## task_graph_create
+
+Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional execute (default true). Returns bounded task results and the persisted graphId/revision.
+
+Default list: yes.
+
+Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?}]} # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "title": {
+      "type": "string"
+    },
+    "execute": {
+      "type": "boolean"
+    },
+    "tasks": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string"
+          },
+          "dependsOn": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "preset": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "mcpServers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeoutSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          }
+        },
+        "required": [
+          "id",
+          "title"
+        ],
+        "additionalProperties": false
+      }
+    }
+  },
+  "required": [
+    "tasks"
+  ],
+  "additionalProperties": false
+}
+```
+
+## task_graph_status
+
+Read the persisted Task DAG status (tasks, derived ready/blocked/blocked_by_failure states, attempts, dependencies). Args: optional graphId, offset, limit.
+
+Default list: yes.
+
+Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived ready/blocked/blocked_by_failure states, attempts, dependencies`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "graphId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "offset": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "limit": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50
+    }
+  },
+  "additionalProperties": false
+}
+```
+
+## task_graph_replan
+
+Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies?.
+
+Default list: yes.
+
+Prompt syntax: `{graphId, addTasks?, updateTasks?, removeTasks?, dependencies?}  # Controlled replan with DAG validation; running/completed tasks are immutable (Main Agent only)`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "graphId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "addTasks": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "updateTasks": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    },
+    "removeTasks": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object"
+      }
+    }
+  },
+  "required": [
+    "graphId"
   ],
   "additionalProperties": false
 }
