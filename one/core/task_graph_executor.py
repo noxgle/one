@@ -90,7 +90,7 @@ class TaskGraphExecutor:
                 if marker not in self._ready_emitted:
                     self._ready_emitted.add(marker)
                     self._emit_event("task_ready", graph, task.task_id)
-            elif item["derived"] == "blocked_by_failure":
+            elif item["derived"] in ("blocked_by_failure", "blocked_by_condition"):
                 marker = (task.task_id, f"{item['reason']}:{task.status.value}")
                 if marker not in self._blocked_emitted:
                     self._blocked_emitted.add(marker)
@@ -274,12 +274,28 @@ class TaskGraphExecutor:
                                 self.scheduler.cancel_task(graph, task.task_id, reason="budget_exceeded")
                         self._save(graph)
                         break
+                    # A task in retry backoff is ready but not yet dispatchable:
+                    # wait until the earliest retryNotBefore instead of failing.
+                    states = derived_states(graph)
+                    backoff_until = [
+                        task.retry_not_before for task in graph.tasks
+                        if task.status is TaskStatus.PENDING
+                        and states[task.task_id]["derived"] == "ready"
+                        and task.retry_not_before is not None
+                    ]
+                    if backoff_until:
+                        sleep_for = max(0.0, min(backoff_until) - time.time())
+                        if timeout is not None:
+                            sleep_for = min(sleep_for, max(0.0, timeout - (time.monotonic() - started_at)))
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
+                        continue
                     # No runnable task and nothing active: deadlocked/inconsistent graph.
                     pending = [task.task_id for task in graph.tasks if task.status is TaskStatus.PENDING]
                     if pending:
-                        states = derived_states(graph)
                         unblockable = [task_id for task_id in pending
-                                       if states[task_id]["derived"] != "blocked_by_failure"]
+                                       if states[task_id]["derived"]
+                                       not in ("blocked_by_failure", "blocked_by_condition")]
                         if unblockable:
                             raise RuntimeError(
                                 "Task graph has no runnable task while not finished: "
@@ -432,7 +448,8 @@ def apply_replan(
                "maxAttempts": "maxAttempts", "max_attempts": "maxAttempts",
                "preset": "preset", "model": "model", "tools": "tools",
                "mcpServers": "mcpServers", "mcp_servers": "mcpServers",
-               "timeoutSec": "timeoutSec", "timeout_sec": "timeoutSec"}
+               "timeoutSec": "timeoutSec", "timeout_sec": "timeoutSec",
+               "retryBackoffSec": "retryBackoffSec", "retry_backoff_sec": "retryBackoffSec"}
     for raw in update_tasks:
         if not isinstance(raw, dict):
             raise GraphValidationError("update_tasks entries must be objects")
@@ -477,6 +494,7 @@ def apply_replan(
             "tools": entry.get("tools"),
             "mcpServers": entry.get("mcpServers", entry.get("mcp_servers")),
             "timeoutSec": entry.get("timeoutSec", entry.get("timeout_sec")),
+            "retryBackoffSec": entry.get("retryBackoffSec", entry.get("retry_backoff_sec", 0)),
             "order": entry["order"],
             "createdAt": entry["createdAt"], "updatedAt": now,
             "status": TaskStatus.PENDING.value,
@@ -489,7 +507,14 @@ def apply_replan(
             if not isinstance(depends, list):
                 raise GraphValidationError(f"tasks[{task_id}].dependsOn must be a list")
             for dependency in depends:
-                dependencies.append({"taskId": task_id, "dependsOn": dependency})
+                if isinstance(dependency, dict):
+                    dependencies.append({
+                        "taskId": task_id,
+                        "dependsOn": dependency.get("dependsOn", dependency.get("depends_on", dependency.get("id"))),
+                        "condition": dependency.get("condition", "success"),
+                    })
+                else:
+                    dependencies.append({"taskId": task_id, "dependsOn": dependency})
     deps_by_edge: dict[tuple[str, str], TaskDependency] = {
         (dep.task_id, dep.depends_on): dep for dep in graph.dependencies
     }

@@ -112,6 +112,7 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "reload_resources",
         "request_extension_ui",
         "respond_extension_ui",
+        "resume_task",
         "run_history_page",
         "run_tree_page",
         "set_agent_autonomy",
@@ -523,6 +524,19 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 if not isinstance(task_id, str) or not task_id:
                     raise ValueError("taskId is required")
                 output(success(cid, ctype, cancel_task_service(session, graph_id, task_id)))
+            elif ctype == "resume_task":
+                from one.core.task_graph_service import resume_task as resume_task_service
+
+                graph_id = cmd.get("graphId")
+                task_id = cmd.get("taskId")
+                if not isinstance(graph_id, str) or not graph_id:
+                    raise ValueError("graphId is required")
+                if not isinstance(task_id, str) or not task_id:
+                    raise ValueError("taskId is required")
+                resume_id = cmd.get("resumeId")
+                output(success(cid, ctype, resume_task_service(
+                    session, graph_id, task_id, resume_id=resume_id,
+                )))
             elif ctype in {"cancel_run", "cancel_run_subtree"}:
                 node_id = cmd.get("nodeId")
                 if ctype == "cancel_run_subtree" and (not isinstance(node_id, str) or not node_id):

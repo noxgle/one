@@ -84,9 +84,11 @@ class GraphScheduler:
         if self._policy is not None and not self._policy.is_enabled():
             # SubagentPolicy OFF pauses admission; tasks remain derived-ready.
             return []
+        now_ts = self._now(now)
         states = derived_states(graph)
         ready = [task for task in graph.tasks if states[task.task_id]["derived"] == "ready"
-                 and self.effective_attempt_count(graph, task.task_id) < task.max_attempts]
+                 and self.effective_attempt_count(graph, task.task_id) < task.max_attempts
+                 and (task.retry_not_before is None or now_ts >= task.retry_not_before)]
         ready.sort(key=lambda item: (-item.priority, item.order, item.task_id))
         if max_concurrent:
             free = max(0, max_concurrent - active_count)
@@ -216,7 +218,7 @@ class GraphScheduler:
         )
         graph.attempts = (*graph.attempts, attempt)
         updated = TaskNode.from_dict({**node.to_dict(), "status": TaskStatus.RUNNING.value,
-                                      "updatedAt": timestamp})
+                                      "updatedAt": timestamp, "retryNotBefore": None})
         graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
         graph.touch(timestamp)
         return attempt
@@ -281,6 +283,13 @@ class GraphScheduler:
             "resultSummary": result.summary if result.ok else node.result_summary,
             "errorSummary": "" if result.ok else (result.error_summary or node.error_summary),
             "externalState": result.external_state if not result.ok else "none",
+            "retryNotBefore": (
+                timestamp + node.retry_backoff_sec
+                if (not result.ok and not result.cancelled and not result.timed_out
+                    and result.external_state != "unknown"
+                    and attempt.number < node.max_attempts and node.retry_backoff_sec)
+                else None
+            ),
         })
         graph.tasks = tuple(updated if item.task_id == attempt.task_id else item for item in graph.tasks)
         graph.touch(timestamp)
@@ -336,6 +345,60 @@ class GraphScheduler:
         return {"applied": True, "idempotent": False, "attemptId": attempt_id,
                 "taskId": attempt.task_id, "status": updated.status.value}
 
+    def resume_task(
+        self,
+        graph: TaskGraph,
+        task_id: str,
+        *,
+        resume_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly return a safely-interrupted/failed task to pending.
+
+        Only attempts with known external state may be resumed: a task with
+        ``external_state == "unknown"`` (timeout, crash, cancellation mid-run)
+        is refused because its external effects cannot be reconciled.  The
+        existing attempt trace is preserved; the next dispatch creates a new
+        ``attempt_id``.  If the retry budget is exhausted, ``max_attempts`` is
+        extended by one up to ``MAX_ATTEMPTS_PER_TASK``.
+        """
+        node = graph.task(task_id)
+        if node.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
+            return {
+                "applied": False, "idempotent": True, "taskId": task_id,
+                "status": node.status.value, "reason": "not_resumable",
+            }
+        if node.external_state == "unknown":
+            return {
+                "applied": False, "idempotent": False, "taskId": task_id,
+                "status": node.status.value, "reason": "external_state_unknown",
+            }
+        from one.core.task_graph import MAX_ATTEMPTS_PER_TASK
+
+        count = self.effective_attempt_count(graph, task_id)
+        max_attempts = node.max_attempts
+        if count >= max_attempts:
+            if count >= MAX_ATTEMPTS_PER_TASK:
+                return {
+                    "applied": False, "idempotent": False, "taskId": task_id,
+                    "status": node.status.value, "reason": "attempts_exhausted",
+                }
+            max_attempts = count + 1
+        timestamp = self._now(now)
+        updated = TaskNode.from_dict({
+            **node.to_dict(), "status": TaskStatus.PENDING.value,
+            "updatedAt": timestamp, "errorSummary": "",
+            "externalState": "known" if node.external_state == "known" else "none",
+            "maxAttempts": max_attempts, "retryNotBefore": None,
+        })
+        graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
+        graph.touch(timestamp)
+        return {
+            "applied": True, "idempotent": False, "taskId": task_id,
+            "status": updated.status.value, "resumeId": resume_id,
+            "attemptCount": count, "maxAttempts": max_attempts,
+        }
+
     def cancel_task(
         self,
         graph: TaskGraph,
@@ -386,6 +449,6 @@ class GraphScheduler:
         return all(
             task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED,
                             TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
-            or states[task.task_id]["derived"] == "blocked_by_failure"
+            or states[task.task_id]["derived"] in ("blocked_by_failure", "blocked_by_condition")
             for task in graph.tasks
         )

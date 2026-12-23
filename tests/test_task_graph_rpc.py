@@ -233,3 +233,63 @@ async def test_tui_runtime_host_policy_scope_and_sidebar_source(tmp_path: Path) 
                                    "payload": {"enabled": True}})
     assert host.status_snapshot()["sidebar"]["subagents"] is False
     assert host.status_snapshot()["sidebar"]["subagentsPolicy"]["source"] == "process_capability"
+
+
+@pytest.mark.asyncio
+async def test_rpc_resume_task_refuses_unknown_state_and_is_idempotent(tmp_path: Path, monkeypatch, capsys) -> None:
+    from one.core.task_graph import TaskGraph
+    from one.core.task_graph_service import save_task_graph
+
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [
+        {"id": "a", "title": "Alpha"}, {"id": "b", "title": "Beta"}, {"id": "c", "title": "Gamma"},
+    ])
+    data = graph.to_dict()
+    data["tasks"] = [
+        {**task,
+         "status": {"a": "interrupted", "b": "failed", "c": "failed"}[task["taskId"]],
+         "externalState": "unknown" if task["taskId"] == "a" else "known"}
+        for task in data["tasks"]
+    ]
+    data["attempts"] = [
+        {"attemptId": "at-a1", "taskId": "a", "number": 1, "status": "interrupted",
+         "externalState": "unknown"},
+        {"attemptId": "at-b1", "taskId": "b", "number": 1, "status": "failed",
+         "externalState": "known"},
+        {"attemptId": "at-c1", "taskId": "c", "number": 1, "status": "failed",
+         "externalState": "known"},
+    ]
+    replaced = TaskGraph.from_dict(data)
+    save_task_graph(session, replaced)
+    commands = [
+        {"type": "get_protocol_info", "id": "p1"},
+        {"type": "resume_task", "id": "u1", "graphId": replaced.graph_id, "taskId": "a",
+         "resumeId": "r-unknown"},
+        {"type": "resume_task", "id": "u2", "graphId": replaced.graph_id, "taskId": "b",
+         "resumeId": "r-safe"},
+        {"type": "resume_task", "id": "u3", "graphId": replaced.graph_id, "taskId": "b",
+         "resumeId": "r-safe"},
+        {"type": "resume_task", "id": "u4", "graphId": replaced.graph_id, "taskId": "c",
+         "resumeId": "r-safe"},
+        {"type": "resume_task", "id": "u5", "graphId": "missing", "taskId": "b"},
+        {"type": "resume_task", "id": "u6", "graphId": replaced.graph_id},
+    ]
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(c) for c in commands])
+    capabilities = _resp(responses, "get_protocol_info", "p1")["data"]["capabilities"]
+    assert "resume_task" in capabilities
+    unknown = _resp(responses, "resume_task", "u1")["data"]
+    assert unknown["accepted"] is False and unknown["reason"] == "external_state_unknown"
+    accepted = _resp(responses, "resume_task", "u2")["data"]
+    assert accepted["accepted"] is True and accepted["willDispatch"] is True
+    again = _resp(responses, "resume_task", "u3")["data"]
+    assert again["accepted"] is True and again["idempotent"] is True
+    assert again["taskId"] == "b"
+    # Reusing the same resumeId for a different task is rejected, not resumed.
+    assert _resp(responses, "resume_task", "u4")["success"] is False
+    assert _resp(responses, "resume_task", "u5")["success"] is False
+    assert _resp(responses, "resume_task", "u6")["success"] is False
+    stored = load_task_graph(session, replaced.graph_id)
+    assert stored is not None
+    assert stored.task("b").status.value == "pending"
+    assert stored.task("a").status.value == "interrupted"
+    assert len(stored.attempts_for("b")) == 1

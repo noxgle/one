@@ -108,8 +108,8 @@ def validate_replan(
         raise GraphValidationError("replan must increment revision")
     old_tasks = task_map_before or before.task_map
     new_tasks = after.task_map
-    old_deps = {(dep.task_id, dep.depends_on) for dep in before.dependencies}
-    new_deps = {(dep.task_id, dep.depends_on) for dep in after.dependencies}
+    old_deps = {(dep.task_id, dep.depends_on, dep.condition) for dep in before.dependencies}
+    new_deps = {(dep.task_id, dep.depends_on, dep.condition) for dep in after.dependencies}
     for task_id, old in old_tasks.items():
         if old.status in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT, TaskStatus.COMPLETED):
             if task_id not in new_tasks:
@@ -122,6 +122,7 @@ def validate_replan(
             for field in ("title", "description", "status", "priority", "max_attempts",
                           "preset", "model", "tools", "mcp_servers", "timeout_sec", "order",
                           "external_state", "result_summary", "error_summary",
+                          "retry_backoff_sec", "retry_not_before",
                           "created_at", "updated_at"):
                 if getattr(old, field) != getattr(new, field):
                     raise GraphValidationError(
@@ -150,11 +151,20 @@ def validate_replan(
 
 
 def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
-    """Compute ready/blocked/blocked_by_failure for every task (never persisted)."""
+    """Compute ready/blocked/blocked_by_failure/blocked_by_condition states (never persisted).
+
+    Dependency conditions are a closed set (no free-form expressions):
+    ``success`` waits for a completed predecessor, ``completed`` accepts any
+    terminal predecessor, and ``failed`` triggers only when the predecessor
+    terminated without success (for example a compensation/cleanup task).
+    """
     statuses = {task.task_id: task.status for task in graph.tasks}
     by_task: dict[str, list[str]] = {task.task_id: [] for task in graph.tasks}
+    conditions: dict[tuple[str, str], str] = {}
     for dep in graph.dependencies:
         by_task[dep.task_id].append(dep.depends_on)
+        conditions[(dep.task_id, dep.depends_on)] = dep.condition
+    terminal = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED}
     # Derive readiness in dependency order so a failure propagates transitively
     # through long chains (a failed -> b blocked_by_failure -> c blocked_by_failure)
     # instead of leaving grand-children stranded as merely "blocked".
@@ -172,9 +182,32 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
                 continue
             for dep in by_task[task.task_id]:
                 if dep in blocked_reason:
+                    condition = conditions.get((task.task_id, dep), "success")
+                    # A `failed` condition is satisfied by a failed predecessor;
+                    # only success/completed semantics propagate failure blocking.
+                    if condition == "failed":
+                        continue
+                    if condition == "completed":
+                        continue
                     blocked_reason[task.task_id] = blocked_reason[dep]
                     changed = True
                     break
+    # Condition-not-met: a `failed` dependency whose predecessor completed
+    # successfully (or whose predecessor is itself condition-blocked) can never
+    # become ready. Reported separately from failure so it does not look failed.
+    condition_reason: dict[str, str] = {}
+    for task in graph.tasks:
+        if task.status is not TaskStatus.PENDING or task.task_id in blocked_reason:
+            continue
+        for dep in by_task[task.task_id]:
+            condition = conditions.get((task.task_id, dep), "success")
+            dep_status = statuses[dep]
+            if condition == "failed" and dep_status is TaskStatus.COMPLETED:
+                condition_reason[task.task_id] = f"condition_not_met:{dep}:failed"
+                break
+            if dep in condition_reason:
+                condition_reason[task.task_id] = condition_reason[dep]
+                break
     result: dict[str, dict[str, Any]] = {}
     for task in graph.tasks:
         deps = by_task[task.task_id]
@@ -187,8 +220,23 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
             reason = None
         elif task.task_id in blocked_reason:
             derived, reason = "blocked_by_failure", blocked_reason[task.task_id]
+        elif task.task_id in condition_reason:
+            derived, reason = "blocked_by_condition", condition_reason[task.task_id]
         else:
-            waiting = [d for d in deps if statuses[d] != TaskStatus.COMPLETED]
+            waiting: list[str] = []
+            for dep in deps:
+                condition = conditions.get((task.task_id, dep), "success")
+                dep_status = statuses[dep]
+                if condition == "success":
+                    satisfied = dep_status is TaskStatus.COMPLETED
+                elif condition == "completed":
+                    satisfied = dep_status in terminal
+                elif condition == "failed":
+                    satisfied = dep_status in terminal and dep_status is not TaskStatus.COMPLETED
+                else:
+                    satisfied = False
+                if not satisfied:
+                    waiting.append(dep)
             if waiting:
                 derived, reason = "blocked", f"waiting_for:{','.join(sorted(waiting))}"
             else:
@@ -197,5 +245,6 @@ def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
             "taskId": task.task_id, "status": task.status.value, "derived": derived,
             "reason": reason, "dependencies": sorted(deps),
             "dependents": sorted(task_id for task_id, deps2 in by_task.items() if task.task_id in deps2),
+            "conditions": {dep: conditions.get((task.task_id, dep), "success") for dep in sorted(deps)},
         }
     return result

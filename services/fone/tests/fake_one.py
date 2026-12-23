@@ -86,6 +86,7 @@ FAKE_ADVERTISED_COMMANDS = (
     "get_task_graph",
     "get_task_graph_page",
     "cancel_task",
+    "resume_task",
     "run_tree_page",
     "run_history_page",
     # Opcjonalne komendy polityki/mediacji/approval (sekcja 19, T036-T037).
@@ -617,6 +618,15 @@ def main() -> None:
                 "id": cmd_id, "type": "response", "command": "cancel_task", "success": True,
                 "data": {"accepted": True, "graphId": cmd.get("graphId"),
                          "taskId": cmd.get("taskId")},
+            }, ensure_ascii=False))
+
+        elif cmd_type == "resume_task" and "resume_task" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "resume_task", "success": True,
+                "data": {"accepted": True, "idempotent": False,
+                         "graphId": cmd.get("graphId"), "taskId": cmd.get("taskId"),
+                         "resumeId": cmd.get("resumeId"), "status": "pending",
+                         "willDispatch": True},
             }, ensure_ascii=False))
 
         elif cmd_type == "get_subagent_policy" and "get_subagent_policy" in advertised_capabilities:

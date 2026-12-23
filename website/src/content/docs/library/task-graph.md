@@ -15,8 +15,13 @@ subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
   self-edges, duplicate edges, unknown references, cycles and size limits
   (`MAX_TASKS`, `MAX_DEPENDENCIES`, per-task attempts/artifacts).
 - Persisted task statuses are `pending`, `running`, `completed`, `failed`,
-  `cancelled` and `interrupted`. `ready`, `blocked` and `blocked_by_failure`
-  are derived views, never stored.
+  `cancelled`, `interrupted` and `waiting_for_parent_input`. `ready`, `blocked`,
+  `blocked_by_failure`, `blocked_by_condition` and `blocked_waiting_input` are
+  derived views, never stored.
+- Dependency conditions are a closed set — `success` (predecessor completed),
+  `completed` (any terminal predecessor) and `failed` (predecessor terminated
+  without success). No free-form expressions are evaluated; `failed` enables
+  cleanup/compensation tasks that run only when the predecessor failed.
 - Running and completed tasks are immutable during replan; their dependency
   edges and recorded attempts cannot be rewritten. A legal replan increments
   `revision` atomically and rejects partial writes.
@@ -40,11 +45,25 @@ construction as `spawn_subagent`. `TaskGraphExecutor` reacts to each completed
 attempt immediately, so a fast branch does not wait for an unrelated slow one.
 
 Failure blocks only dependent tasks (`blocked_by_failure`); independent
-branches continue. Retry is explicit and limited by `maxAttempts`: each retry
-gets a new `attempt_id` and preserves the previous trace. Unknown external
-state (for example a timeout) is never treated as success and never retried
-automatically. After a restart, leftover `running` attempts become
-`interrupted` with `external_state=unknown`.
+branches continue. A `failed`-condition dependency whose predecessor succeeded
+is `blocked_by_condition` (never runnable, but not a failed task). Retry is
+explicit and limited by `maxAttempts`: each retry gets a new `attempt_id` and
+preserves the previous trace. A task may set `retryBackoffSec` (0–3600); a
+failed attempt eligible for retry records `retryNotBefore` and is not
+redispatched until that time. Unknown external state (for example a timeout or
+a crash) is never treated as success and never retried or resumed automatically.
+After a restart, leftover `running` attempts become `interrupted` with
+`external_state=unknown`.
+
+### Explicit resume
+
+`resume_task` (RPC, and `POST /v1/runs/{run_id}/tasks/{task_id}/resume` in FONE)
+returns a safely terminated task (`failed`/`interrupted` with known external
+state) to `pending`: the next dispatch creates a new `attempt_id`, the old
+trace is preserved and `maxAttempts` is extended by one up to the cap when the
+budget was exhausted. A task with `external_state="unknown"` is refused with
+`reason: external_state_unknown`; the same `resumeId` is idempotent for the same
+task and rejected for a different task (persisted `resume_requests` ledger).
 
 Events `task_ready`, `task_started`, `task_progress`, `task_completed`,
 `task_failed`, `task_blocked` and `task_interrupted` are additive and carry
@@ -67,6 +86,7 @@ RPC commands added in ONE:
 | `get_task_graph` | graph metadata (`revision`, counts, derived states, diagnostics) |
 | `get_task_graph_page` | bounded task/attempt/dependency page; `revision` detects stale pages |
 | `cancel_task` | cancel a logical task/active attempt through the existing lifecycle |
+| `resume_task` | explicit, idempotent resume of a safely-interrupted/failed task (refuses unknown external state) |
 
 The TUI `/graph [graphId]` view is a separate modal from the run tree: it shows
 task status/derived state, preset/model, attempt number, incoming/outgoing
@@ -85,11 +105,19 @@ conversation channel per child.
 FONE does not store or compute its own DAG. It exposes the existing graph via
 REST (`GET /v1/jobs/{job_id}/execution-tree`, `GET /v1/runs/{run_id}/execution-tree`,
 `GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph`,
-`POST /v1/runs/{run_id}/tasks/{task_id}/cancel`) and delegates to ONE RPC.
+`POST /v1/runs/{run_id}/tasks/{task_id}/cancel`,
+`POST /v1/runs/{run_id}/tasks/{task_id}/resume`) and delegates to ONE RPC.
 Historical reads use `run_history_page`, not `run_tree_page`. Graph commands are
 optional capabilities in the handshake: an older ONE still starts and serves
 standard endpoints, while graph endpoints return a controlled
 `feature_unavailable` (HTTP 503). FONE SQLite stores only nullable
 `jobs.one_run_id`/`jobs.graph_id` references and existing `job_events`; live
 updates use the pushed `task_*` events during an active prompt rather than
-polling through the busy worker lock.
+polling through the busy worker lock. `GET /v1/jobs/{job_id}/events` is an
+optional SSE stream over persisted/live `job_events` (with `after_seq` /
+`Last-Event-ID` resume and an event-type filter); it reads the event push path
+only and never acquires the worker lock.
+
+Dynamic splitting and agent profiles are designed in
+[ADR-006](adr-006-dynamic-splitting-profiles.md); implementation is deferred
+until MVP experience is collected.

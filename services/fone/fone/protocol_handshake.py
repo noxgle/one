@@ -80,6 +80,7 @@ FONE_OPTIONAL_GRAPH_COMMANDS: frozenset[str] = frozenset(
         "get_task_graph",
         "get_task_graph_page",
         "cancel_task",
+        "resume_task",
         "run_tree_page",
         "run_history_page",
     }

@@ -52,6 +52,7 @@ brak komendy zwraca jawny błąd `feature_unavailable` (HTTP 503), nie pusty gra
 | `get_task_graph` | `id`, `graphId?` | `{available, graphId, session_id, title, revision, taskCount, dependencyCount, statusCounts}` | — (wewnętrzny podgląd) |
 | `get_task_graph_page` | `id`, `graphId?`, `offset?`, `limit?`, `revision?` | `{available, graphId, revision, offset, nextOffset, totalTasks, stale, tasks[], dependencies[], states{}}` | `GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph` |
 | `cancel_task` | `id`, `graphId`, `taskId` | `{accepted, graphId, taskId}` | `POST /v1/runs/{run_id}/tasks/{task_id}/cancel` |
+| `resume_task` | `id`, `graphId`, `taskId`, `resumeId?` | `{accepted, idempotent?, graphId, taskId, resumeId?, status?, reason?, willDispatch?}` | `POST /v1/runs/{run_id}/tasks/{task_id}/resume` |
 | `run_tree_page` | `id`, `offset?`, `limit?` | strona węzłów bieżącego/ostatniego runu | `GET /v1/jobs/{job_id}/execution-tree` (bez `one_run_id`) |
 | `run_history_page` | `id`, `runId`, `offset?`, `limit?` | strona historycznego runu | `GET /v1/runs/{run_id}/execution-tree`, `GET /v1/jobs/{job_id}/execution-tree` (z `one_run_id`) |
 
@@ -83,6 +84,13 @@ ustalonego mapowania. Snapshot po zakończeniu joba może użyć zwykłego
 `pending-questions`; `tool_approval_request` jest obsługiwany przez osobne,
 opcjonalne endpointy approval (sekcja 19) i nigdy nie jest rozstrzygany przez
 `answer_question` ani `answer_parent_input`.
+
+Strumień SSE (opcjonalny, T029): `GET /v1/jobs/{job_id}/events` czyta wyłącznie
+ścieżkę push `job_events` (bez RPC i bez locka workera). Ramka ma `id:` = numer
+sekwencji zdarzenia, `event:` = typ zdarzenia i `data:` = ten sam JSON co w
+transkrypcie; `after_seq` / `Last-Event-ID` wznawiają od podanej sekwencji, a
+`types=a,b` filtruje typy. Strumień kończy się po statusie terminalnym joba
+albo po `max_seconds` (domyślnie 30 s). Jest addytywny względem `GET /v1/jobs`.
 
 ## Błędy, EOF i awarie
 

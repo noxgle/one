@@ -257,6 +257,13 @@ def test_policy_mediation_and_approval_commands_cross_real_bridge(tmp_path: Path
                            approved=True, reason="", epoch=1)
             )
             assert resolved["data"]["accepted"] is True
+            resumed = await bridge.send_command(
+                RpcCommand(id="rt1", type="resume_task", graphId="g1", taskId="t1",
+                           resumeId="r-1")
+            )
+            assert resumed["success"] is True
+            assert resumed["data"]["accepted"] is True
+            assert resumed["data"]["resumeId"] == "r-1"
         finally:
             await bridge.stop()
 

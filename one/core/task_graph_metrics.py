@@ -4,6 +4,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import time
 from collections import Counter
 from typing import Any
 
@@ -41,7 +42,17 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         if first_start is not None:
             ready_wait.append(max(0.0, first_start - created))
     blocked_by_failure = sum(1 for item in states.values() if item["derived"] == "blocked_by_failure")
-    ready_now = sum(1 for item in states.values() if item["derived"] == "ready")
+    blocked_by_condition = sum(1 for item in states.values() if item["derived"] == "blocked_by_condition")
+    retry_backoff_active = sum(
+        1 for task in graph.tasks
+        if task.status is TaskStatus.PENDING and task.retry_not_before is not None
+    )
+    now_ts = time.time()
+    ready_now = sum(
+        1 for task in graph.tasks
+        if states[task.task_id]["derived"] == "ready"
+        and (task.retry_not_before is None or task.retry_not_before <= now_ts)
+    )
     finished = all(
         task.status in (
             TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED,
@@ -71,6 +82,8 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         "attemptCount": len(graph.attempts),
         "retryCount": retries,
         "blockedByFailure": blocked_by_failure,
+        "blockedByCondition": blocked_by_condition,
+        "retryBackoffActive": retry_backoff_active,
         "readyCount": ready_now,
         "finished": finished,
         "statusCounts": {

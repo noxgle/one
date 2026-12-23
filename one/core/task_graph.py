@@ -84,10 +84,14 @@ def validate_task_id(value: Any, *, field_name: str = "task_id") -> str:
     return value
 
 
+DEPENDENCY_CONDITIONS = frozenset({"success", "completed", "failed"})
+
+
 def validate_condition(value: Any) -> str:
-    if value != "success":
-        raise ValueError("task dependency condition must be 'success'")
-    return "success"
+    if value not in DEPENDENCY_CONDITIONS:
+        allowed = ", ".join(sorted(DEPENDENCY_CONDITIONS))
+        raise ValueError(f"task dependency condition must be one of: {allowed}")
+    return str(value)
 
 
 @dataclass(slots=True)
@@ -171,6 +175,10 @@ class TaskNode:
     error_summary: str = ""
     external_state: str = "none"
     order: int = 0
+    # Retry backoff: a failed attempt eligible for retry waits this long before
+    # becoming dispatchable again; retry_not_before is the absolute timestamp.
+    retry_backoff_sec: int = 0
+    retry_not_before: float | None = None
 
     def __post_init__(self) -> None:
         self.task_id = validate_task_id(self.task_id)
@@ -207,6 +215,13 @@ class TaskNode:
             raise ValueError("task external_state must be none, known or unknown")
         if type(self.order) is not int or self.order < 0:
             raise ValueError("task order must be a non-negative integer")
+        if (type(self.retry_backoff_sec) is not int
+                or not 0 <= self.retry_backoff_sec <= 3600):
+            raise ValueError("task retry_backoff_sec must be an integer between 0 and 3600")
+        if self.retry_not_before is not None:
+            if isinstance(self.retry_not_before, bool) or not isinstance(self.retry_not_before, (int, float)):
+                raise ValueError("task retry_not_before must be a timestamp or None")
+            self.retry_not_before = float(self.retry_not_before)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -218,6 +233,8 @@ class TaskNode:
             "timeoutSec": self.timeout_sec, "createdAt": self.created_at, "updatedAt": self.updated_at,
             "resultSummary": self.result_summary, "errorSummary": self.error_summary,
             "externalState": self.external_state, "order": self.order,
+            "retryBackoffSec": self.retry_backoff_sec,
+            "retryNotBefore": self.retry_not_before,
         }
 
     @classmethod
@@ -245,6 +262,8 @@ class TaskNode:
             error_summary=str(raw.get("errorSummary", raw.get("error_summary", "")) or ""),
             external_state=str(raw.get("externalState", raw.get("external_state", "none"))),
             order=raw.get("order", 0),
+            retry_backoff_sec=raw.get("retryBackoffSec", raw.get("retry_backoff_sec", 0)),
+            retry_not_before=raw.get("retryNotBefore", raw.get("retry_not_before")),
         )
 
 
@@ -570,6 +589,8 @@ def build_graph(
             "mcp_servers": raw.get("mcp_servers", raw.get("mcpServers")),
             "timeout_sec": raw.get("timeoutSec", raw.get("timeout_sec", raw.get("timeout"))),
             "order": raw.get("order", index),
+            "retry_backoff_sec": raw.get("retryBackoffSec", raw.get("retry_backoff_sec", 0)),
+            "retry_not_before": raw.get("retryNotBefore", raw.get("retry_not_before")),
             "created_at": now,
             "updated_at": now,
         }
@@ -581,7 +602,14 @@ def build_graph(
             if not isinstance(depends, list):
                 raise ValueError(f"tasks[{index}].dependsOn must be a list of task ids")
             for dependency in depends:
-                raw_deps.append({"taskId": task_id, "dependsOn": dependency})
+                if isinstance(dependency, dict):
+                    raw_deps.append({
+                        "taskId": task_id,
+                        "dependsOn": dependency.get("dependsOn", dependency.get("depends_on", dependency.get("id"))),
+                        "condition": dependency.get("condition", "success"),
+                    })
+                else:
+                    raw_deps.append({"taskId": task_id, "dependsOn": dependency})
     deps: list[TaskDependency] = []
     seen_edges: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_deps):
@@ -611,7 +639,7 @@ def build_graph(
 
 # Silence unused-import lint warnings for optional fields kept for type consistency.
 __all__ = [
-    "ACTIVE_TASK_STATUSES", "ArtifactRef", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
+    "ACTIVE_TASK_STATUSES", "ArtifactRef", "DEPENDENCY_CONDITIONS", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
     "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
     "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
     "TaskResult", "TaskStatus", "bounded_redacted", "build_graph", "new_task_node",

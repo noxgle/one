@@ -9,10 +9,15 @@ Before writing code, inspect the repository carefully, especially:
 * README.md
 * CHANGELOG.md
 * pyproject.toml
+* one/config.py (the single `VERSION` source for the product)
 * website/src/content/docs/ (canonical documentation source)
 * website/README.md (local build and manual static deployment)
 * docs/ (legacy compatibility pointers, not the canonical articles)
 * relevant CLI/TUI source code
+* `one/core/sdk.py` and `one/modes/rpc_mode.py` before restating Python API or RPC claims
+* `services/fone/` before restating HTTP/API claims
+* `landing_page/` (`index.html`, `favicon.svg`, `deploy.sh`, `deploy.py`, `deploy.env.example`)
+* `tests/test_landing_deploy.py` (the deploy regression suite that already protects this page)
 * existing assets, screenshots, examples, commands, branding, and terminology
 * any existing website or frontend code
 
@@ -137,6 +142,11 @@ The project currently supports concepts including:
 * approval/cooperation gates
 * steering and follow-up instructions
 * persistent sessions
+* session evidence sidecars and bounded tool previews
+* run budgets, step limits, and context compaction
+* subagents through `spawn_subagent`, with capabilities intersected with the parent ceiling
+* Task DAG orchestration through `task_graph_create`, `task_graph_status`, `task_graph_replan`
+* presets and tool capability policy
 * MCP servers and tools
 * extensions
 * skills
@@ -216,6 +226,28 @@ Use:
 
 Do not falsely claim that `one` originally created a website if it only updated it.
 
+# Version and date displayed on the page
+
+The landing page shows the product version in several places: the hero terminal demo line, the
+RPC example frame, and the footer runtime line. All of them must show the same value.
+
+Rules:
+
+* Read the version from `one/config.py:VERSION` in `HEAD` (`git show HEAD:one/config.py`), not
+  from a working-tree file that may contain an uncommitted bump from another session.
+* Do not advertise a version that has no release evidence. Check the newest tag
+  (`git tag --sort=-creatordate | head -1`) and the `CHANGELOG.md` sections. A version that is
+  only in an `Unreleased` block or only in an unstaged diff is not a released product version;
+  keep the previously published value instead and report the mismatch.
+* Do not change the version strings as a side effect of an unrelated content update.
+* Keep `protocolVersion` (RPC frame framing) separate from the ONE version reported as
+  `oneVersion`.
+* The footer `updated <YYYY-MM-DD>` value is the date the page content was last published.
+  Update it in the same change that publishes the page, and do not claim a future or invented
+  date.
+* If a version bump is intended but the release is not confirmed, ask rather than publish an
+  unverified version claim.
+
 # Detect and display the AI model used to build or update this page
 
 Determine which AI model is actually being used by `one` during this task.
@@ -272,11 +304,11 @@ model: <actual-model>
 provider: <actual-provider>
 ```
 
-A terminal-style presentation would also work well:
+A terminal-style presentation would also work well, but render it as a static information block,
+not as a CLI invocation. `one --about-this-page` does not exist in the current CLI and must not
+appear on the page or in any example:
 
-```bash
-$ one --about-this-page
-
+```text
 agent      one
 provider   <actual-provider>
 model      <actual-model>
@@ -385,6 +417,31 @@ If the website already exists, adapt the following architecture to the current s
 
 Do not duplicate sections that already exist and work well.
 
+## Current landing page inventory
+
+`landing_page/` today contains:
+
+```text
+landing_page/
+  index.html          single self-contained static page (inline CSS + vanilla JS)
+  favicon.svg
+  deploy.sh           wrapper; --landing (default), --docs, --all, --dry-run
+  deploy.py           the actual upload implementation
+  deploy.env.example  configuration template; real credentials live in ignored landing_page/.env
+  prompt.md           this brief
+```
+
+`index.html` contains fourteen `<section>` blocks in this order, with these anchors/classes:
+`hero`, logo strip, `manifesto`, `how-it-works`, `features`, `modes`, `shapes`, `api`,
+showcase strip, control section, ecosystem section, `install`, open-source strip, final CTA,
+followed by the footer. Preserve the existing ids and class primitives (`mode-card`,
+`modes-grid`, `shape-grid`, `api-grid`, `feature-block`, `pipeline`, `oss-grid`,
+`control-grid`, `install-grid`, `feature-code`, `copy-btn`) and the CSS custom properties; new
+sections should reuse them rather than introducing a parallel design system.
+
+`tests/test_landing_deploy.py` covers the deploy behavior. Changing the deploy flow means
+changing that suite in the same task.
+
 ## Core manifesto — required landing-page content
 
 ONE is built around a **local-first** philosophy. Make this message visible to visitors, not just buried in documentation or metadata.
@@ -426,6 +483,8 @@ Right:
 
 * Features
 * How it works
+* Modes
+* API
 * Install
 * Docs
 * GitHub
@@ -434,6 +493,15 @@ Primary CTA:
 “View on GitHub”
 
 Keep navigation compact.
+
+The published page currently uses seven nav links: Features, How it works, Modes, API,
+Install, Docs, and the GitHub CTA. Keep that budget. Sections such as the manifesto,
+execution shapes (`#shapes`), the terminal showcase, control and safety, ecosystem, open
+source, and the final CTA are reached by scrolling and do not need nav entries. If a new
+section deserves a nav slot, merge or rename an existing anchor instead of growing the bar.
+
+Do not invent nav anchors that do not exist in the HTML, and do not drop an existing anchor
+that still resolves to a working section.
 
 If an existing navigation already provides equivalent functionality, improve it rather than replacing it.
 
@@ -627,9 +695,82 @@ Long-lived integration with orchestrators and custom UIs.
 `one run`
 Autonomous headless tasks and CI workflows.
 
+Use only the CLI spellings the current parser accepts (verify with `one --help`): `one run
+<task>`, `--mode <text|json|rpc|tui>`, `--provider <name>`, `--model <pattern>`, `--preset
+<preset>`. Do not invent flags and do not reuse flags that only appear in older screenshots or
+historical README snippets.
+
 Do not overwhelm the visitor with every technical detail from the README.
 
 Provide enough information to help them understand the architecture.
+
+---
+
+## 5a. Programmatic API
+
+The landing page must not read as a CLI-only tool. Show the programmatic surfaces the
+repository actually exposes and keep every claim verifiable against the code:
+
+Python API
+`import one`; `await create_agent_session(options)` wires auth storage, model registry,
+settings, resources, and a JSONL session, then returns `session`, `runtimeHost`,
+`extensionsResult`, and `modelFallbackMessage`. The live `AgentSession` is driven through
+`subscribe(listener)`, `prompt()`, `steer()`, `follow_up()`, `compact()`, `wait_for_idle()`,
+`abort()`, and `dispose()`. Run inspection helpers live in `one.core.sdk`: `run_tree_page`,
+`run_history_page`, `cancel_run`.
+
+JSON output
+Machine-readable session messages plus a bounded `run` object; complete tool and MCP results
+stay in session evidence sidecars.
+
+RPC protocol
+JSON-lines commands (`prompt`, `steer`, `follow_up`, `get_state`, `wait_for_idle`, `abort`,
+`get_protocol_info`) answered by streamed event frames. `protocolVersion` describes framing only
+and is separate from the ONE version reported as `oneVersion`.
+
+Link the portal pages for each surface (`/docs/library/runs/`, `/docs/library/architecture/`,
+`/docs/guides/automation-rpc/`).
+
+FONE service (`services/fone`)
+Present it as the way to reach ONE over HTTP: a FastAPI + SQLite service that spawns
+`one --mode rpc` workers and exposes an async job API — `POST /v1/sessions`,
+`POST /v1/sessions/{session_id}/prompts` (`message`, optional `Idempotency-Key`, `202` with
+`job_id`), `GET /v1/jobs/{job_id}` (`include_transcript`), `GET /v1/jobs/{job_id}/events`
+(SSE), `POST /v1/jobs/{job_id}/abort`, session `steer` / `follow-up` / `abort`, attachments,
+`/health`, `/ready`, `/metrics`. Bearer keys come from `FONE_API_KEYS`; Docker Compose
+publishes `127.0.0.1:8080` by default. FONE is a separate package with its own version and it
+never imports ONE — the only shared contract is the JSON-lines RPC frame shape.
+
+Truthfulness rule: FONE is self-hosted. The repository publishes no public hosted FONE
+endpoint, so the landing page must not advertise a shared API URL, a free tier, or a
+sign-up; describe the local or self-hosted deployment instead.
+
+---
+
+## 5b. Execution shapes
+
+Show how one agent scales, without inventing capabilities:
+
+Single agent
+One session, one loop: plan, tool use, verification, report. Step limits (`tools.maxSteps`)
+and the shared `runBudget` are captured when a run starts.
+
+Main agent + subagents
+`spawn_subagent` delegates a bounded subtask to an isolated child session with its own
+`preset`, `model`, `tools`, and `mcp_servers`; the child's capabilities are intersected with
+the parent ceiling and tool policy. Subagents never face the human directly — their questions
+travel back through the main agent.
+
+Task DAG orchestration
+`task_graph_create`, `task_graph_status`, `task_graph_replan`: a durable acyclic graph of at
+most 64 tasks with dependencies, priorities, and per-task attempts, persisted beside the
+session as `<session>.jsonl.tasks`. A deterministic scheduler (no model calls) orders ready
+tasks, running and completed tasks stay immutable during replan, and `ready`, `blocked`,
+`blocked_by_failure`, `blocked_by_condition`, `blocked_waiting_input` are derived views.
+Main Agent only.
+
+Keep the limits honest (`subagents.maxConcurrent`, `subagents.maxDepth`, 1-5 attempts, max 64
+tasks) and link `/docs/library/task-graph/` and `/docs/library/presets/`.
 
 ---
 
@@ -746,6 +887,10 @@ one --help
 
 Add copy buttons.
 
+Also show a local-model path next to the hosted one, because the repository states that
+`llama.cpp` and `ollama` need no API key. Keep the hosted example’s key as an obvious
+placeholder, never a real credential.
+
 Do not hardcode a model name as “recommended” unless the repository explicitly recommends it.
 
 If equivalent installation content already exists, verify and update it rather than creating redundant blocks.
@@ -814,7 +959,7 @@ task        landing page
 
 Only include metadata that can be verified.
 
-If possible, derive the model/provider information automatically during the task and place it into a small generated data/config file used by the website.
+If possible, derive the model/provider information automatically during the task. The current page renders it inline in the footer runtime line (`agent … · model: … · provider: … · updated …`); there is no generated data or config file today. Do not add a generated config file or a fetch step unless it is actually implemented and verified — an unused file or a broken request is worse than inline text.
 
 For example:
 
@@ -914,6 +1059,9 @@ The website must:
 * avoid unnecessary dependencies
 * use smooth but restrained interactions
 * provide copy-to-clipboard behavior for commands
+* make every copy button copy the full visible code text of its block; nested markup must not
+  silently produce an empty clipboard payload (`innerText`/`textContent` of the block, not only
+  direct child text nodes), and the behavior must be checked in a real browser
 * use anchored navigation
 * include proper hover/focus states
 * have polished mobile navigation
@@ -932,30 +1080,21 @@ If there is an existing frontend stack:
 
 If there is no existing landing-page application, choose a lightweight, maintainable setup appropriate for a static project website.
 
-Preferred implementation characteristics:
+Preferred implementation characteristics for this page:
 
-* TypeScript where applicable
-* React / Next.js / Vite only if justified
-* Tailwind CSS if it materially accelerates a clean implementation
-* reusable components
-* minimal JavaScript
-* no unnecessary state management
-* no unnecessary backend
-* optimized static assets
-* production-quality responsive CSS
+* one static HTML file with inline CSS custom properties and small vanilla JavaScript
+* no framework, bundler, package manager, build step, or server runtime
+* no external runtime dependencies beyond the Google Fonts stylesheet already in use
+* semantic HTML, responsive CSS with explicit breakpoints, `prefers-reduced-motion` support
+* everything the deployment uploads must already be static files in `landing_page/`
 
-If adding a new website directory, keep it isolated and clearly structured, for example:
+A build-based frontend is not the current design of this page. Do not introduce TypeScript,
+React, Next.js, Vite, or Tailwind here without an explicit decision and a plan to keep
+`landing_page/deploy.py` uploading plain static files. `website/` is the separate Astro +
+Starlight documentation portal; it is not the landing page and must not be turned into one.
 
-```text
-website/
-  src/
-  components/
-  public/
-```
-
-But inspect the project before deciding.
-
-Do not create a parallel frontend application if a suitable website already exists elsewhere in the repository.
+Do not create a new frontend directory or a parallel landing application. The landing page
+lives only in `landing_page/`.
 
 # SEO and metadata
 
@@ -965,8 +1104,13 @@ Add or update:
 * meta description
 * Open Graph metadata
 * Twitter/X card metadata
-* favicon if an appropriate project asset exists
-* canonical metadata if a canonical deployment URL is known
+* favicon if an appropriate project asset exists; `landing_page/favicon.svg` is uploaded today
+* canonical metadata if a canonical deployment URL is known; the known production origin is
+  `https://one.noxgle.com/` and the page carries `<link rel="canonical" href="https://one.noxgle.com/">`
+* Open Graph image only when a real, deployed image asset exists; do not point `og:image` at a
+  path that is not uploaded
+* keep `preconnect` origins such as `fonts.googleapis.com` and `fonts.gstatic.com` as connection
+  hints, not as links to validate with page-status checks
 
 Suggested SEO positioning:
 
@@ -1027,6 +1171,12 @@ Do NOT:
 * imply stable APIs when the project is alpha
 * imply sandboxing where there is none
 * invent integrations
+* invent subagent, preset, or Task DAG behavior that is not present in the tool schemas,
+  `one/core/settings_manager.py` defaults, or `website/src/content/docs/`
+* imply unlimited parallelism, unlimited subagent depth, or an always-on background worker pool
+* present a hosted public FONE API, tier, or sign-up when the repository only ships a
+  self-hosted service
+* present a working-tree version bump as a released product version
 * claim Windows support beyond what the current repository says
 * use outdated commands
 * guess which AI model generated the website
@@ -1093,21 +1243,22 @@ Before implementation:
 
 After implementation:
 
-1. Run the project locally/build it.
-2. Fix all build/runtime errors.
-3. Check the page at desktop and mobile widths.
-4. Check navigation and copy buttons.
-5. Check accessibility basics.
+1. Serve the page locally with a temporary static server and open it in a real browser. There is no build step for this page.
+2. Validate the HTML mechanically: balanced tags, no orphaned or unclosed sections, one `<h1>`, and no leftover partial edits. Fix every error found.
+3. Check the page at desktop and mobile widths, including 375px.
+4. Click every navigation anchor and every copy button in the browser: anchors must resolve to existing sections and copy buttons must copy the visible code text.
+5. Check accessibility basics: contrast, visible focus states, keyboard access, and `prefers-reduced-motion`.
 6. Verify all commands and technical claims against the repository.
 7. Determine the actual provider/model used by the current `one` execution using reliable runtime metadata.
 8. Add safe provider/model metadata to the “Built by one” or “Updated by one” section.
 9. Verify that no credentials, tokens, paths, or private runtime data were exposed.
 10. Remove placeholder content.
-11. Remove unused dependencies/components.
-12. Run lint/typecheck/build where available.
-13. Preserve existing deployment configuration unless modification is required.
-14. Verify that existing routes and important links still work.
-15. Summarize the files created or changed.
+11. Remove unused CSS rules, dead markup, and orphaned helper functions.
+12. Confirm the displayed version matches the version rule above and is identical in every place it appears.
+13. Run the repository checks that protect this page: `bash -n landing_page/deploy.sh`, `.venv/bin/python -m pytest -q tests/test_landing_deploy.py`, and `git diff --check`.
+14. Preserve existing deployment configuration unless modification is required.
+15. Verify that existing routes and important links still work: each published link must return HTTP 200 and contain the expected article; preconnect origins are connection hints, not links.
+16. Summarize the files created or changed.
 
 In the final task report, explicitly state:
 
@@ -1120,7 +1271,8 @@ In the final task report, explicitly state:
 * where that information came from,
 * whether the model/provider information was embedded into the landing page,
 * whether the page displays `Built by one` or `Updated by one`,
-* whether the final build/lint/typecheck succeeded.
+* which version string is displayed and why that value is the defensible one,
+* whether the local static page renders without any build step and without browser console errors.
 
 The finished result should look ready to publish, not like an AI-generated prototype.
 
@@ -1138,7 +1290,7 @@ Before completing, perform one final visual and technical pass and ask:
 * Is the displayed model/provider actually the one used for this task?
 * Is runtime metadata shown without exposing sensitive information?
 * Does the page still work well at 375px width?
-* Does the production build succeed?
+* Does the page render correctly from the static file alone, with no build step and no console errors?
 
 If any answer is “no”, improve it before finishing.
 
@@ -1161,7 +1313,17 @@ After implementation is complete and all changes are verified:
    Only when documentation content also changed and its publication is requested,
    use `--docs` (documentation only) or `--all` (both). Those options build the
    portal locally, check links, then upload static `website/dist/` files.
-   `--dry-run` prepares and lists files without contacting the deployment server.
+   `--dry-run` prepares and lists files without contacting the deployment server,
+   but a docs build may still reach npm.
+
+   Be explicit about what publishing does and does not do: it uploads only the selected files,
+   it is not atomic, it keeps no backup, and it does not remove stale remote files, so a failed
+   run can leave a partial site. It also does not regenerate the generated documentation
+   inventories: run `scripts/generate_docs_reference.py` separately when CLI, settings, or tool
+   inventories must change. Publishing uploads whatever the working tree currently contains, so
+   before a real publish review `git diff --stat` for unrelated edits from other sessions and
+   confirm the version and date strings. A real deployment requires the human’s authorization
+   for that specific publish.
 
 3. Verify the deployed page loads correctly at `https://one.noxgle.com/`:
 
@@ -1169,10 +1331,18 @@ After implementation is complete and all changes are verified:
    curl -sI https://one.noxgle.com/
    ```
 
-4. Confirm an HTTP 200 response (HTTP/1.1, HTTP/2 or HTTP/3), verify the deployed
-   content reflects the update, and check the landing's documentation links:
-   `https://one.noxgle.com/docs/` and
+4. Confirm an HTTP 200 response (HTTP/1.1, HTTP/2 or HTTP/3) and prove the published bytes are
+   the bytes you produced by comparing size and checksum:
+
+   ```bash
+   curl -s https://one.noxgle.com/index.html | md5sum
+   md5sum landing_page/index.html
+   ```
+
+   Then verify the deployed content reflects the update and check the landing's documentation
+   links: `https://one.noxgle.com/docs/` and
    `https://one.noxgle.com/docs/library/quickstart/`. Do not rely solely on a
    `Last-Modified` header to prove the correct content was deployed.
 
-5. Report whether the deployment was successful in the final task report.
+5. Report whether the deployment was successful in the final task report, including the verified
+   size and checksum and the version string that is now live.

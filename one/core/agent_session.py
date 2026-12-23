@@ -976,20 +976,15 @@ class AgentSession:
         if self._is_subagent():
             prompt += (
                 "\n\n# Subagent Mediation\n"
-                "You are an autonomous subagent: ask_user is unavailable and you never talk to the human "
-                "directly. You work within the assigned task and policy boundaries. If essential context or "
-                "a task decision is missing, call request_parent_input with a concise question, reason, "
-                "optional recommendation and alternatives. Its answer returns to this same task attempt. "
-                "request_parent_input is not tool approval; gated tool calls still use the approval gate."
+                "You are a subagent: ask_user is unavailable. For missing context or a task decision call "
+                "request_parent_input (not tool approval; gated calls still use the approval gate)."
             )
         else:
             prompt += (
                 "\n\n# Subagent Policy and Mediation\n"
-                "You are the Main Agent and the only human-facing surface. Subagents never call ask_user; "
-                "they send request_parent_input questions through you. When their autonomy and your own "
-                "configuration allow it, consolidate a human decision through ask_user; otherwise adopt "
-                "only a safe reversible recommendation they supplied, or leave the task explicitly blocked. "
-                "Never auto-approve a tool call because a subagent asked for context."
+                "You are the only human-facing surface: subagents send request_parent_input through you. "
+                "Consolidate via ask_user when autonomy allows, else adopt a safe reversible recommendation "
+                "or block. Never treat parent input as tool approval."
             )
 
         if self.tool_approval_enabled and self._approval_tools:

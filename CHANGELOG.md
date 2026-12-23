@@ -244,6 +244,27 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   it. Guide:
   *Automation with RPC* → *Protocol handshake*.
 
+- **Task DAG Phase 9: dependency conditions, retry backoff and explicit resume** —
+  dependency conditions are now the closed set `success` | `completed` |
+  `failed` (no expressions evaluated as code; `failed` enables cleanup/
+  compensation tasks that run only when the predecessor terminally failed).
+  Tasks may set `retryBackoffSec` (0–3600, default 0): a failed attempt eligible
+  for retry records `retryNotBefore` and is not redispatched before that time.
+  A `failed`-condition dependency whose predecessor succeeded is derived
+  `blocked_by_condition` (not runnable, not a failed task). New RPC
+  `resume_task` (`graphId`, `taskId`, optional `resumeId`) explicitly returns a
+  safely terminated task with known external state to `pending` (new attempt,
+  preserved trace, bounded `maxAttempts` extension); `external_state="unknown"`
+  is always refused. `resumeId` is idempotent per graph and bound to one task
+  (persisted `resume_requests` ledger, sidecar schema v2 with additive
+  `retry_backoff_sec`/`retry_not_before` columns). Graph metrics add
+  `blockedByCondition` and `retryBackoffActive`. FONE exposes
+  `POST /v1/runs/{run_id}/tasks/{task_id}/resume` and an optional
+  `GET /v1/jobs/{job_id}/events` SSE stream over persisted/live `job_events`
+  (`after_seq`/`Last-Event-ID`, `types` filter, no worker RPC/lock). Dynamic
+  task splitting and agent profiles are designed in ADR-006 (deferred
+  implementation, T027). See `website/src/content/docs/library/task-graph.md`.
+
 ### Fixed
 
 - **Resumable sessions no longer hard-fail on malformed rows** — a session JSONL

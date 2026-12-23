@@ -33,7 +33,7 @@ def _graph(revision: int = 1) -> TaskGraph:
 
 def test_schema_version_and_round_trip(tmp_path: Path) -> None:
     store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
-    assert store.schema_version() == 1
+    assert store.schema_version() == 2
     graph = TaskGraph(
         "g1", "s1", title="Plan", revision=4,
         tasks=(TaskNode("a", "A", description="alpha", status=TaskStatus.RUNNING), TaskNode("b", "B")),
@@ -218,3 +218,51 @@ def test_recover_all_interrupted_covers_every_graph(tmp_path: Path) -> None:
     recovered = store.recover_all_interrupted()
     assert {graph.graph_id for graph in recovered} == {"g1", "g2"}
     assert all(graph.tasks[0].status is TaskStatus.INTERRUPTED for graph in recovered)
+
+
+def test_phase9_migration_adds_backoff_columns_and_resume_ledger(tmp_path: Path) -> None:
+    """T028/T029: schema v2 is additive and keeps v1 rows readable."""
+    import sqlite3 as _sqlite3
+
+    path = tmp_path / "s.jsonl.tasks"
+    # Simulate a v1 sidecar with an existing graph.
+    conn = _sqlite3.connect(path)
+    try:
+        conn.execute("CREATE TABLE schema_version (version INTEGER PRIMARY KEY, applied_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE graph_runs (graph_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, title TEXT NOT NULL, revision INTEGER NOT NULL, created_at REAL NOT NULL, updated_at REAL NOT NULL)")
+        conn.execute("CREATE TABLE tasks (graph_id TEXT NOT NULL, task_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL, max_attempts INTEGER NOT NULL, preset TEXT, model TEXT, tools_json TEXT, mcp_servers_json TEXT, timeout_sec INTEGER, created_at REAL NOT NULL, updated_at REAL NOT NULL, result_summary TEXT NOT NULL, error_summary TEXT NOT NULL, external_state TEXT NOT NULL, task_order INTEGER NOT NULL, PRIMARY KEY (graph_id, task_id))")
+        conn.execute("CREATE TABLE dependencies (graph_id TEXT NOT NULL, task_id TEXT NOT NULL, depends_on TEXT NOT NULL, condition TEXT NOT NULL, PRIMARY KEY (graph_id, task_id, depends_on))")
+        conn.execute("CREATE TABLE attempts (graph_id TEXT NOT NULL, attempt_id TEXT NOT NULL, task_id TEXT NOT NULL, number INTEGER NOT NULL, status TEXT NOT NULL, started_at REAL, ended_at REAL, run_node_id TEXT, session_id TEXT, summary TEXT NOT NULL, error_summary TEXT NOT NULL, error_type TEXT, external_state TEXT NOT NULL, timed_out INTEGER NOT NULL, PRIMARY KEY (graph_id, attempt_id))")
+        conn.execute("CREATE TABLE artifacts (graph_id TEXT NOT NULL, attempt_id TEXT NOT NULL, ordinal INTEGER NOT NULL, kind TEXT NOT NULL, ref TEXT NOT NULL, label TEXT NOT NULL, media_type TEXT NOT NULL, size_bytes INTEGER, PRIMARY KEY (graph_id, attempt_id, ordinal))")
+        conn.execute("INSERT INTO schema_version(version, applied_at) VALUES (1, 1.0)")
+        conn.execute("INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at) VALUES ('g1','s1','Old',1,1.0,1.0)")
+        conn.execute("INSERT INTO tasks(graph_id, task_id, title, description, status, priority, max_attempts, created_at, updated_at, result_summary, error_summary, external_state, task_order) VALUES ('g1','a','A','','pending',0,1,1.0,1.0,'','','none',0)")
+        conn.commit()
+    finally:
+        conn.close()
+    os.chmod(path, 0o600)
+    store = TaskGraphStore(path)
+    assert store.schema_version() == 2
+    loaded = store.load_graph("g1")
+    assert loaded is not None and loaded.task("a").title == "A"
+    assert loaded.task("a").retry_backoff_sec == 0 and loaded.task("a").retry_not_before is None
+    # Backoff fields round-trip.
+    graph = TaskGraph.from_dict({
+        **loaded.to_dict(),
+        "tasks": [{**loaded.tasks[0].to_dict(), "retryBackoffSec": 30,
+                   "retryNotBefore": 1234.5, "maxAttempts": 3, "status": "pending"}],
+    })
+    store.save_graph(graph)
+    again = store.load_graph("g1")
+    assert again is not None
+    assert again.task("a").retry_backoff_sec == 30
+    assert again.task("a").retry_not_before == 1234.5
+    # Resume ledger: same key+task is idempotent; a different task is rejected.
+    first = store.record_resume("g1", "res-1", "a", "at-1", now=50.0)
+    assert first["idempotent"] is False
+    duplicate = store.record_resume("g1", "res-1", "a", "at-1", now=60.0)
+    assert duplicate["idempotent"] is True and duplicate["requestedAt"] == 50.0
+    with pytest.raises(ValueError, match="already bound"):
+        store.record_resume("g1", "res-1", "b", "at-2")
+    assert store.get_resume("g1", "res-1")["taskId"] == "a"
+    assert store.get_resume("g1", "missing") is None

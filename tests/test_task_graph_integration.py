@@ -395,3 +395,58 @@ def test_replan_add_task_keeps_all_dependencies_and_validates_update_fields() ->
         apply_replan(graph, update_tasks=[{"id": "a", "status": "completed"}])
     with pytest.raises(GraphValidationError, match="taskId"):
         apply_replan(graph, update_tasks=[{"id": "a", "taskId": "b", "title": "X"}])
+
+
+@pytest.mark.asyncio
+async def test_failed_dependency_runs_compensation_task_and_skips_success_dependents() -> None:
+    """T028: `failed` condition drives cleanup/compensation; success dependents stay blocked."""
+    parent = object()
+    dispatcher = _FakeDispatcher(parent, {
+        "deploy": TaskResult(ok=False, error_summary="deploy failed"),
+        "cleanup": TaskResult(ok=True, summary="rolled back"),
+        "notify": TaskResult(ok=True, summary="should not run"),
+    })
+    executor = TaskGraphExecutor(parent, dispatcher=dispatcher)
+    graph = build_graph("s1", [
+        {"id": "deploy", "title": "Deploy"},
+        {"id": "cleanup", "title": "Cleanup",
+         "dependsOn": [{"dependsOn": "deploy", "condition": "failed"}]},
+        {"id": "notify", "title": "Notify", "dependsOn": ["deploy"]},
+    ])
+    events: list[dict[str, Any]] = []
+    executor.emit = events.append
+    result = await asyncio.wait_for(executor.run_graph(graph), 3)
+    started = [task_id for task_id, _attempt in dispatcher.started]
+    assert started == ["deploy", "cleanup"]
+    assert result["finished"] is True
+    assert result["states"]["deploy"]["derived"] == "failed"
+    assert result["states"]["cleanup"]["status"] == "completed"
+    assert result["states"]["notify"]["derived"] == "blocked_by_failure"
+    assert any(event["type"] == "task_completed" and event["taskId"] == "cleanup" for event in events)
+
+
+@pytest.mark.asyncio
+async def test_retry_backoff_waits_before_redispatch() -> None:
+    """T028: a failed attempt with retryBackoffSec is not dispatched until the deadline."""
+    parent = object()
+    dispatcher = _FakeDispatcher(parent, {})
+    attempts: list[str] = []
+
+    def flaky(task: TaskNode, attempt_id: str) -> TaskResult:
+        attempts.append(attempt_id)
+        if len(attempts) == 1:
+            return TaskResult(ok=False, error_summary="transient")
+        return TaskResult(ok=True, summary="recovered")
+
+    dispatcher.behavior = {"flaky": flaky}
+    executor = TaskGraphExecutor(parent, dispatcher=dispatcher)
+    graph = build_graph("s1", [
+        {"id": "flaky", "title": "Flaky", "maxAttempts": 2, "retryBackoffSec": 1},
+    ])
+    result = await asyncio.wait_for(executor.run_graph(graph), 5)
+    assert result["finished"] is True
+    assert result["statusCounts"] == {"completed": 1}
+    assert len(attempts) == 2 and attempts[0] != attempts[1]
+    attempt1, attempt2 = graph.attempts_for("flaky")
+    assert attempt1.status is TaskStatus.FAILED
+    assert attempt2.started_at - attempt1.ended_at >= 0.9

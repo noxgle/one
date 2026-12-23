@@ -175,7 +175,81 @@ def cancel_task(session: Any, graph_id: str, task_id: str) -> dict[str, Any]:
     return {"accepted": bool(outcome.get("cancelled")), "graphId": graph_id, "taskId": task_id}
 
 
+def resume_task(
+    session: Any,
+    graph_id: str,
+    task_id: str,
+    *,
+    resume_id: str | None = None,
+) -> dict[str, Any]:
+    """Explicitly resume a safely-interrupted/failed logical task.
+
+    Refuses ``external_state == "unknown"`` (never auto-resumed); the same
+    ``resumeId`` is idempotent, and the next dispatch creates a new attempt.
+    """
+    if not isinstance(graph_id, str) or not graph_id:
+        raise ValueError("graph_id must be a non-empty string")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id must be a non-empty string")
+    if resume_id is not None and (not isinstance(resume_id, str) or not resume_id or len(resume_id) > 128):
+        raise ValueError("resume_id must be a non-empty string of at most 128 chars")
+    store = _store(session)
+    if store is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    if resume_id is not None:
+        existing = store.get_resume(graph_id, resume_id)
+        if existing is not None:
+            if existing["taskId"] != task_id:
+                raise ValueError(
+                    f"resumeId {resume_id} is already bound to task {existing['taskId']}"
+                )
+            return {
+                "accepted": True, "idempotent": True, "graphId": graph_id,
+                "taskId": existing["taskId"], "resumeId": resume_id,
+                "reason": "already_recorded", "willDispatch": False,
+            }
+    executor = getattr(session, "_task_graph_executor", None)
+    live_graph = getattr(executor, "graph", None) if executor is not None else None
+    target_live = live_graph is not None and live_graph.graph_id == graph_id
+    graph = live_graph if target_live else store.load_graph(graph_id)
+    if graph is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    if task_id not in graph.task_map:
+        raise KeyError(f"Unknown task_id: {task_id}")
+    scheduler = GraphScheduler()
+    previous_attempt = graph.latest_attempt_for(task_id)
+    outcome = scheduler.resume_task(graph, task_id, resume_id=resume_id)
+    if not outcome.get("applied"):
+        return {
+            "accepted": False, "idempotent": bool(outcome.get("idempotent")),
+            "graphId": graph_id, "taskId": task_id, "resumeId": resume_id,
+            "reason": outcome.get("reason", "not_resumable"),
+            "status": outcome.get("status"),
+            "willDispatch": False,
+        }
+    if resume_id is not None:
+        store.record_resume(
+            graph_id, resume_id, task_id,
+            previous_attempt.attempt_id if previous_attempt is not None else "",
+        )
+    if target_live:
+        executor._save(graph)  # noqa: SLF001
+        emit = getattr(executor, "_emit_event", None)
+        if callable(emit):
+            emit("task_resumed", graph, task_id,
+                 previousAttemptId=previous_attempt.attempt_id if previous_attempt is not None else None,
+                 resumeId=resume_id)
+    else:
+        store.save_graph(graph)
+    return {
+        "accepted": True, "idempotent": False, "graphId": graph_id, "taskId": task_id,
+        "resumeId": resume_id, "status": graph.task(task_id).status.value,
+        "maxAttempts": graph.task(task_id).max_attempts,
+        "willDispatch": True,
+    }
+
+
 __all__ = [
     "MAX_GRAPH_PAGE_SIZE", "cancel_task", "create_task_graph", "graph_page",
-    "graph_summary", "load_task_graph", "save_task_graph",
+    "graph_summary", "load_task_graph", "resume_task", "save_task_graph",
 ]

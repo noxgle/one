@@ -255,6 +255,8 @@ class JobManager:
         #: Ostatni sukces / błąd upstream — podstawa dla ``/ready``.
         self._last_model_success_at: float | None = None
         self._last_model_failure_at: float | None = None
+        # Live job-event subscribers for the optional SSE stream (job-scoped).
+        self._event_subscribers: dict[str, set[asyncio.Queue[dict[str, Any]]]] = {}
 
     def start(self) -> None:
         """Uruchom okresową eksmisję nieaktywnych workerów."""
@@ -481,6 +483,11 @@ class JobManager:
         logujemy go, a job kończy się z tym, co udało się zapisać.
         """
         self._capture_references(job, event)
+        for subscriber in list(self._event_subscribers.get(job.job_id, ())):
+            try:
+                subscriber.put_nowait(event)
+            except Exception:
+                pass
         job.events_count += 1
         if job.transcript_truncated:
             return
@@ -504,6 +511,79 @@ class JobManager:
                 logger.warning(
                     "%s: periodic event flush failed", job_id, exc_info=True
                 )
+
+    def job_events_page(self, job_id: str, after_seq: int = 0,
+                        limit: int = 200) -> list[dict[str, Any]]:
+        """Return persisted job events (bounded) for replay/SSE catch-up."""
+        events = self.store.get_events(job_id)
+        start = max(0, int(after_seq))
+        return events[start:start + max(1, int(limit))]
+
+    async def job_event_stream(self, job_id: str, *, after_seq: int = 0,
+                               max_seconds: float = 30.0,
+                               poll_interval: float = 0.25) -> Any:
+        """Async generator of live job events, resumable by ``after_seq``.
+
+        Replays persisted events after ``after_seq`` (bounded catch-up), then
+        forwards new events from ``_record_event`` up to ``max_seconds``. The
+        stream ends after the job reached a terminal status and no queued
+        events remain. No worker RPC or worker lock is involved: events come
+        from the same push callback that persists ``job_events``.
+        """
+        job = self.store.get(job_id)
+        if job is None:
+            raise JobNotFoundError(job_id)
+        try:
+            self.store.flush_events(job_id)
+        except Exception:
+            pass
+        replayed = self.store.get_events(job_id)
+        seq = max(0, int(after_seq))
+        pending = replayed[seq:]
+        while True:
+            for event in pending:
+                seq += 1
+                yield seq, event
+            pending = []
+            job = self.store.get(job_id)
+            if job is not None and job.status in TERMINAL_JOB_STATUSES:
+                try:
+                    self.store.flush_events(job_id)
+                except Exception:
+                    pass
+                tail = self.store.get_events(job_id)[seq:]
+                if not tail:
+                    return
+                pending = tail
+                continue
+            subscriber: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+            self._event_subscribers.setdefault(job_id, set()).add(subscriber)
+            deadline = asyncio.get_running_loop().time() + max(0.01, max_seconds)
+            try:
+                while True:
+                    remaining = deadline - asyncio.get_running_loop().time()
+                    if remaining <= 0:
+                        return
+                    try:
+                        event = await asyncio.wait_for(
+                            subscriber.get(), timeout=min(poll_interval, remaining),
+                        )
+                    except TimeoutError:
+                        job = self.store.get(job_id)
+                        if job is not None and job.status in TERMINAL_JOB_STATUSES:
+                            break
+                        continue
+                    seq += 1
+                    yield seq, event
+                pending = self.store.get_events(job_id)[seq:]
+            finally:
+                self._event_subscribers.get(job_id, set()).discard(subscriber)
+                if not self._event_subscribers.get(job_id):
+                    self._event_subscribers.pop(job_id, None)
+            if not pending:
+                job = self.store.get(job_id)
+                if job is not None and job.status in TERMINAL_JOB_STATUSES:
+                    return
 
     def _ensure_consumer(self, session_id: str) -> None:
         task = self._consumer_tasks.get(session_id)

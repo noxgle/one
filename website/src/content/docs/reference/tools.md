@@ -622,7 +622,7 @@ Create a durable Task DAG plan (tasks with dependencies) and execute it through 
 
 Default list: yes.
 
-Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?}]} # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
+Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # dependency condition is success|completed|failed (closed set; failed enables cleanup/compensation tasks) # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
 
 ```json
 {
@@ -689,6 +689,11 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, 
             "type": "integer",
             "minimum": 0,
             "maximum": 86400
+          },
+          "retryBackoffSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3600
           }
         },
         "required": [

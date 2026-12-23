@@ -12,6 +12,16 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Added
 
+- **Faza 9 (T029): jawne wznowienie taska i opcjonalny strumień SSE zdarzeń** —
+  `resume_task` jako opcjonalna capability grafowa (`id`, `graphId`, `taskId`,
+  `resumeId?`), delegowana przez `POST /v1/runs/{run_id}/tasks/{task_id}/resume`
+  (409 dla `accepted: false`, np. `external_state_unknown`; 503 bez capability).
+  Nowy `GET /v1/jobs/{job_id}/events` to opcjonalny strumień SSE nad
+  zapisanymi/na żywo `job_events`: ramki `id:`/`event:`/`data:`, wznowienie
+  przez `after_seq` lub `Last-Event-ID`, filtr `types`, zakończenie po statusie
+  terminalnym joba lub `max_seconds`; czyta wyłącznie ścieżkę push i nie
+  pozyskuje locka workera ani nie wysyła RPC. FONE nadal nie przechowuje grafu.
+
 - **Adapter polityki subagentów, mediacji pytań i approval (sekcja 19, T037)** —
   opcjonalne capabilities `get_subagent_policy`, `set_subagent_policy`,
   `get_pending_parent_inputs`, `answer_parent_input` oraz

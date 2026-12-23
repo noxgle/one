@@ -69,6 +69,18 @@ class StubWorker:
             raise GraphFeatureUnavailable("cancel_task")
         return {"accepted": True, "graphId": graph_id, "taskId": task_id}
 
+    async def resume_task(self, graph_id: str, task_id: str,
+                          resume_id: str | None = None) -> dict[str, Any]:
+        self.calls.append(("resume_task", (graph_id, task_id, resume_id)))
+        if "resume_task" in self.unavailable:
+            raise GraphFeatureUnavailable("resume_task")
+        if task_id == "unknown-state":
+            return {"accepted": False, "graphId": graph_id, "taskId": task_id,
+                    "reason": "external_state_unknown"}
+        return {"accepted": True, "idempotent": False, "graphId": graph_id,
+                "taskId": task_id, "resumeId": resume_id, "status": "pending",
+                "willDispatch": True}
+
 
 def _client(tmp_path: Path, worker: StubWorker | None) -> tuple[TestClient, StubWorker | None, Job]:
     registry = SessionRegistry(tmp_path)
@@ -354,3 +366,121 @@ def test_graph_endpoint_recreates_worker_after_eviction(tmp_path: Path) -> None:
         response = client.get(f"/v1/jobs/{job.job_id}/task-graph")
     assert response.status_code == 200
     assert created == [info.session_id]
+
+
+def test_resume_task_delegates_to_one_and_maps_conflicts(tmp_path: Path) -> None:
+    worker = StubWorker()
+    with _client(tmp_path, worker)[0] as client:
+        job_id = client.get("/v1/jobs").json()["jobs"][0]["job_id"]
+        session_id = client.get(f"/v1/jobs/{job_id}").json()["session_id"]
+        ok = client.post(
+            "/v1/runs/run-1/tasks/task-b/resume",
+            params={"session_id": session_id, "graph_id": "graph-1", "resume_id": "r-1"},
+        )
+        assert ok.status_code == 200
+        body = ok.json()
+        assert body["accepted"] is True and body["willDispatch"] is True
+        assert body["run_id"] == "run-1"
+        conflict = client.post(
+            "/v1/runs/run-1/tasks/unknown-state/resume",
+            params={"session_id": session_id, "graph_id": "graph-1"},
+        )
+        assert conflict.status_code == 409
+        assert conflict.json()["error"]["code"] == "conflict"
+        missing = client.post("/v1/runs/run-1/tasks/x/resume")
+        assert missing.status_code == 422
+    assert worker.calls[0] == ("resume_task", ("graph-1", "task-b", "r-1"))
+    assert worker.calls[1] == ("resume_task", ("graph-1", "unknown-state", None))
+
+
+def test_resume_task_missing_capability_is_feature_unavailable(tmp_path: Path) -> None:
+    worker = StubWorker()
+    worker.unavailable = {"resume_task"}
+    with _client(tmp_path, worker)[0] as client:
+        job_id = client.get("/v1/jobs").json()["jobs"][0]["job_id"]
+        session_id = client.get(f"/v1/jobs/{job_id}").json()["session_id"]
+        response = client.post(
+            "/v1/runs/run-1/tasks/task-b/resume",
+            params={"session_id": session_id, "graph_id": "graph-1"},
+        )
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "feature_unavailable"
+
+
+def test_job_events_stream_replays_persisted_events_with_ids_and_filter(tmp_path: Path) -> None:
+    registry = SessionRegistry(tmp_path)
+    info = registry.create(name="sse-test")
+    store = InMemoryJobStore()
+    job = Job(session_id=info.session_id, message="plan", status=JobStatus.SUCCEEDED,
+              one_run_id="run-1", graph_id="graph-1")
+    store.save(job)
+    store.append_events(job.job_id, [
+        {"type": "task_started", "graphId": "graph-1", "taskId": "a", "attemptId": "at-1"},
+        {"type": "task_completed", "graphId": "graph-1", "taskId": "a", "attemptId": "at-1"},
+        {"type": "task_started", "graphId": "graph-1", "taskId": "b", "attemptId": "at-2"},
+    ])
+    manager = JobManager(registry, store, one_home_dir=tmp_path / "one-home")
+    app = FastAPI()
+    install_error_handlers(app)
+    app.include_router(build_graphs_router(
+        registry, job_manager=manager, get_worker=lambda session_id: None,
+    ))
+    with TestClient(app) as client:
+        response = client.get(
+            f"/v1/jobs/{job.job_id}/events",
+            params={"types": "task_started", "max_seconds": 0.1},
+        )
+        assert response.status_code == 200
+        assert response.headers["content-type"].startswith("text/event-stream")
+        text = response.text
+        assert "id: 1\nevent: task_started\n" in text
+        assert "id: 3\nevent: task_started\n" in text
+        assert "task_completed" not in text
+        assert "event: end\n" in text
+        # Last-Event-ID / after_seq resume from a known sequence number.
+        resumed = client.get(
+            f"/v1/jobs/{job.job_id}/events",
+            params={"after_seq": 2, "max_seconds": 0.1},
+        )
+        resumed_text = resumed.text
+        assert "id: 1\n" not in resumed_text and "id: 2\n" not in resumed_text
+        assert "id: 3\nevent: task_started\n" in resumed_text
+        missing = client.get("/v1/jobs/missing/events")
+        assert missing.status_code == 404
+
+
+async def _live_stream_events(manager: JobManager, job: Job) -> list[str]:
+    chunks: list[str] = []
+    async for seq, event in manager.job_event_stream(job.job_id, after_seq=0, max_seconds=1.0,
+                                                     poll_interval=0.01):
+        chunks.append(f"{seq}:{event['type']}")
+        if event["type"] == "task_completed":
+            break
+    return chunks
+
+
+def test_job_event_stream_forwards_live_push_events_and_stops_when_terminal(tmp_path: Path) -> None:
+    import asyncio
+
+    registry = SessionRegistry(tmp_path)
+    info = registry.create(name="sse-live")
+    store = InMemoryJobStore()
+    job = Job(session_id=info.session_id, message="plan", status=JobStatus.RUNNING,
+              graph_id="graph-1")
+    store.save(job)
+    manager = JobManager(registry, store, one_home_dir=tmp_path / "one-home")
+
+    async def run() -> list[str]:
+        task = asyncio.create_task(_live_stream_events(manager, job))
+        await asyncio.sleep(0.05)
+        manager._record_event(job, {"type": "task_started", "graphId": "graph-1",
+                                    "taskId": "a", "attemptId": "at-1"})
+        manager._record_event(job, {"type": "task_completed", "graphId": "graph-1",
+                                    "taskId": "a", "attemptId": "at-1"})
+        await asyncio.sleep(0.02)
+        job.status = JobStatus.SUCCEEDED
+        return await asyncio.wait_for(task, 2)
+
+    chunks = asyncio.run(run())
+    assert chunks == ["1:task_started", "2:task_completed"]
+    assert manager._event_subscribers == {}
