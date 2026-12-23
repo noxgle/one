@@ -37,7 +37,16 @@ _DISPLAY_TEXT_MAX_BYTES = 32 * 1024
 _IDENTITY_FIELDS = ("sessionId", "session_id", "messageId", "message_id", "turnId", "id")
 _DISPLAY_TEXT_FIELDS = frozenset({
     "text", "delta", "value", "content", "task", "question", "error", "reason",
-    "warning", "answer", "displayArgs", "outputText",
+    "warning", "answer", "displayArgs", "outputText", "summary",
+})
+_TASK_EVENT_TYPES = frozenset({
+    "task_ready", "task_started", "task_progress", "task_completed",
+    "task_failed", "task_blocked", "task_interrupted",
+    "task_dispatch_paused", "task_dispatch_resumed",
+})
+_PARENT_INPUT_EVENT_TYPES = frozenset({
+    "parent_input_requested", "parent_input_resolved", "parent_input_cancelled",
+    "subagent_policy_changed",
 })
 _PLAN_ITEM_FIELDS = ("title", "step", "status")
 
@@ -79,6 +88,38 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
     # sessionId available for child/monitor identities.
     if isinstance(event.get("sourceSessionId"), str):
         result["sourceSessionId"] = _bounded_text(event["sourceSessionId"], 256)
+
+    if event_type in _PARENT_INPUT_EVENT_TYPES:
+        result.update(_fields(event, (
+            "requestId", "taskId", "attemptId", "graphId", "sessionId",
+            "sourceSessionId", "sourceRunNodeId", "parentSessionId",
+            "question", "reason", "blocking", "recommendation", "answer",
+            "cancelled", "resolution", "status", "answeredBy", "answerSource",
+            "sourceType", "enabled", "effectiveEnabled", "processCapabilityEnabled",
+            "settingsEnabled", "runEnabled", "pausedReason", "dispatchPaused",
+            "hardDisabled", "source",
+        )))
+        alternatives = event.get("alternatives")
+        if isinstance(alternatives, list):
+            result["alternatives"] = [
+                _display_text(item, 500) for item in alternatives[:8] if isinstance(item, str)
+            ]
+        escalated = event.get("escalated")
+        if isinstance(escalated, list):
+            result["escalated"] = [
+                _bounded_text(item, 256) for item in escalated[:16] if isinstance(item, str)
+            ]
+        return result
+
+    if event_type in _TASK_EVENT_TYPES:
+        # Additive Task DAG events: bounded, display-only projection (identity
+        # and bounded summaries only; no raw tool data or task descriptions).
+        result.update(_fields(event, (
+            "graphId", "revision", "taskId", "attemptId", "sessionId", "nodeId",
+            "ok", "status", "derived", "reason", "error", "errorType", "externalState",
+            "summary", "count", "dispatchPaused", "previousReason",
+        )))
+        return result
 
     if event_type == "tool_call_start":
         result.update(_fields(event, ("tool", "toolCallId", "effectiveTimeout")))
@@ -170,7 +211,10 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
         return result
 
     if event_type in {"tui_approval_request", "tool_approval_request"}:
-        result.update(_fields(event, ("approvalId", "tool", "origin", "reason", "displayArgs", "epoch")))
+        result.update(_fields(event, (
+            "approvalId", "tool", "origin", "reason", "displayArgs", "epoch",
+            "sessionId", "taskId", "attemptId", "graphId", "runNodeId", "subagent",
+        )))
         return result
 
     if event_type in {"extension_ui_request", "extension_ui_response"}:
@@ -503,6 +547,18 @@ class AgentRuntimeFacade:
     async def run_history_page(self, epoch: int, run_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
         return await self.command("run_history_page", {"epoch": epoch, "run_id": run_id,
                                                        "offset": offset, "limit": limit})
+
+    async def task_graph_snapshot(
+        self, epoch: int, graph_id: str | None = None, offset: int = 0,
+        limit: int = 20, revision: int | None = None,
+    ) -> dict[str, Any]:
+        return await self.command("task_graph_snapshot", {
+            "epoch": epoch, "graph_id": graph_id, "offset": offset,
+            "limit": limit, "revision": revision,
+        })
+
+    async def pending_parent_inputs(self, epoch: int) -> dict[str, Any]:
+        return await self.command("pending_parent_inputs", {"epoch": epoch})
 
     async def cancel_run(self, epoch: int, run_id: str) -> dict[str, Any]:
         return await self.command("cancel_run", {"epoch": epoch, "run_id": run_id})

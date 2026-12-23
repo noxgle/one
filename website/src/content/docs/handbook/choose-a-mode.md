@@ -38,7 +38,8 @@ one --mode tui --image screenshot.png
 
 The Textual TUI is the human-facing interface. It streams responses, displays
 tool lifecycle status, retains sessions, and accepts slash commands such as
-`/help`, `/agents`, `/steer`, `/follow`, `/abort`, `/login`, and `/mcp list`. It displays a
+`/help`, `/agents`, `/graph [graphId]`, `/parent-inputs`, `/subagents [on|off]`,
+`/steer`, `/follow`, `/abort`, `/login`, and `/mcp list`. It displays a
 startup banner and status information.
 
 In explicit TUI mode, Textual owns the UI loop while the agent runtime owns a
@@ -85,7 +86,25 @@ work, while UI pages and preview caches stay bounded.
 
 Click an application-generated inline **[view]** link beside a `spawn_subagent`
 tool call to open the same monitor with that child selected. `/subagents on|off`
-remains only the enable/disable control for subagent tools.
+is the shared admission control for subagent work (both `spawn_subagent` and
+Task DAG dispatch); `--no-subagents` is a hard process ceiling.
+
+`/graph [graphId]` opens the Task DAG inspector: a detached modal separate from
+the parent–child run tree, showing task status/derived state, preset/model,
+attempts, dependency counts, result/error summaries, `waiting for parent input`
+and `dispatch paused` when those apply. It consumes bounded DTO pages and pins
+`revision` across pages; update on a changed revision requires `R` (restart from
+the first page). See [Task DAG orchestration](../library/task-graph.md).
+
+Subagent questions are mediated, not separate conversation channels: a child
+calls `request_parent_input`, and the transcript shows a bounded
+`[Mediation] context question from task … · attempt … · graph … · run node …
+· agent …` line with `[Mediation] reason:` / `[Mediation] recommendation:`
+when supplied. Tool approvals remain in the `PENDING TOOL APPROVAL` overlay
+with `Agent:` and `Source:` labels, and ordinary child results stay normal tool
+results. `/parent-inputs` lists open requests; the sidebar shows the pending
+count and the age of the oldest request; admission changes and dispatch
+pauses/resumes appear as `[Policy]` and `[Graph]` lines.
 
 Completed durable tool results can also have an application-generated **[view]**
 action. It opens a bounded, sanitized page viewer; PageUp/PageDown retrieves the

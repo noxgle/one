@@ -1,0 +1,391 @@
+"""Deterministic Task DAG scheduler: pure state transitions, no provider calls."""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from typing import Any
+
+from one.core.subagent_policy import SubagentPolicy
+from one.core.task_graph import (
+    TaskAttempt,
+    TaskGraph,
+    TaskNode,
+    TaskResult,
+    TaskStatus,
+)
+from one.core.task_graph_validator import derived_states
+
+
+class GraphScheduler:
+    """Deterministic scheduling over a TaskGraph.
+
+    ``ready``, ``blocked`` and ``blocked_by_failure`` are always derived from
+    persisted statuses.  All transitions touch the graph in-memory; persisting
+    the graph is the caller's responsibility (TaskGraphStore).
+
+    A timed-out result is terminal (``interrupted``): its external effects are
+    unknown, so it is never retried automatically even when ``max_attempts``
+    is greater than one.  Reconciliation requires an explicit new attempt.
+    """
+
+    def __init__(self, *, clock: Callable[[], float] = time.time,
+                 policy: SubagentPolicy | None = None) -> None:
+        self._clock = clock
+        self._policy = policy
+
+    def dispatch_paused_reason(self) -> str | None:
+        """Stable pause reason when the central SubagentPolicy is OFF.
+
+        ``OFF`` never mutates a graph: ready tasks stay ``pending`` and are
+        merely not admitted until the policy turns ON again.
+        """
+        if self._policy is None:
+            return None
+        return self._policy.paused_reason()
+
+    def _now(self, now: float | None) -> float:
+        return self._clock() if now is None else now
+
+    @staticmethod
+    def counts_toward_attempts(attempt: TaskAttempt) -> bool:
+        """An admission refusal is not a logical try and never consumes a retry."""
+        return not (
+            attempt.status is TaskStatus.INTERRUPTED
+            and attempt.error_type == "subagents_disabled"
+        )
+
+    def effective_attempt_count(self, graph: TaskGraph, task_id: str) -> int:
+        return sum(1 for attempt in graph.attempts_for(task_id)
+                   if self.counts_toward_attempts(attempt))
+
+    def get_ready_tasks(
+        self,
+        graph: TaskGraph,
+        *,
+        limit: int | None = None,
+        max_concurrent: int = 0,
+        active_count: int = 0,
+        now: float | None = None,
+        deadline: float | None = None,
+        budget_exhausted: bool = False,
+    ) -> list[TaskNode]:
+        """Return ready pending tasks in deterministic order (priority desc, order, id)."""
+        if limit is not None and (type(limit) is not int or limit < 0):
+            raise ValueError("limit must be a non-negative integer or None")
+        if type(max_concurrent) is not int or max_concurrent < 0:
+            raise ValueError("max_concurrent must be a non-negative integer")
+        if type(active_count) is not int or active_count < 0:
+            raise ValueError("active_count must be a non-negative integer")
+        if budget_exhausted or (deadline is not None and self._now(now) >= deadline):
+            return []
+        if self._policy is not None and not self._policy.is_enabled():
+            # SubagentPolicy OFF pauses admission; tasks remain derived-ready.
+            return []
+        states = derived_states(graph)
+        ready = [task for task in graph.tasks if states[task.task_id]["derived"] == "ready"
+                 and self.effective_attempt_count(graph, task.task_id) < task.max_attempts]
+        ready.sort(key=lambda item: (-item.priority, item.order, item.task_id))
+        if max_concurrent:
+            free = max(0, max_concurrent - active_count)
+            ready = ready[:free]
+        if limit is not None:
+            ready = ready[:limit]
+        if deadline is not None:
+            ready = [task for task in ready
+                     if task.timeout_sec is None or self._now(now) + task.timeout_sec <= deadline]
+        return ready
+
+    def active_attempts(self, graph: TaskGraph) -> list[TaskAttempt]:
+        return [attempt for attempt in graph.attempts
+                if attempt.status in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT)]
+
+    def mark_waiting_for_parent_input(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        *,
+        request_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Persist ``WAITING_FOR_PARENT_INPUT`` on an active attempt/task.
+
+        The attempt is not finalized and no new attempt is created; the same
+        attempt resumes after the parent answers.
+        """
+        matching = [item for item in graph.attempts if item.attempt_id == attempt_id]
+        if not matching:
+            raise KeyError(f"unknown attempt_id: {attempt_id}")
+        attempt = matching[0]
+        if attempt.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
+            return {"applied": False, "idempotent": True, "attemptId": attempt_id,
+                    "taskId": attempt.task_id, "status": attempt.status.value}
+        timestamp = self._now(now)
+        if attempt.status is TaskStatus.WAITING_FOR_PARENT_INPUT:
+            return {"applied": False, "idempotent": True, "attemptId": attempt_id,
+                    "taskId": attempt.task_id, "status": attempt.status.value}
+        finalized = TaskAttempt.from_dict({
+            **attempt.to_dict(),
+            "status": TaskStatus.WAITING_FOR_PARENT_INPUT.value,
+            # A pending request id is coordination metadata, never an error.
+            "errorSummary": attempt.error_summary,
+        })
+        graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item
+                               for item in graph.attempts)
+        node = graph.task(attempt.task_id)
+        updated = TaskNode.from_dict({
+            **node.to_dict(),
+            "status": TaskStatus.WAITING_FOR_PARENT_INPUT.value,
+            "updatedAt": timestamp,
+        })
+        graph.tasks = tuple(updated if item.task_id == attempt.task_id else item
+                            for item in graph.tasks)
+        graph.touch(timestamp)
+        return {"applied": True, "idempotent": False, "attemptId": attempt_id,
+                "taskId": attempt.task_id, "status": updated.status.value}
+
+    def resume_from_parent_input(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Return a waiting attempt to RUNNING without creating a new attempt_id."""
+        matching = [item for item in graph.attempts if item.attempt_id == attempt_id]
+        if not matching:
+            raise KeyError(f"unknown attempt_id: {attempt_id}")
+        attempt = matching[0]
+        if attempt.status is not TaskStatus.WAITING_FOR_PARENT_INPUT:
+            return {"applied": False, "idempotent": True, "attemptId": attempt_id,
+                    "taskId": attempt.task_id, "status": attempt.status.value}
+        timestamp = self._now(now)
+        resumed = TaskAttempt.from_dict({
+            **attempt.to_dict(),
+            "status": TaskStatus.RUNNING.value,
+        })
+        graph.attempts = tuple(resumed if item.attempt_id == attempt_id else item
+                               for item in graph.attempts)
+        node = graph.task(attempt.task_id)
+        updated = TaskNode.from_dict({
+            **node.to_dict(),
+            "status": TaskStatus.RUNNING.value,
+            "updatedAt": timestamp,
+        })
+        graph.tasks = tuple(updated if item.task_id == attempt.task_id else item
+                            for item in graph.tasks)
+        graph.touch(timestamp)
+        return {"applied": True, "idempotent": False, "attemptId": attempt_id,
+                "taskId": attempt.task_id, "status": updated.status.value}
+
+    def next_attempt_number(self, graph: TaskGraph, task_id: str) -> int:
+        attempts = graph.attempts_for(task_id)
+        return max((item.number for item in attempts), default=0) + 1
+
+    def mark_dispatched(
+        self,
+        graph: TaskGraph,
+        task_id: str,
+        *,
+        attempt_id: str,
+        run_node_id: str | None = None,
+        session_id: str | None = None,
+        now: float | None = None,
+    ) -> TaskAttempt:
+        if not isinstance(attempt_id, str) or not attempt_id:
+            raise ValueError("attempt_id must be a non-empty string")
+        if self._policy is not None:
+            # Synchronous policy check + reservation + acceptance: no await can
+            # interleave between an acknowledged OFF and this attempt start.
+            self._policy.require()
+        node = graph.task(task_id)
+        if node.status is not TaskStatus.PENDING:
+            raise ValueError(f"task {task_id} is not pending")
+        if any(item.attempt_id == attempt_id for item in graph.attempts):
+            raise ValueError(f"duplicate attempt_id: {attempt_id}")
+        if self.effective_attempt_count(graph, task_id) >= node.max_attempts:
+            raise ValueError(f"task {task_id} has exhausted max_attempts")
+        timestamp = self._now(now)
+        attempt = TaskAttempt(
+            attempt_id=attempt_id, task_id=task_id,
+            number=self.next_attempt_number(graph, task_id),
+            status=TaskStatus.RUNNING, started_at=timestamp,
+            run_node_id=run_node_id, session_id=session_id,
+        )
+        graph.attempts = (*graph.attempts, attempt)
+        updated = TaskNode.from_dict({**node.to_dict(), "status": TaskStatus.RUNNING.value,
+                                      "updatedAt": timestamp})
+        graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
+        graph.touch(timestamp)
+        return attempt
+
+    def apply_result(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        result: TaskResult,
+        *,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Apply a TaskResult exactly once per attempt_id.
+
+        A duplicate result for an already-finalized attempt does not mutate the
+        graph or increment revision.  Failed results with known external state
+        and remaining max_attempts return the task to ``pending`` for an
+        explicit retry (a new TaskAttempt will be created); unknown external
+        state is never retried automatically.
+        """
+        if not isinstance(result, TaskResult):
+            raise ValueError("result must be a TaskResult")
+        matching = [item for item in graph.attempts if item.attempt_id == attempt_id]
+        if not matching:
+            raise KeyError(f"unknown attempt_id: {attempt_id}")
+        attempt = matching[0]
+        if attempt.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
+            return {"applied": False, "idempotent": True, "taskId": attempt.task_id,
+                    "status": graph.task(attempt.task_id).status.value, "ready": []}
+        node = graph.task(attempt.task_id)
+        timestamp = self._now(now)
+        if result.cancelled:
+            attempt_status = TaskStatus.CANCELLED
+            task_status = TaskStatus.CANCELLED
+        elif result.ok:
+            attempt_status = TaskStatus.COMPLETED
+            task_status = TaskStatus.COMPLETED
+        elif result.timed_out:
+            attempt_status = TaskStatus.INTERRUPTED
+            task_status = TaskStatus.INTERRUPTED
+        else:
+            retry_available = (
+                result.external_state != "unknown"
+                and attempt.number < node.max_attempts
+            )
+            attempt_status = TaskStatus.FAILED
+            task_status = TaskStatus.PENDING if retry_available else TaskStatus.FAILED
+        finalized = TaskAttempt.from_dict({
+            **attempt.to_dict(),
+            "status": attempt_status.value, "endedAt": timestamp,
+            "runNodeId": result.run_node_id or attempt.run_node_id,
+            "sessionId": result.session_id or attempt.session_id,
+            "summary": result.summary, "errorSummary": result.error_summary,
+            "errorType": result.error_type,
+            "artifacts": [item.to_dict() for item in result.artifacts],
+            "externalState": result.external_state if not result.ok else "none",
+            "timedOut": result.timed_out,
+        })
+        graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item for item in graph.attempts)
+        updated = TaskNode.from_dict({
+            **node.to_dict(), "status": task_status.value, "updatedAt": timestamp,
+            "resultSummary": result.summary if result.ok else node.result_summary,
+            "errorSummary": "" if result.ok else (result.error_summary or node.error_summary),
+            "externalState": result.external_state if not result.ok else "none",
+        })
+        graph.tasks = tuple(updated if item.task_id == attempt.task_id else item for item in graph.tasks)
+        graph.touch(timestamp)
+        ready = self.get_ready_tasks(graph, now=timestamp)
+        return {"applied": True, "idempotent": False, "taskId": attempt.task_id,
+                "status": task_status.value, "attemptStatus": attempt_status.value,
+                "retryEligible": task_status is TaskStatus.PENDING,
+                "ready": [item.task_id for item in ready]}
+
+    def refuse_attempt(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        *,
+        reason: str = "subagents_disabled",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Undo an unadmitted attempt without failing its logical task.
+
+        Used only when the shared SubagentPolicy turns OFF between admission
+        and child construction: the attempt record becomes interrupted with a
+        typed reason and the task returns to pending/ready.  This is not a
+        retry of failed work; no attempt may be duplicated by the ON toggle.
+        """
+        matching = [item for item in graph.attempts if item.attempt_id == attempt_id]
+        if not matching:
+            raise KeyError(f"unknown attempt_id: {attempt_id}")
+        attempt = matching[0]
+        if attempt.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
+            return {"applied": False, "idempotent": True, "attemptId": attempt_id,
+                    "taskId": attempt.task_id, "status": attempt.status.value}
+        timestamp = self._now(now)
+        refused = TaskAttempt.from_dict({
+            **attempt.to_dict(),
+            "status": TaskStatus.INTERRUPTED.value,
+            "endedAt": timestamp,
+            "errorSummary": reason,
+            "errorType": "subagents_disabled",
+            "externalState": "none",
+        })
+        graph.attempts = tuple(refused if item.attempt_id == attempt_id else item
+                               for item in graph.attempts)
+        node = graph.task(attempt.task_id)
+        updated = TaskNode.from_dict({
+            **node.to_dict(),
+            "status": TaskStatus.PENDING.value,
+            "updatedAt": timestamp,
+            "errorSummary": "",
+        })
+        graph.tasks = tuple(updated if item.task_id == attempt.task_id else item
+                            for item in graph.tasks)
+        graph.touch(timestamp)
+        return {"applied": True, "idempotent": False, "attemptId": attempt_id,
+                "taskId": attempt.task_id, "status": updated.status.value}
+
+    def cancel_task(
+        self,
+        graph: TaskGraph,
+        task_id: str,
+        *,
+        reason: str = "user_cancelled",
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Cancel a pending or running task; its active attempt becomes cancelled."""
+        node = graph.task(task_id)
+        timestamp = self._now(now)
+        if node.status in (TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED):
+            return {"cancelled": False, "taskId": task_id, "reason": "already_terminal"}
+        active = [item for item in graph.attempts_for(task_id)
+                  if item.status in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT)]
+        for attempt in active:
+            finalized = TaskAttempt.from_dict({
+                **attempt.to_dict(), "status": TaskStatus.CANCELLED.value,
+                "endedAt": timestamp, "errorSummary": reason,
+            })
+            graph.attempts = tuple(finalized if item.attempt_id == attempt.attempt_id else item for item in graph.attempts)
+        updated = TaskNode.from_dict({
+            **node.to_dict(), "status": TaskStatus.CANCELLED.value,
+            "updatedAt": timestamp, "errorSummary": reason,
+        })
+        graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
+        graph.touch(timestamp)
+        return {"cancelled": True, "taskId": task_id, "reason": "cancelled"}
+
+    def cancel_graph(self, graph: TaskGraph, *, reason: str = "user_cancelled",
+                     now: float | None = None) -> list[str]:
+        cancelled: list[str] = []
+        for task in list(graph.tasks):
+            if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
+                outcome = self.cancel_task(graph, task.task_id, reason=reason, now=now)
+                if outcome["cancelled"]:
+                    cancelled.append(task.task_id)
+        return cancelled
+
+    def is_finished(self, graph: TaskGraph) -> bool:
+        """True when no further work can run without a replan.
+
+        Tasks transitively blocked by a failed/cancelled dependency stay
+        ``pending`` (derived states are never persisted), but the graph run
+        itself is finished: there is no runnable task left.
+        """
+        states = derived_states(graph)
+        return all(
+            task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED,
+                            TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
+            or states[task.task_id]["derived"] == "blocked_by_failure"
+            for task in graph.tasks
+        )

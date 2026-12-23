@@ -53,6 +53,7 @@ from one.core.context_budget import (
 from one.core.model_catalog import REFRESH_TTL_SECONDS
 from one.core.model_registry import ModelRegistry
 from one.core.oauth import OAuthError
+from one.core.parent_input import ParentInputRequest
 from one.core.presets import PresetDefinition, PresetError, apply_preset_overrides, discover_presets
 from one.core.run_context import NodeState, RunContext
 from one.core.run_usage import extract_usage_counts, normalize_usage
@@ -60,12 +61,12 @@ from one.core.sampling import normalize_top_k, normalize_top_p, optional_top_k, 
 from one.core.session_manager import COMPACTION_DERIVATIVE_TYPES, SessionManager, compaction_failure_metadata
 from one.core.settings_manager import SUBAGENT_TIMEOUT_CEILING_SEC, THINKING_LEVELS, SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
+from one.core.subagent_policy import SubagentPolicy, SubagentPolicyError
 from one.core.temperature import (
     DEFAULT_TEMPERATURE,
     nearest_temperature_mode,
     normalize_temperature,
     resolve_temperature,
-    temperature_for_mode,
 )
 from one.core.tool_output_pruning import (
     prune_stale_tool_outputs,
@@ -467,6 +468,28 @@ class _CheckpointLifecycle(Protocol):
     def close(self) -> None: ...
 
 
+def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
+    """Serialize a Task DAG tool payload as valid bounded JSON text."""
+    if isinstance(value, dict):
+        text = json.dumps(value, ensure_ascii=False)
+        if len(text) <= limit:
+            return text
+        compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
+                        "statusCounts", "error", "errorType", "stale", "totalTasks", "nextOffset")
+        compact = {key: value[key] for key in compact_keys if key in value}
+        compact["truncated"] = True
+        return json.dumps(compact, ensure_ascii=False)[:limit]
+    text = json.dumps(value, ensure_ascii=False)
+    return text if len(text) <= limit else json.dumps({"truncated": True, "text": text[: limit - 64]}, ensure_ascii=False)
+
+
+def _task_graph_node_state(summary: Any) -> NodeState:
+    """RunContext final state derived from the Task DAG tool summary."""
+    if isinstance(summary, dict) and summary.get("ok") is True:
+        return NodeState.COMPLETED
+    return NodeState.FAILED
+
+
 class AgentSession:
     _TOOL_RESULT_MAX_CHARS = 12_000
     _EVIDENCE_READ_MAX_CHARS = 8_000
@@ -586,6 +609,7 @@ class AgentSession:
         self._run_context: RunContext | None = None
         self._run_node_id: str | None = None
         self._last_run_context: RunContext | None = None
+        self._task_graph_executor: Any = None
         self._is_streaming = False
         self._is_compacting = False
         self._compaction_generation = 0
@@ -608,7 +632,10 @@ class AgentSession:
         self._mcp_manager = mcp_manager
         self._mcp_server_ceiling = None if mcp_server_ceiling is None else frozenset(mcp_server_ceiling)
         self._tool_policy = self._policy_ceiling
-        base = list(all_tools) if tools is None else list(tools)
+        # Internal mediation channel: never advertised to the Main Agent by
+        # default; subagents receive it dynamically in _model_visible_tools().
+        default_tools = [name for name in all_tools if name != "request_parent_input"]
+        base = default_tools if tools is None else list(tools)
         self._configured_base_tools = tuple(base)
         if preset is not None:
             base, self._tool_policy = self._resolve_preset_tools(preset, base, self._tool_policy)
@@ -653,6 +680,26 @@ class AgentSession:
         self._tool_usage: dict[str, int] = {}
         self._extension_ui_history: list[dict[str, Any]] = []
         self._pending_questions: dict[str, dict[str, Any]] = {}
+        # Parent-input mediation (subagents never call ask_user directly).
+        self._parent_inputs: dict[str, ParentInputRequest] = {}
+        self._parent_input_waiters: dict[str, asyncio.Event] = {}
+        self._parent_input_mediator_tasks: set[asyncio.Task[Any]] = set()
+        self._parent_session_ref: Any = None
+        self._is_subagent_session: bool = False
+        self._task_graph_task_id: str | None = None
+        self._task_graph_attempt_id: str | None = None
+        self._task_graph_graph_id: str | None = None
+        self._run_subagents_enabled: bool | None = None
+        self._parent_input_wait_activity: Callable[[bool], None] | None = None
+        self._subagent_policy = SubagentPolicy.from_session(self)
+        self._parent_input_sources: dict[str, AgentSession] = {}
+        self._parent_input_mediated: set[str] = set()
+        for raw in (restored_sampling.get("parentInputs") or {}).values():
+            try:
+                record = ParentInputRequest.from_dict(raw)
+            except ValueError:
+                continue
+            self._parent_inputs[record.request_id] = record
         self._extension_runtime: ExtensionRuntime | None = None
         # These identifiers are runtime metadata only.  They are deliberately
         # counters, not prompt or argument derived values.
@@ -926,6 +973,25 @@ class AgentSession:
                 "explanation."
             )
 
+        if self._is_subagent():
+            prompt += (
+                "\n\n# Subagent Mediation\n"
+                "You are an autonomous subagent: ask_user is unavailable and you never talk to the human "
+                "directly. You work within the assigned task and policy boundaries. If essential context or "
+                "a task decision is missing, call request_parent_input with a concise question, reason, "
+                "optional recommendation and alternatives. Its answer returns to this same task attempt. "
+                "request_parent_input is not tool approval; gated tool calls still use the approval gate."
+            )
+        else:
+            prompt += (
+                "\n\n# Subagent Policy and Mediation\n"
+                "You are the Main Agent and the only human-facing surface. Subagents never call ask_user; "
+                "they send request_parent_input questions through you. When their autonomy and your own "
+                "configuration allow it, consolidate a human decision through ask_user; otherwise adopt "
+                "only a safe reversible recommendation they supplied, or leave the task explicitly blocked. "
+                "Never auto-approve a tool call because a subagent asked for context."
+            )
+
         if self.tool_approval_enabled and self._approval_tools:
             prompt += (
                 "\n\n# Tool Approval\n"
@@ -1054,8 +1120,21 @@ class AgentSession:
     def _model_visible_tools(self) -> list[str]:
         """Return tools advertised to the model in the current mode."""
         visible = [name for name in self._active_tools if self._tool_policy.permits(name) and self._mcp_server_permits(name)]
-        if self._subagents_hard_disabled or not self.settings_manager.get_subagents_enabled():
+        if not self.subagent_policy_snapshot().get("effectiveEnabled", False):
             visible = [tool for tool in visible if tool != "spawn_subagent"]
+        if self._is_subagent():
+            visible = [tool for tool in visible
+                       if tool not in {"task_graph_create", "task_graph_replan"}]
+            # A subagent never asks the human directly; it has a parent chain
+            # (depth is capped, so request_parent_input is the only channel).
+            visible = [tool for tool in visible if tool != "ask_user"]
+        else:
+            visible = [tool for tool in visible if tool != "request_parent_input"]
+        if self._is_subagent():
+            if ("request_parent_input" not in visible and "request_parent_input" in all_tools
+                    and self._tool_policy.permits("request_parent_input")
+                    and self._mcp_server_permits("request_parent_input")):
+                visible.append("request_parent_input")
         if self.agent_autonomous:
             visible = [tool for tool in visible if tool != "ask_user"]
         return visible
@@ -1741,6 +1820,10 @@ class AgentSession:
         flat_argument_fields = {
             "bash": frozenset({"command", "timeout"}),
             "spawn_subagent": frozenset({"task", "tasks", "model", "tools", "mcp_servers", "preset", "temperature", "temperatureMode", "timeout"}),
+            "task_graph_create": frozenset({"tasks", "title", "execute", "dependencies"}),
+            "task_graph_status": frozenset({"graphId", "offset", "limit"}),
+            "task_graph_replan": frozenset({"graphId", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
+            "request_parent_input": frozenset({"question", "reason", "blocking", "recommendation", "alternatives"}),
             "finish": frozenset({"summary", "goal_success"}),
         }
 
@@ -2541,7 +2624,11 @@ class AgentSession:
                 tool_name, args, max_chars=self._progress_summary_max_chars(), strict=True
             ).args
         policy = getattr(self, "_tool_policy", ToolPolicy())
-        if tool_name not in self._active_tools or not policy.permits(tool_name) or not self._mcp_server_permits(tool_name):
+        internal_parent_input = (
+            tool_name == "request_parent_input" and self._is_subagent()
+            and policy.permits(tool_name) and tool_name in all_tools
+        )
+        if (tool_name not in self._active_tools and not internal_parent_input) or not policy.permits(tool_name) or not self._mcp_server_permits(tool_name):
             raise RuntimeError(f"Tool '{tool_name}' is disabled")
         # Reject malformed OpenCode patch calls before capability checks,
         # approval hooks, timeout calculation, or tool execution.
@@ -2554,9 +2641,28 @@ class AgentSession:
         checkpoint = self._get_checkpoint_manager() if tool_name in {"write", "edit", "apply_patch"} else None
         effective_timeout = self._effective_tool_timeout(tool_name, args, timeout_sec)
         # Stale prompt context and direct callers must not be able to create a
-        # human-input wait once agent autonomy is enabled.
+        # human-input wait once agent autonomy is enabled.  A subagent never
+        # has a direct human channel; its only path is request_parent_input.
+        if tool_name == "ask_user" and self._is_subagent():
+            message = (
+                "ask_user is unavailable in subagents; use request_parent_input "
+                "to ask the parent chain."
+            )
+            return {"ok": False, "error": message, "errorType": "AskUserUnavailableInSubagent",
+                    "output": message, "content": [{"type": "text", "text": message}]}
         if tool_name == "ask_user" and self.agent_autonomous:
             return self._ask_user_disabled_result()
+        if tool_name == "spawn_subagent":
+            try:
+                SubagentPolicy.from_session(self).require()
+            except SubagentPolicyError as exc:
+                message = str(exc)
+                return {
+                    "ok": False, "goalSuccess": False, "finished": False,
+                    "error": message, "errorType": "subagents_disabled",
+                    "reason": "subagents_disabled", "output": message,
+                    "content": [{"type": "text", "text": message}],
+                }
         if tool_name == "finish" and self._plan_just_created:
             return {
                 "ok": False,
@@ -2734,11 +2840,29 @@ class AgentSession:
             # lifecycle watchdog separately enforces maxDurationSec.
             _spawn_timeout = effective_timeout
             effective_timeout = _spawn_timeout
-            result = self._spawn_subagent(args, timeout_sec=int(_spawn_timeout) if _spawn_timeout is not None else None)
+            try:
+                result = self._spawn_subagent(args, timeout_sec=int(_spawn_timeout) if _spawn_timeout is not None else None)
+            except SubagentPolicyError as exc:
+                message = str(exc)
+                result = {
+                    "ok": False, "goalSuccess": False, "finished": False,
+                    "error": message, "errorType": "subagents_disabled",
+                    "reason": "subagents_disabled", "output": message,
+                    "content": [{"type": "text", "text": message}],
+                }
+        elif tool_name == "task_graph_create":
+            effective_timeout = None
+            result = self._task_graph_create(args)
+        elif tool_name == "task_graph_status":
+            result = self._task_graph_status(args)
+        elif tool_name == "task_graph_replan":
+            result = self._task_graph_replan(args)
         elif tool_name == "ask_user":
             # ask_user has its own askUser.timeoutSec semantics; return the
             # coroutine but skip timeout wrapping below.
             result = self._ask_user(args)
+        elif tool_name == "request_parent_input":
+            result = self._request_parent_input(args)
         elif tool_name == "plan":
             # A replacement plan is an update, not a newly created plan.  In
             # particular, an update after a real tool step must not re-arm the
@@ -2765,10 +2889,11 @@ class AgentSession:
                 outer_timeout = timeout_sec
                 if tool_name == "bash":
                     outer_timeout = (effective_timeout or 0) + _TOOL_TIMEOUT_GRACE_SEC
-                elif tool_name == "spawn_subagent":
+                elif tool_name in {"spawn_subagent", "task_graph_create", "ask_user", "request_parent_input"}:
                     # The lifecycle watchdog in _run_subagent owns both idle
-                    # and max-duration policy.  Do not race it with an absolute
-                    # parent tool timeout.
+                    # and max-duration policy, and a task graph owns per-task
+                    # watchdogs plus the run deadline.  Do not race them with
+                    # an absolute parent tool timeout.
                     outer_timeout = None
                 elif self._mcp_manager is not None and self._mcp_manager.has_tool(tool_name):
                     outer_timeout = (effective_timeout or 0) + _TOOL_TIMEOUT_GRACE_SEC if effective_timeout else None
@@ -2810,7 +2935,7 @@ class AgentSession:
         Non-integer, negative, or above-ceiling overrides are invalid and fall
         back to the configured value rather than truncating to ``0``.
         """
-        if tool_name == "ask_user":
+        if tool_name in {"ask_user", "task_graph_create", "request_parent_input"}:
             return None
         if tool_name == "spawn_subagent":
             configured = self.settings_manager.get_subagents_timeout_sec()
@@ -3029,7 +3154,7 @@ class AgentSession:
                 self.messages.append(msg)
                 self.session_manager.append_message(msg)
                 rejected_args = _sanitise_tool_args(tool_name, args)
-                self._emit({"type": "tool_approval_rejected", "tool": tool_name, "args": rejected_args, "reason": reason, "toolCallId": tool_call_id})
+                self._emit({"type": "tool_approval_rejected", "tool": tool_name, "args": rejected_args, "reason": reason, "toolCallId": tool_call_id, **self.approval_source_fields()})
                 # Keep durable raw output out of runtime events.
                 end_result = _sanitise_runtime_tool_payload(payload)
                 if tool_name == "read_image":
@@ -3072,7 +3197,7 @@ class AgentSession:
                 rej_args = _sanitise_tool_args(tool_name, args)
                 if tool_name == "read_image":
                     rej_args = _sanitise_read_image_args(args)
-                self._emit({"type": "tool_approval_rejected", "tool": tool_name, "args": rej_args, "reason": denied, "toolCallId": tool_call_id})
+                self._emit({"type": "tool_approval_rejected", "tool": tool_name, "args": rej_args, "reason": denied, "toolCallId": tool_call_id, **self.approval_source_fields()})
                 end_result = _sanitise_runtime_tool_payload(payload)
                 if tool_name == "read_image":
                     end_result = _sanitise_read_image_payload(payload)
@@ -3097,7 +3222,11 @@ class AgentSession:
             # Authorization is deliberately inside the standard tool-result
             # lifecycle: forbidden model calls get a structured failure rather
             # than crashing the turn, while still preceding hooks/approvals.
-            if tool_name not in self._active_tools or not self._tool_policy.permits(tool_name):
+            internal_parent_input = (
+                tool_name == "request_parent_input" and self._is_subagent()
+                and self._tool_policy.permits(tool_name) and tool_name in all_tools
+            )
+            if (tool_name not in self._active_tools and not internal_parent_input) or not self._tool_policy.permits(tool_name):
                 raise RuntimeError(f"Tool '{tool_name}' is disabled")
             result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
             if result.get("ok", True) is True:
@@ -3306,154 +3435,533 @@ class AgentSession:
         except Exception:
             return 0
 
-    async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
-        if self._subagents_hard_disabled:
-            raise RuntimeError("Subagents are unavailable for this session because it was started with --no-subagents")
-        if not self.settings_manager.get_subagents_enabled():
-            raise RuntimeError("Subagents disabled (enable with /subagents on or 'one config subagents.enabled true')")
-        task = str(args.get("task") or "").strip()
-        tasks = args.get("tasks")
-        if tasks is not None:
-            if not isinstance(tasks, list):
-                raise RuntimeError("'tasks' must be a list of task strings")
-            validated: list[str] = []
-            for idx, item in enumerate(tasks):
-                if not isinstance(item, str):
-                    raise RuntimeError(f"tasks[{idx}] must be a string, got {item.__class__.__name__}")
-                stripped = item.strip()
-                if stripped:
-                    validated.append(stripped)
-            tasks = validated
-        if task and tasks:
-            raise RuntimeError("Provide either 'task' or 'tasks', not both")
-        if not task and not tasks:
-            raise RuntimeError("spawn_subagent requires 'task' or 'tasks'")
+    def _is_subagent(self) -> bool:
+        return bool(getattr(self, "_is_subagent_session", False)
+                    or self._subagent_depth() > 0
+                    or getattr(self, "_task_attempt_run", False))
 
-        requested_servers = None
-        if "mcp_servers" in args:
-            servers = args["mcp_servers"]
-            if not isinstance(servers, list) or not all(isinstance(x, str) and x.strip() for x in servers):
-                raise RuntimeError("'mcp_servers' must be a list of non-empty server names")
-            known_servers: set[str] = set()
-            if self._mcp_manager is not None:
-                status = getattr(self._mcp_manager, "server_status", None)
-                if callable(status):
-                    known_servers.update(row["name"] for row in status())
-                known_servers.update(t.server for t in self._mcp_manager.tools())
-            unknown = set(servers) - known_servers
-            if unknown:
-                raise RuntimeError("Unknown MCP servers: " + ", ".join(sorted(unknown)))
-            requested_servers = frozenset(servers)
-        child_servers = self._delegated_mcp_servers(requested_servers)
+    # ── Parent-input mediation ──────────────────────────────────────────
+    def get_run_subagents_enabled(self) -> bool | None:
+        """Per-run subagent admission override (None = follow global setting)."""
+        return getattr(self, "_run_subagents_enabled", None)
 
-        model_spec = str(args.get("model") or "").strip() or None
-        preset: PresetDefinition | None = None
-        preset_tools: list[str] | None = None
-        preset_id = args.get("preset")
-        if preset_id is not None:
-            if not isinstance(preset_id, str) or not preset_id:
-                raise RuntimeError("'preset' must be a non-empty preset id")
+    def set_run_subagents_enabled(self, enabled: bool | None) -> None:
+        self._run_subagents_enabled = None if enabled is None else bool(enabled)
+        self.notify_subagent_policy_changed()
+
+    def subagent_policy_snapshot(self) -> dict[str, Any]:
+        return SubagentPolicy.from_session(self).snapshot().to_dict()
+
+    def _parent_chain(self) -> list[AgentSession]:
+        """Return parent sessions from direct parent up to the Main Agent."""
+        chain: list[AgentSession] = []
+        session: Any = getattr(self, "_parent_session_ref", None)
+        seen: set[int] = {id(self)}
+        while session is not None and id(session) not in seen:
+            seen.add(id(session))
+            chain.append(session)
+            session = getattr(session, "_parent_session_ref", None)
+        return chain
+
+    def _parent_input_root(self) -> AgentSession:
+        session: Any = self
+        seen: set[int] = set()
+        while getattr(session, "_parent_session_ref", None) is not None and id(session) not in seen:
+            seen.add(id(session))
+            session = session._parent_session_ref  # noqa: SLF001
+        return session  # type: ignore[return-value]
+
+    def get_pending_parent_inputs(self) -> list[dict[str, Any]]:
+        """Pending parent-input requests visible to this (Main Agent) session."""
+        return [
+            request.public_dict()
+            for request in self._parent_inputs.values()
+            if request.status == "pending"
+        ]
+
+    def get_parent_input(self, request_id: str) -> dict[str, Any] | None:
+        request = self._parent_inputs.get(request_id)
+        return request.public_dict() if request is not None else None
+
+    def _persist_parent_input(self, request: ParentInputRequest) -> None:
+        try:
+            self.session_manager.append_parent_input(request.to_record())
+        except Exception:
+            pass
+
+    def _emit_parent_input_event(self, event_type: str, request: ParentInputRequest, **extra: Any) -> None:
+        payload = {"type": event_type, **request.event_fields(), **extra}
+        root = self._parent_input_root()
+        emitter = root if root is not self else self
+        try:
+            emitter._emit(payload)  # noqa: SLF001
+        except Exception:
+            pass
+
+    def answer_parent_input(
+        self,
+        request_id: str,
+        answer: str = "",
+        *,
+        cancelled: bool = False,
+        reason: str = "",
+        resolution: str = "answered",
+        source: str = "human",
+    ) -> dict[str, Any]:
+        """Resolve a pending request idempotently (never approves a tool)."""
+        if not isinstance(request_id, str) or not request_id.strip():
+            raise ValueError("requestId must be a non-empty string")
+        root = self._parent_input_root()
+        request = root._parent_inputs.get(request_id)
+        if request is None:
+            raise ValueError(f"Unknown parent input request: {request_id}")
+        if request.status != "pending":
+            return {"accepted": True, "idempotent": True, "requestId": request_id,
+                    "status": request.status, "resolution": request.resolution}
+        value = "" if cancelled else str(answer or "").strip()
+        if not cancelled and not value:
+            resolution = "blocked"
+        elif cancelled:
+            resolution = "cancelled"
+        elif resolution not in {"answered", "recommended", "blocked"}:
+            resolution = "answered"
+        request.status = "cancelled" if cancelled else "resolved"
+        request.cancelled = bool(cancelled)
+        request.answer = value
+        request.resolution = resolution
+        request.resolved_at = time.time()
+        if cancelled and reason:
+            request.reason = (request.reason + f" (cancelled: {reason})").strip()[:2000]
+        if source not in {"human", "main", "parent", "runtime"}:
+            request.source_session_id = request.source_session_id or source
+        root._persist_parent_input(request)
+        event_type = "parent_input_cancelled" if cancelled else "parent_input_resolved"
+        root._emit_parent_input_event(event_type, request, answeredBy=source,
+                                      answerSource=source)
+        waiter = root._parent_input_waiters.pop(request_id, None)
+        if waiter is not None:
+            waiter.set()
+        root._parent_input_mediated.discard(request_id)
+        source_session = root._parent_input_sources.pop(request_id, None)
+        if source_session is not None:
+            source_session._wake_parent_input(request_id)  # noqa: SLF001
+        return {"accepted": True, "idempotent": False, "requestId": request_id,
+                "status": request.status, "resolution": request.resolution,
+                "answeredBy": source}
+
+    def _wake_parent_input(self, request_id: str) -> None:
+        waiter = self._parent_input_waiters.get(request_id)
+        if waiter is not None:
+            waiter.set()
+
+    def approval_source_fields(self) -> dict[str, Any]:
+        """Detached source attribution for a pending approval request."""
+        return {
+            "sessionId": self.session_id,
+            "taskId": getattr(self, "_task_graph_task_id", None),
+            "attemptId": getattr(self, "_task_graph_attempt_id", None),
+            "graphId": getattr(self, "_task_graph_graph_id", None),
+            "runNodeId": getattr(self, "_run_node_id", None),
+            "subagent": self._is_subagent(),
+        }
+
+    def notify_subagent_policy_changed(self) -> dict[str, Any]:
+        snapshot = self.subagent_policy_snapshot()
+        policy = getattr(self, "_subagent_policy", None)
+        if policy is not None and hasattr(policy, "notify_changed"):
+            policy.notify_changed()
+        self._emit({"type": "subagent_policy_changed", **snapshot})
+        return snapshot
+
+    def _mark_parent_input_waiting(self, request: ParentInputRequest, waiting: bool) -> None:
+        """Reflect waiting state on the owning DAG attempt and watchdog."""
+        root = self._parent_input_root()
+        executor = getattr(root, "_task_graph_executor", None)
+        if executor is not None:
             try:
-                preset = apply_preset_overrides(
-                    discover_presets(getattr(self.resource_loader, "agent_dir", None))[preset_id], self.settings_manager
+                executor.mark_parent_input_waiting(
+                    request.attempt_id, request.request_id, waiting=waiting
                 )
-            except (KeyError, PresetError) as exc:
-                raise RuntimeError(f"Invalid preset {preset_id}: {exc}") from exc
-            if preset.sandboxes:
-                raise RuntimeError("Preset requests unsupported sandboxes")
-            # Validate the complete definition before allocating a child. This
-            # also retains explicitly allowlisted, currently configured MCP tools.
-            preset_tools, child_policy = self._resolve_preset_tools(
-                preset, list(self._active_tools), self._tool_policy
-            )
-            if preset.mcp_servers is not None or preset.tools == ("*",):
-                preset_tools += [name for name in self._active_tools if name not in all_tools
-                                 and child_policy.permits(name) and self._mcp_server_permits(name, preset=preset)]
-        if args.get("temperature") is not None:
-            child_temperature = normalize_temperature(args["temperature"])
-            child_temperature_source = "explicit"
-        elif args.get("temperatureMode") is not None:
-            child_temperature = temperature_for_mode(args["temperatureMode"])
-            child_temperature_source = "explicit"
-        else:
-            # Inherit the parent's *effective* temperature and its provenance.
-            # ``None`` means the parent forced nothing, so the child must not
-            # turn a display fallback into a real sent value.
-            child_temperature = self.effective_temperature
-            child_temperature_source = self.temperature_source
-        tool_names = args.get("tools")
-        if tool_names is not None:
-            if not isinstance(tool_names, list) or not all(isinstance(t, str) for t in tool_names):
-                raise RuntimeError("'tools' must be a list of tool names")
-            active_mcp_tools = {
-                name
-                for name in self._active_tools
-                if self._mcp_manager is not None and self._mcp_manager.has_tool(name)
+            except Exception:
+                pass
+        callback = getattr(self, "_parent_input_wait_activity", None)
+        if callable(callback):
+            try:
+                callback(bool(waiting))
+            except Exception:
+                pass
+
+    async def _request_parent_input(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Internal subagent channel to its parent chain (never the human UI)."""
+        if not self._is_subagent():
+            return {
+                "ok": False,
+                "error": "request_parent_input is only available inside subagent attempts",
+                "errorType": "ParentInputUnavailable",
             }
-            bad = [t for t in tool_names if t not in all_tools and t not in active_mcp_tools]
-            if bad:
-                raise RuntimeError(f"Unknown tools: {', '.join(bad)}")
-
-        max_concurrent = self.settings_manager.get_subagents_max_concurrent()
-        max_depth = self.settings_manager.get_subagents_max_depth()
-        depth = self._subagent_depth()
-        if depth >= max_depth:
-            raise RuntimeError(f"Subagent depth limit reached ({max_depth})")
-        if tasks and len(tasks) > max_concurrent:
-            raise RuntimeError(f"Too many parallel subagents: {len(tasks)} > maxConcurrent {max_concurrent}")
-
-        sub_model = self.model
-        requested_model = model_spec or (preset.model if preset else None)
-        if requested_model:
-            try:
-                if model_spec and "/" not in model_spec:
-                    if self.model is None:
-                        raise ValueError("no parent model is selected")
-                    provider_name, model_id = self.model.provider, model_spec
-                else:
-                    provider_name, model_id = self._parse_subagent_model(requested_model)
-                sub_model = self.model_registry.resolve(provider_name, model_id, allow_dynamic=True)
-            except (KeyError, TypeError, ValueError):
-                label = "Preset model" if preset and not model_spec else "Model"
-                return self._subagent_unavailable_result(f"{label} is invalid: {requested_model}")
-            if sub_model is None:
-                return self._subagent_unavailable_result(f"Model is unavailable: {requested_model}")
-        if sub_model is None:
-            return self._subagent_unavailable_result("No model is selected for the subagent")
-        if sub_model.provider not in self.providers:
-            return self._subagent_unavailable_result(
-                f"Provider '{sub_model.provider}' is not available for model '{sub_model.id}'"
+        request_id = str(
+            args.get("requestId") or args.get("request_id") or uuid.uuid4().hex[:16]
+        ).strip()
+        question = str(args.get("question") or "").strip()
+        if not question:
+            return {"ok": False, "error": "request_parent_input requires a non-empty 'question'",
+                    "errorType": "InvalidParentInput"}
+        try:
+            request = ParentInputRequest(
+                request_id=request_id,
+                question=question,
+                reason=str(args.get("reason") or ""),
+                blocking=bool(args.get("blocking", True)),
+                recommendation=str(args.get("recommendation") or ""),
+                alternatives=tuple(args.get("alternatives") or ()),
+                task_id=str(args.get("taskId") or self._task_graph_task_id or "subagent"),
+                attempt_id=self._task_graph_attempt_id or args.get("attemptId"),
+                source_session_id=self.session_id,
+                source_run_node_id=self._run_node_id,
+                parent_session_id=getattr(getattr(self, "_parent_session_ref", None), "session_id", None),
+                graph_id=self._task_graph_graph_id,
+                created_at=time.time(),
             )
-        if preset and preset.temperature is not None and args.get("temperature") is None and args.get("temperatureMode") is None:
-            child_temperature = preset.temperature
-            child_temperature_source = "preset"
-        child_thinking = (preset.thinking if preset and preset.thinking is not None else self.thinking_level)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidParentInput"}
+        root = self._parent_input_root()
+        existing = root._parent_inputs.get(request.request_id)
+        if existing is not None and existing.status != "pending":
+            # Duplicate call with an already resolved request_id is idempotent.
+            return {"ok": True, "requestId": existing.request_id, "answer": existing.answer,
+                    "resolution": existing.resolution, "idempotent": True}
+        created = existing is None
+        if existing is not None:
+            # Correlate a retried call on the same still-pending request id.
+            request = existing
+        else:
+            root._parent_inputs[request.request_id] = request
+            root._persist_parent_input(request)
+            root._emit_parent_input_event("parent_input_requested", request,
+                                          sourceType="parent_input")
+        root._parent_input_sources[request.request_id] = self
+        self._parent_input_source_session = self
+        if not request.blocking:
+            # A non-blocking context request is recorded and mediated without
+            # pausing this attempt; it is never a tool-approval request and
+            # registers no waiting event.
+            if created and request.request_id not in root._parent_input_mediated:
+                root._parent_input_mediated.add(request.request_id)
+                root._start_parent_input_mediation(request, source=self)
+            return {
+                "ok": True, "requestId": request.request_id, "blocking": False,
+                "status": "pending", "nonBlocking": True,
+                "output": "Parent input request queued (non-blocking).",
+                "content": [{"type": "text", "text": "Parent input request queued (non-blocking)."}],
+            }
+        waiter = self._parent_input_waiters.setdefault(request.request_id, asyncio.Event())
+        root._parent_input_waiters[request.request_id] = waiter
+        self._mark_parent_input_waiting(request, True)
+        # Hierarchical mediation runs asynchronously so independent DAG tasks
+        # and the parent's own run are not blocked on mediation.  A retried
+        # request on the same pending id waits on the existing mediator.
+        if created and request.request_id not in root._parent_input_mediated:
+            root._parent_input_mediated.add(request.request_id)
+            root._start_parent_input_mediation(request, source=self)
+        try:
+            if self._abort_requested:
+                raise _AbortSignal()
+            await waiter.wait()
+            if self._abort_requested:
+                raise _AbortSignal()
+        except (asyncio.CancelledError, _AbortSignal):
+            if request.status == "pending":
+                root.answer_parent_input(request.request_id, cancelled=True,
+                                         reason="cancelled", source="runtime")
+            raise
+        finally:
+            self._parent_input_waiters.pop(request.request_id, None)
+            root._parent_input_waiters.pop(request.request_id, None)
+            self._mark_parent_input_waiting(request, False)
+        if request.cancelled:
+            return {"ok": False, "requestId": request.request_id, "cancelled": True,
+                    "error": "Parent input request was cancelled", "errorType": "ParentInputCancelled",
+                    "output": f"Parent input cancelled: {request.answer or 'no answer'}"}
+        answer = request.answer
+        if request.resolution == "blocked" and not answer:
+            return {"ok": False, "requestId": request.request_id, "blocked": True,
+                    "error": "Main Agent is autonomous and cannot ask the human; no safe recommendation was provided",
+                    "errorType": "ParentInputBlocked"}
+        return {
+            "ok": True,
+            "requestId": request.request_id,
+            "answer": answer,
+            "resolution": request.resolution,
+            "output": answer,
+            "content": [{"type": "text", "text": answer}],
+        }
 
-        # A child must always retain a terminal path. Preserve caller order,
-        # including MCP tools, while removing duplicate names.
-        inherited_tools = self._active_tools
-        if tool_names is None and preset_tools is not None:
-            inherited_tools = preset_tools
-        parent_tools = set(self._model_visible_tools())
-        child_policy = self._tool_policy.intersect(RESERVED_READONLY_POLICIES.get(preset.id) if preset else None)
-        sub_tools = [name for name in dict.fromkeys(tool_names if tool_names is not None else inherited_tools)
-                     if name in parent_tools and child_policy.permits(name)
-                     and self._mcp_server_permits(name, child_servers, preset=preset)]
-        if tool_names is not None:
-            # Distinguish omitted (None) from explicit empty list.
-            if len(tool_names) == 0:
-                raise RuntimeError(
-                    "The 'tools' parameter must not be an empty list — "
-                    "omit it to inherit the parent's tools, or include at "
-                    "least 'finish' to allow the subagent to complete."
+    def _start_parent_input_mediation(self, request: ParentInputRequest,
+                                      *, source: AgentSession | None = None) -> None:
+        try:
+            task = asyncio.create_task(self._mediate_parent_input(request, source=source))
+        except RuntimeError:
+            return
+        self._parent_input_mediator_tasks.add(task)
+
+        def _done(done: asyncio.Task[Any]) -> None:
+            self._parent_input_mediator_tasks.discard(done)
+            if not done.cancelled():
+                try:
+                    done.exception()
+                except Exception:
+                    pass
+
+        task.add_done_callback(_done)
+
+    async def _mediate_parent_input(self, request: ParentInputRequest,
+                                    *, source: AgentSession | None = None) -> None:
+        """Hierarchical mediation: direct parent first, Main Agent last.
+
+        Every ancestor (a subagent parent) gets a chance through its optional
+        ``parent_input_mediator`` hook; escalation is recorded on the request.
+        Only the Main Agent may call ``ask_user`` for the human, and only when
+        its own autonomy permits it.  An autonomous Main Agent either adopts an
+        explicit safe recommendation or finalizes an explicit blocker -- it
+        never fabricates an answer and never approves a tool.
+        """
+        if request.status != "pending":
+            return
+        chain: list[Any] = []
+        if source is not None:
+            chain = source._parent_chain()  # noqa: SLF001
+        # Direct parent(s) excluding the root Main Agent.
+        ancestors = [item for item in chain if item is not self]
+        for ancestor in ancestors:
+            if request.status != "pending":
+                return
+            session_id = str(getattr(ancestor, "session_id", "") or "")
+            if session_id and session_id not in request.escalated:
+                request.escalated = (*request.escalated, session_id)
+            mediator = getattr(ancestor, "parent_input_mediator", None)
+            if not callable(mediator):
+                continue
+            try:
+                outcome = mediator(request.public_dict())
+                if inspect.isawaitable(outcome):
+                    outcome = await outcome
+                if isinstance(outcome, str) and outcome.strip():
+                    self.answer_parent_input(
+                        request.request_id, outcome.strip(),
+                        resolution="answered", source="parent",
+                    )
+                    return
+            except Exception:
+                continue
+        if request.status != "pending":
+            return
+        mediator = getattr(self, "parent_input_mediator", None)
+        if callable(mediator):
+            try:
+                result = mediator(request.public_dict())
+                if inspect.isawaitable(result):
+                    result = await result
+                if isinstance(result, str) and result.strip():
+                    self.answer_parent_input(request.request_id, result.strip(),
+                                             resolution="answered", source="main")
+                    return
+            except Exception:
+                pass
+        if request.status != "pending":
+            return
+        ask_available = (
+            not self.agent_autonomous
+            and "ask_user" in self._model_visible_tools()
+            and "ask_user" in self._active_tools
+        )
+        if not ask_available:
+            if request.recommendation:
+                self.answer_parent_input(
+                    request.request_id, request.recommendation,
+                    resolution="recommended", source="main",
                 )
-        if "finish" not in sub_tools:
-            if not child_policy.permits("finish"):
-                raise RuntimeError("Parent tool policy does not permit finish for a subagent")
-            sub_tools.append("finish")
+            else:
+                self.answer_parent_input(
+                    request.request_id, "", resolution="blocked", source="main",
+                )
+            return
+        # Non-autonomous Main Agent: the only human-facing ask_user channel.
+        try:
+            result = await self._ask_user({
+                "question": f"Subagent ({request.task_id}) asks: {request.question}",
+                "timeoutSec": self._ask_user_timeout_sec({}),
+            })
+            answer = str(result.get("output") or "").strip()
+            if request.status == "pending":
+                if answer:
+                    self.answer_parent_input(request.request_id, answer,
+                                             resolution="answered", source="main")
+                else:
+                    self.answer_parent_input(
+                        request.request_id, "", resolution="blocked", source="main",
+                    )
+        except Exception:
+            if request.status == "pending":
+                self.answer_parent_input(request.request_id, cancelled=True,
+                                         reason="ask_user unavailable", source="main")
 
-        if tool_names is not None and (preset is not None or self._preset is not None):
-            preset = replace(preset or self._preset, tools=tuple(sub_tools))
+    def _task_graph_caller_is_main_agent(self) -> bool:
+        """Only the top-level Main Agent may create/replan the DAG."""
+        if self._subagent_depth() > 0:
+            return False
+        return not getattr(self, "_task_attempt_run", False)
+
+    async def _task_graph_create(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may create a task graph",
+                    "errorType": "TaskGraphPermissionDenied"}
+        if not SubagentPolicy.from_session(self).is_enabled():
+            return {"ok": False, "error": "Subagents are disabled; task graph execution is unavailable",
+                    "errorType": "TaskGraphUnavailable"}
+        tasks = args.get("tasks")
+        if not isinstance(tasks, list) or not tasks:
+            return {"ok": False, "error": "'tasks' must be a non-empty list of task objects",
+                    "errorType": "InvalidTaskGraph"}
+        # Validate the run budget before persisting the graph: an invalid
+        # runBudget must not leave a persisted plan that can never execute.
+        try:
+            self.settings_manager.get_run_limits()
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidRunBudget"}
+        try:
+            from one.core.task_graph_service import create_task_graph
+
+            graph = create_task_graph(
+                self, tasks, title=str(args.get("title") or ""),
+                dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}
+        execute = args.get("execute", True)
+        if execute is False:
+            summary = {
+                "ok": True, "graphId": graph.graph_id, "revision": graph.revision,
+                "executed": False, "statusCounts": graph.to_summary()["statusCounts"],
+            }
+            summary["content"] = [{"type": "text", "text": _bounded_graph_summary_text(summary)}]
+            return summary
+        if self._run_context is None:
+            # Own the graph run through the normal run-operation lifecycle so
+            # run history, cancellation, cleanup and final state are tracked.
+            outcome = await self._run_operation(
+                lambda: self._run_task_graph(graph),
+                final_state=_task_graph_node_state,
+            )
+            summary = outcome if isinstance(outcome, dict) else {
+                "ok": False, "graphId": graph.graph_id, "executed": True,
+                "error": "Task graph run was cancelled", "cancelled": True,
+            }
+        else:
+            # Main Agent task graph runs inside the current run context.
+            summary = await self._run_task_graph(graph)
+        summary.setdefault("content", [{"type": "text", "text": _bounded_graph_summary_text(summary)}])
+        return summary
+
+    async def _run_task_graph(self, graph: Any) -> dict[str, Any]:
+        """Execute *graph* and return the bounded tool summary."""
+        try:
+            from one.core.task_graph_executor import TaskGraphExecutor
+            from one.core.task_graph_service import load_task_graph
+
+            store = self.session_manager.task_graph_store() if hasattr(self.session_manager, "task_graph_store") else None
+            executor = TaskGraphExecutor(self, store=store, emit=self._emit)
+            self._task_graph_executor = executor
+            try:
+                outcome = await executor.run_graph(graph)
+            finally:
+                if self._task_graph_executor is executor:
+                    self._task_graph_executor = None
+            persisted = load_task_graph(self, graph.graph_id)
+            summary = {
+                "ok": bool(outcome.get("finished")) and not any(
+                    status in {"failed", "interrupted", "cancelled"}
+                    for status in outcome.get("statusCounts", {})
+                ),
+                "graphId": graph.graph_id,
+                "revision": persisted.revision if persisted is not None else graph.revision,
+                "executed": True,
+                "finished": bool(outcome.get("finished")),
+                "statusCounts": outcome.get("statusCounts", {}),
+                "tasks": [
+                    {"taskId": task.get("taskId"), "status": task.get("status"),
+                     "derived": outcome.get("states", {}).get(task.get("taskId"), {}).get("derived"),
+                     "resultSummary": task.get("resultSummary", ""),
+                     "errorSummary": task.get("errorSummary", "")}
+                    for task in outcome.get("tasks", [])
+                ],
+            }
+        except Exception as exc:  # noqa: BLE001
+            summary = {"ok": False, "graphId": graph.graph_id, "executed": True,
+                       "error": self._redact_provider_error(str(exc)), "errorType": exc.__class__.__name__}
+        return summary
+
+    async def _task_graph_status(self, args: dict[str, Any]) -> dict[str, Any]:
+        from one.core.task_graph_service import graph_page, graph_summary
+
+        graph_id = args.get("graphId")
+        limit = args.get("limit", 20)
+        offset = args.get("offset", 0)
+        try:
+            summary = graph_summary(self, graph_id)
+            if not summary.get("available"):
+                return {"ok": True, "available": False,
+                        "content": [{"type": "text", "text": "No task graph available"}]}
+            page = graph_page(self, graph_id, offset, limit)
+        except (ValueError, TypeError) as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphPage"}
+        return {"ok": True, "available": True, "summary": summary, "page": page,
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(page)}]}
+
+    async def _task_graph_replan(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may replan a task graph",
+                    "errorType": "TaskGraphPermissionDenied"}
+        graph_id = args.get("graphId")
+        if not isinstance(graph_id, str) or not graph_id:
+            return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
+        from one.core.task_graph_executor import apply_replan
+        from one.core.task_graph_service import load_task_graph, save_task_graph
+
+        graph = load_task_graph(self, graph_id)
+        if graph is None:
+            return {"ok": False, "error": f"Unknown graphId: {graph_id}", "errorType": "UnknownTaskGraph"}
+        try:
+            replanned = apply_replan(
+                graph,
+                add_tasks=args.get("addTasks") if isinstance(args.get("addTasks"), list) else None,
+                update_tasks=args.get("updateTasks") if isinstance(args.get("updateTasks"), list) else None,
+                remove_tasks=args.get("removeTasks") if isinstance(args.get("removeTasks"), list) else None,
+                dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
+            )
+            save_task_graph(self, replanned)
+        except (ValueError, OSError) as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}
+        return {"ok": True, "graphId": replanned.graph_id, "revision": replanned.revision,
+                "statusCounts": replanned.to_summary()["statusCounts"],
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(replanned.to_summary())}]}
+
+    async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
+        from one.core.task_dispatcher import resolve_spawn
+
+        spec = resolve_spawn(self, args, timeout_sec)
+        if spec.unavailable_error:
+            return self._subagent_unavailable_result(spec.unavailable_error)
+        task = spec.task
+        tasks = spec.tasks
+        sub_model = spec.model
+        sub_tools = spec.tools
+        depth = spec.depth
+        child_temperature = spec.temperature
+        child_temperature_source = spec.temperature_source
+        child_thinking = spec.thinking_level
+        preset = spec.preset
+        child_servers = spec.mcp_server_ceiling
+        timeout_sec = spec.timeout_sec
 
         requested_tasks = [task] if task else tasks
         context = self._run_context
@@ -3565,7 +4073,7 @@ class AgentSession:
         self._tool_images.append(image)
 
     async def _run_subagent(
-        self, task: str, sub_model: Any, sub_tools: list[str], depth: int, temperature: float | None = None, thinking_level: str | None = None, *, timeout_sec: int | None = None, preset: PresetDefinition | None = None, mcp_server_ceiling: frozenset[str] | None = None, run_manager: SessionManager | None = None, run_node_id: str | None = None, temperature_source: str | None = None
+        self, task: str, sub_model: Any, sub_tools: list[str], depth: int, temperature: float | None = None, thinking_level: str | None = None, *, timeout_sec: int | None = None, preset: PresetDefinition | None = None, mcp_server_ceiling: frozenset[str] | None = None, run_manager: SessionManager | None = None, run_node_id: str | None = None, temperature_source: str | None = None, is_task_attempt: bool = False, task_id: str | None = None, attempt_id: str | None = None, graph_id: str | None = None
     ) -> dict[str, Any]:
         # Use the parent's session_dir so subagent files go to the same directory.
         # Use __init__ directly to bypass SessionManager.create()'s "session_dir or
@@ -3604,40 +4112,38 @@ class AgentSession:
             else:
                 watchdog.touch(kind)
 
-        sub = AgentSession(
-            session_manager=manager,
-            settings_manager=self.settings_manager,
-            model_registry=self.model_registry,
-            resource_loader=self.resource_loader,
-            model=sub_model,
-            thinking_level=thinking_level or self.thinking_level,
+        def _parent_input_activity(waiting: bool) -> None:
+            """A parent-input wait is coordination, not child idleness."""
+            if waiting:
+                watchdog.begin_waiting("parent_input")
+            else:
+                watchdog.end_waiting("parent_input")
+
+        from one.core.task_dispatcher import create_child_session
+
+        sub = create_child_session(
+            self,
+            manager=manager,
+            sub_model=sub_model,
+            sub_tools=sub_tools,
+            depth=depth,
             temperature=temperature,
+            thinking_level=thinking_level,
+            timeout_sec=timeout_sec,
+            preset=preset,
+            mcp_server_ceiling=mcp_server_ceiling,
+            run_node_id=run_node_id,
             temperature_source=temperature_source,
-            top_p=self.top_p,
-            top_k=self.top_k,
-            scoped_models=self.scoped_models,
-            tools=sub_tools,
-            approval_callback=self.approval_callback,
-            cooperation_state=self._cooperation_state,
-            mcp_manager=self._mcp_manager,
-            register_mcp_tools_callback=False,
-            mcp_server_ceiling=self._delegated_mcp_servers(mcp_server_ceiling),
             activity_callback=_child_activity,
-            subagents_hard_disabled=self._subagents_hard_disabled,
-            # Even an implicit Default child needs a durable effective snapshot:
-            # reopening its JSONL must not discard inherited tool/server ceilings.
-            # Default keeps the normal dynamic role rather than replacing it.
-            preset=preset or self._preset or PresetDefinition("default", "Default", "", "runtime"),
-            tool_policy=self._tool_policy.intersect(set(sub_tools)),
-            codex_affinity_id=self.codex_affinity_id,
         )
-        sub.providers = self.providers
-        if self._run_context is not None:
-            if run_node_id is None:
-                assert self._run_node_id is not None
-                run_node_id = self._run_context.register(self._run_node_id, manager.session_id).node_id
-            sub._run_context = self._run_context
-            sub._run_node_id = run_node_id
+        if is_task_attempt:
+            sub._task_attempt_run = True
+        sub._task_graph_task_id = task_id
+        sub._task_graph_attempt_id = attempt_id
+        sub._task_graph_graph_id = graph_id
+        sub._parent_session_ref = self
+        sub._is_subagent_session = True
+        sub._parent_input_wait_activity = _parent_input_activity
 
         last_event = "started"
         last_tool_name = "unknown"
@@ -3695,13 +4201,11 @@ class AgentSession:
             except Exception:
                 pass
             if event.get("type") == "ask_user":
-                # Receiving the question is activity even if delivery to the
-                # child fails because the pending question has already changed.
-                watchdog.touch("user_answer")
-                try:
-                    sub.answer_question(event["id"], "(no answer channel in subagent; proceed with best judgment)")
-                except ValueError:
-                    pass
+                # A subagent has no direct human channel.  The runtime rejects
+                # ask_user inside the child before execution; if a legacy/
+                # injected provider still emits the event, treat it as activity
+                # only and never fabricate a human answer.
+                watchdog.touch("parent_input")
         sub.subscribe(_sub_answer)
 
         sub_id = sub.session_id
@@ -4097,6 +4601,13 @@ class AgentSession:
         Emits an `ask_user` event; the UI channel answers via `answer_question`.
         Returns the answer as the tool result so it lands in the model context.
         """
+        if self._is_subagent():
+            message = (
+                "ask_user is unavailable in subagents; use request_parent_input "
+                "to ask the parent chain."
+            )
+            return {"ok": False, "error": message, "errorType": "AskUserUnavailableInSubagent",
+                    "output": message, "content": [{"type": "text", "text": message}]}
         if self.agent_autonomous:
             return self._ask_user_disabled_result()
         question, questions, legacy, schema_version = self._normalize_ask_user_questions(args)
@@ -4920,8 +5431,16 @@ class AgentSession:
         await self.set_model(nxt)
         return ModelCycleResult(model=nxt, thinkingLevel=self.thinking_level, isScoped=False)
 
-    async def _run_operation(self, operation: Callable[[], Awaitable[Any]]) -> Any:
-        """Own one node until its operation (including queue drains) has joined."""
+    async def _run_operation(
+        self, operation: Callable[[], Awaitable[Any]], *,
+        emit_agent_start_event: bool = True,
+        final_state: Callable[[Any], NodeState] | None = None,
+    ) -> Any:
+        """Own one node until its operation (including queue drains) has joined.
+
+        ``emit_agent_start_event`` is False only for Task DAG child attempts, whose
+        parent prompt already announced the run; task events remain additive.
+        """
         context = self._run_context
         history = None
         previous_run_id = None
@@ -4976,7 +5495,15 @@ class AgentSession:
                     await asyncio.wait({task}, timeout=_RUN_CLEANUP_TIMEOUT_SEC)
                 if not task.done():
                     raise asyncio.CancelledError
-            return await asyncio.shield(task)
+            operation_result = await asyncio.shield(task)
+            if final_state is not None and state == NodeState.COMPLETED:
+                try:
+                    resolved = final_state(operation_result)
+                except Exception:
+                    resolved = NodeState.FAILED
+                if isinstance(resolved, NodeState):
+                    state = resolved
+            return operation_result
         except asyncio.CancelledError:
             state = NodeState.CANCELLED
             context.cancel_tasks_subtree(node_id, "cancelled")
@@ -6476,10 +7003,15 @@ class AgentSession:
             self._active_turn_id = f"turn-{self._turn_sequence}"
             request_id = options.get("requestId")
             self._active_request_id = str(request_id)[:128] if request_id is not None and str(request_id) else None
+            context = self._run_context
+            emit_start = not (getattr(self, "_task_attempt_run", False))
             start_event: dict[str, Any] = {"type": "agent_start", "turnId": self._active_turn_id}
             if self._active_request_id:
                 start_event["requestId"] = self._active_request_id
-            self._emit(start_event)
+            if context is not None:
+                start_event["runId"] = context.run_id
+            if emit_start:
+                self._emit(start_event)
             # Images are transient — stored on the session, never persisted
             # to JSONL or emitted in events (no internal refs / paths leak).
             self._images = images
@@ -6801,7 +7333,7 @@ class AgentSession:
                                         # spawn_subagent owns its child watchdog timeout.  Do not
                                         # pass the normal tools.timeoutSec into it: direct callers
                                         # may still pass timeout_sec as an intentional child override.
-                                        sub_timeout = None if tool_call["tool"] in {"ask_user", "spawn_subagent"} else tool_timeout_sec
+                                        sub_timeout = None if tool_call["tool"] in {"ask_user", "spawn_subagent", "task_graph_create", "request_parent_input"} else tool_timeout_sec
                                         tool_payload = await self._run_tool_call(
                                             tool_call["tool"], tool_call["args"], timeout_sec=sub_timeout,
                                             tool_call_id=tool_call.get("toolCallId"),
@@ -8237,6 +8769,8 @@ class AgentSession:
         # Wake up any pending ask_user questions so they can detect _abort_requested.
         for entry in self._pending_questions.values():
             entry["event"].set()
+        for waiter in list(self._parent_input_waiters.values()):
+            waiter.set()
 
     async def navigate_tree(self, target_id: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
         options = options or {}

@@ -1,0 +1,235 @@
+"""RPC and runtime facade contracts for Task DAG snapshots and run_history_page."""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from one.core.task_graph import TaskStatus
+from one.core.task_graph_service import create_task_graph, load_task_graph
+from tests.test_rpc_mode import _mk_session, _resp, _run_rpc
+
+
+def _persistent_session(tmp_path: Path):
+    from one.core.session_manager import SessionManager
+
+    session = _mk_session(tmp_path)
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "hello"})
+    manager.ensure_run_session()
+    session.session_manager = manager
+    return session
+
+
+@pytest.mark.asyncio
+async def test_rpc_run_history_page_reads_specific_run(tmp_path: Path, monkeypatch, capsys) -> None:
+    from one.core.run_context import RunContext, RunLimits
+    from one.core.run_history import RunHistory
+    session = _persistent_session(tmp_path)
+    manager = session.session_manager
+    history = RunHistory(manager.session_file, manager.session_id)
+    first = RunContext(session.session_id, RunLimits())
+    first.start(first.root_id)
+    first.finalize(first.root_id, __import__("one.core.run_context", fromlist=["NodeState"]).NodeState.COMPLETED)
+    history.append(first.history_snapshot())
+    second = RunContext(session.session_id, RunLimits())
+    history.append(second.history_snapshot())
+    session._run_context = second
+    commands = [
+        {"type": "run_history_page", "id": "h1", "runId": first.run_id, "limit": 1},
+        {"type": "run_history_page", "id": "h2", "runId": "missing"},
+        {"type": "run_history_page", "id": "h3", "runId": first.run_id, "limit": True},
+        {"type": "get_protocol_info", "id": "p1"},
+    ]
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(c) for c in commands])
+    page = _resp(responses, "run_history_page", "h1")["data"]
+    assert page["available"] is True
+    assert page["runId"] == first.run_id
+    assert page["runId"] != second.run_id
+    assert len(page["nodes"]) == 1
+    assert page["totalNodes"] == 1
+    assert _resp(responses, "run_history_page", "h2")["data"] == {"available": False}
+    assert _resp(responses, "run_history_page", "h3")["success"] is False
+    capabilities = _resp(responses, "get_protocol_info", "p1")["data"]["capabilities"]
+    for name in ("run_history_page", "get_task_graph", "get_task_graph_page", "cancel_task"):
+        assert name in capabilities
+
+
+@pytest.mark.asyncio
+async def test_rpc_graph_commands_snapshot_cancel_and_errors(tmp_path: Path, monkeypatch, capsys) -> None:
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [
+        {"id": "a", "title": "Alpha"},
+        {"id": "b", "title": "Beta", "dependsOn": ["a"]},
+    ], title="Plan")
+    commands = [
+        {"type": "get_task_graph", "id": "g1"},
+        {"type": "get_task_graph", "id": "g2", "graphId": graph.graph_id},
+        {"type": "get_task_graph", "id": "g3", "graphId": "missing"},
+        {"type": "get_task_graph_page", "id": "p1", "graphId": graph.graph_id, "offset": 0, "limit": 1},
+        {"type": "get_task_graph_page", "id": "p2", "graphId": graph.graph_id, "limit": 1, "revision": 999},
+        {"type": "get_task_graph_page", "id": "p3", "graphId": graph.graph_id, "offset": True},
+        {"type": "cancel_task", "id": "c1", "graphId": graph.graph_id, "taskId": "b"},
+        {"type": "cancel_task", "id": "c2", "graphId": graph.graph_id, "taskId": "missing"},
+        {"type": "cancel_task", "id": "c3", "graphId": "missing", "taskId": "a"},
+        {"type": "cancel_task", "id": "c4", "graphId": graph.graph_id},
+    ]
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(c) for c in commands])
+    summary = _resp(responses, "get_task_graph", "g1")["data"]
+    assert summary["available"] is True and summary["graphId"] == graph.graph_id
+    assert summary["taskCount"] == 2
+    assert _resp(responses, "get_task_graph", "g3")["data"] == {"available": False}
+    page1 = _resp(responses, "get_task_graph_page", "p1")["data"]
+    assert len(page1["tasks"]) == 1
+    assert page1["tasks"][0]["taskId"] == "a"
+    assert page1["nextOffset"] == 1
+    assert page1["states"]["b"]["derived"] == "blocked"
+    stale = _resp(responses, "get_task_graph_page", "p2")["data"]
+    assert stale["stale"] is True and stale["tasks"] == []
+    assert _resp(responses, "get_task_graph_page", "p3")["success"] is False
+    accepted = _resp(responses, "cancel_task", "c1")["data"]
+    assert accepted["accepted"] is True
+    assert load_task_graph(session, graph.graph_id).task("b").status is TaskStatus.CANCELLED
+    assert _resp(responses, "cancel_task", "c2")["success"] is False
+    assert _resp(responses, "cancel_task", "c3")["success"] is False
+    assert _resp(responses, "cancel_task", "c4")["success"] is False
+
+
+@pytest.mark.asyncio
+async def test_rpc_existing_run_tree_and_cancel_commands_unchanged(tmp_path: Path, monkeypatch, capsys) -> None:
+    from one.core.run_context import RunContext, RunLimits
+
+    session = _mk_session(tmp_path)
+    context = RunContext(session.session_id, RunLimits())
+    session._run_context = context
+    commands = [
+        {"type": "run_tree_page", "id": "t1"},
+        {"type": "cancel_run", "id": "r1", "runId": context.run_id},
+        {"type": "cancel_run_subtree", "id": "r2", "runId": context.run_id, "nodeId": context.root_id},
+    ]
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(c) for c in commands])
+    assert _resp(responses, "run_tree_page", "t1")["data"]["available"] is True
+    assert _resp(responses, "cancel_run", "r1")["data"]["accepted"] is True
+    assert _resp(responses, "cancel_run_subtree", "r2")["data"]["accepted"] is True
+
+
+@pytest.mark.asyncio
+async def test_tui_runtime_host_task_graph_snapshot_dto_and_stale_revision(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from one.core.tui_runtime_host import TuiRuntimeHost
+
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [{"id": "a", "title": "Alpha"}])
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    reply = await host.dispatch("task_graph_snapshot", {
+        "epoch": host._epoch, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": None,
+    })
+    assert reply["epoch"] == host._epoch
+    assert reply["available"] is True
+    assert reply["revision"] == graph.revision
+    assert reply["tasks"][0]["taskId"] == "a"
+    # A stale revision is detected instead of silently returning mixed pages.
+    stale = await host.dispatch("task_graph_snapshot", {
+        "epoch": host._epoch, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": 0,
+    })
+    assert stale["stale"] is True and stale["tasks"] == []
+    with pytest.raises(ValueError, match="Session changed"):
+        await host.dispatch("task_graph_snapshot", {
+            "epoch": host._epoch + 1, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": None,
+        })
+
+
+@pytest.mark.asyncio
+async def test_facade_task_graph_snapshot_is_detached_dto(tmp_path: Path) -> None:
+    from one.core.agent_runtime_facade import AgentRuntimeFacade
+    from one.core.threaded_agent_runtime import RuntimeBootstrapSpec
+    from one.core.tui_runtime_host import TUI_COMMANDS, TuiRuntimeHost
+
+    calls: list[str] = []
+
+    async def factory(spec: RuntimeBootstrapSpec) -> Any:
+        calls.append(spec.cwd)
+        session = _persistent_session(tmp_path)
+        create_task_graph(session, [{"id": "a", "title": "Alpha"}])
+        return TuiRuntimeHost(SimpleNamespace(session=session, dispose=session.dispose), None)
+
+    facade = AgentRuntimeFacade(
+        RuntimeBootstrapSpec(cwd=str(tmp_path), agent_dir=str(tmp_path / "agent")),
+        factory, command_allowlist=TUI_COMMANDS,
+    )
+    await facade.start()
+    try:
+        reply = await facade.task_graph_snapshot(0, None, 0, 10, None)
+        result = reply["result"]
+        assert isinstance(result, dict)
+        assert result["available"] is True
+        task = result["tasks"][0]
+        assert task["taskId"] == "a"
+        task["title"] = "mutated"
+        fresh = await facade.task_graph_snapshot(0, None, 0, 10, None)
+        assert fresh["result"]["tasks"][0]["title"] == "Alpha"
+    finally:
+        await facade.close()
+        assert facade.finalize()
+    assert calls
+
+
+@pytest.mark.asyncio
+async def test_tui_runtime_host_pending_parent_inputs_dto_and_policy_shape(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from one.core.parent_input import ParentInputRequest
+    from one.core.tui_runtime_host import TuiRuntimeHost
+
+    session = _persistent_session(tmp_path)
+    session._parent_inputs["req-tui"] = ParentInputRequest(  # noqa: SLF001
+        request_id="req-tui", question="TUI question", task_id="t1", attempt_id="at-1",
+        recommendation="safe", alternatives=["safe", "other"], created_at=1.0,
+    )
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    reply = await host.dispatch("pending_parent_inputs", {"epoch": host._epoch})
+    assert reply["available"] is True and reply["epoch"] == host._epoch
+    assert len(reply["requests"]) == 1 and reply["requests"][0]["requestId"] == "req-tui"
+    assert reply["requests"][0]["attemptId"] == "at-1"
+    # Only the detached DTO is returned (never live session or runtime state).
+    assert "sourceSessionId" in reply["requests"][0]
+    with pytest.raises(ValueError, match="Session changed"):
+        await host.dispatch("pending_parent_inputs", {"epoch": host._epoch + 1})
+    sidebar = host.status_snapshot()["sidebar"]
+    assert sidebar["subagentsPolicy"]["enabled"] is True
+    assert sidebar["pendingParentInputs"] == 1
+    # T038 diagnostics: age of the oldest pending request is exposed, bounded.
+    assert isinstance(sidebar["pendingParentInputsWaitSeconds"], float)
+    assert sidebar["pendingParentInputsWaitSeconds"] > 0
+
+
+@pytest.mark.asyncio
+async def test_tui_runtime_host_policy_scope_and_sidebar_source(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from one.core.tui_runtime_host import TuiRuntimeHost
+
+    session = _persistent_session(tmp_path)
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    await host.dispatch("ui", {"operation": "set_subagents",
+                               "payload": {"enabled": False, "scope": "run"}})
+    sidebar = host.status_snapshot()["sidebar"]
+    assert sidebar["subagents"] is False
+    assert sidebar["subagentsPolicy"]["source"] == "run"
+    assert sidebar["subagentsPolicy"]["runEnabled"] is False
+    await host.dispatch("ui", {"operation": "set_subagents",
+                               "payload": {"enabled": True, "scope": "run"}})
+    assert host.status_snapshot()["sidebar"]["subagents"] is True
+    session._subagents_hard_disabled = True  # noqa: SLF001
+    with pytest.raises(ValueError, match="--no-subagents"):
+        await host.dispatch("ui", {"operation": "set_subagents",
+                                   "payload": {"enabled": True}})
+    assert host.status_snapshot()["sidebar"]["subagents"] is False
+    assert host.status_snapshot()["sidebar"]["subagentsPolicy"]["source"] == "process_capability"

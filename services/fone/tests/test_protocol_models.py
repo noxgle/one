@@ -202,6 +202,54 @@ class TestRpcCommand:
             "answer": None,
         }
 
+    def test_to_json_line_carries_graph_command_arguments(self) -> None:
+        """C1: komendy grafowe przekazują swoje argumenty przez RPC."""
+        cases = [
+            (RpcCommand(id="p1", type="get_task_graph_page", graphId="g1", offset=0,
+                        limit=5, revision=2),
+             {"graphId": "g1", "offset": 0, "limit": 5, "revision": 2}),
+            (RpcCommand(id="c1", type="cancel_task", graphId="g1", taskId="t1"),
+             {"graphId": "g1", "taskId": "t1"}),
+            (RpcCommand(id="h1", type="run_history_page", runId="r1", offset=0, limit=10),
+             {"runId": "r1", "offset": 0, "limit": 10}),
+        ]
+        for command, expected in cases:
+            raw = json.loads(command.to_json_line())
+            for key, value in expected.items():
+                assert raw.get(key) == value, f"{command.type}: missing {key}"
+            # Unused graph fields stay out of the wire frame.
+            for key in ("graphId", "taskId", "runId", "offset", "limit", "revision"):
+                if key not in expected:
+                    assert key not in raw
+
+    def test_to_json_line_carries_policy_mediation_and_approval_arguments(self) -> None:
+        """Contract T036/T037: names and payloads of policy/mediation/approval commands."""
+        cases = [
+            (RpcCommand(id="s1", type="set_subagent_policy", enabled=False, scope="run"),
+             {"enabled": False, "scope": "run"}),
+            (RpcCommand(id="a1", type="answer_parent_input", requestId="req-1",
+                        answer="keep", cancelled=False, resolution="answered"),
+             {"requestId": "req-1", "answer": "keep", "cancelled": False,
+              "resolution": "answered"}),
+            (RpcCommand(id="r1", type="approval_resolve", approvalId="ap-1",
+                        approved=True, reason="", epoch=3),
+             {"approvalId": "ap-1", "approved": True, "reason": "", "epoch": 3}),
+            (RpcCommand(id="q1", type="get_subagent_policy"),
+             {}),
+            (RpcCommand(id="q2", type="get_pending_parent_inputs"),
+             {}),
+            (RpcCommand(id="q3", type="get_pending_approvals"),
+             {}),
+        ]
+        for command, expected in cases:
+            raw = json.loads(command.to_json_line())
+            for key, value in expected.items():
+                assert raw.get(key) == value, f"{command.type}: wrong/missing {key}"
+            for key in ("enabled", "scope", "requestId", "answer", "cancelled",
+                        "resolution", "approvalId", "approved", "reason", "epoch"):
+                if key not in expected and key != "answer":
+                    assert key not in raw, f"{command.type}: leaked {key}"
+
 
 class TestSessionEvent:
     """SessionEvent — pola i extra fields."""

@@ -39,18 +39,50 @@ nieparsowalne.
 | `abort` | `id` | `response{command:"abort", success}` | `turn_end{aborted:true}` | `rpc_bridge.send_abort_nowait`, `worker.abort` | `::test_abort_is_answered_and_correlated`, `test_worker.py` |
 | `get_protocol_info` | `id` tylko | `response{data:{protocolVersion, minProtocolVersion, maxProtocolVersion, oneVersion, capabilities:[...]}}` | — | `worker._query_protocol_info` (best-effort po pingu liveness) → log, `GET /status.protocol`, `GET /metrics` | `test_protocol_handshake.py` (T043) |
 
+## Opcjonalne komendy grafowe (Task DAG / execution tree, T021–T023)
+
+FONE nie przechowuje ani nie oblicza własnej kopii DAG. Komendy grafowe są
+**opcjonalne**: nie należą do `FONE_REQUIRED_COMMANDS`, więc starszy ONE bez
+tych capabilities nadal przechodzi handshake jako `ok` dla standardowych
+endpointów. Capabilities z `get_protocol_info` są sprawdzane w workerze;
+brak komendy zwraca jawny błąd `feature_unavailable` (HTTP 503), nie pusty graf.
+
+| Komenda | Pola żądania | Odpowiedź (data) | Endpoint FONE |
+|---|---|---|---|
+| `get_task_graph` | `id`, `graphId?` | `{available, graphId, session_id, title, revision, taskCount, dependencyCount, statusCounts}` | — (wewnętrzny podgląd) |
+| `get_task_graph_page` | `id`, `graphId?`, `offset?`, `limit?`, `revision?` | `{available, graphId, revision, offset, nextOffset, totalTasks, stale, tasks[], dependencies[], states{}}` | `GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph` |
+| `cancel_task` | `id`, `graphId`, `taskId` | `{accepted, graphId, taskId}` | `POST /v1/runs/{run_id}/tasks/{task_id}/cancel` |
+| `run_tree_page` | `id`, `offset?`, `limit?` | strona węzłów bieżącego/ostatniego runu | `GET /v1/jobs/{job_id}/execution-tree` (bez `one_run_id`) |
+| `run_history_page` | `id`, `runId`, `offset?`, `limit?` | strona historycznego runu | `GET /v1/runs/{run_id}/execution-tree`, `GET /v1/jobs/{job_id}/execution-tree` (z `one_run_id`) |
+
+Historia używa `run_history_page` dla konkretnego `runId` — `run_tree_page`
+czyta tylko bieżący/ostatni run i nie jest zamiennikiem odczytu historycznego.
+
+Live update (T023): zdarzenia `task_ready`, `task_started`, `task_progress`,
+`task_completed`, `task_failed`, `task_blocked`, `task_interrupted` oraz
+`agent_start`/`agent_end` z polem `runId` są pushowane istniejącym kanałem
+`on_event` w trakcie tury i zapisywane w `job_events`. Worker nie odpytuje
+`get_task_graph`/`run_tree_page` przez `send_command()` podczas aktywnego
+`run_prompt()` (lock workera jest zajęty). `JobManager` mapuje `job_id` na
+`one_run_id` (z `agent_start.runId`) i `graph_id` (z `task_*.graphId`)
+wyłącznie z jawnych zdarzeń, nigdy z `session_id`; duplikat nie nadpisuje
+ustalonego mapowania. Snapshot po zakończeniu joba może użyć zwykłego
+`send_command()`.
+
 ## Komendy zbriefowane w planie, których FONE nie wysyła
 
 | Komenda | Status w FONE | Uwaga |
 |---|---|---|
 | `answer_question` | zdefiniowana w `models.RpcCommand` (`question_id`, `answer`), **nigdzie nie wysyłana** | brief wymienia ją obok `get_pending_questions`; FONE wystawia tylko odczyt `GET /v1/sessions/{id}/pending-questions`. Odpowiedź na pytanie użytkownika to follow-up roadmapowy FONE — brak testu, bo brak użycia. |
 | `new_session`, `switch_session`, `import_session`, `fork` | nieużywane | FONE zarządza sesjami własną bazą SQLite + osobnym procesem `one` na sesję (`worker.py`); przełączanie sesji wewnątrz procesu ONE nie jest używane. Rejestracja `session_created`/`session_switched` w `SessionEvent` jest tylko odbiorem. |
-| zatwierdzanie/odrzucanie narzędzi (`approvalId`) | nieużywane | `tool_approval_request` jest odebrany w `SessionEvent` (`models.py`), ale FONE nie ma endpointu approve/deny i nie wysyła ramki odpowiedzi; nieaktualny `approvalId` nie może więc wystąpić. Wymaga decyzji produktowej FONE (patrz ADR-M04). |
+| zatwierdzanie/odrzucanie narzędzi (`approvalId`) | **obsługiwane od sekcji 19** | `get_pending_approvals` i `approval_resolve` są opcjonalnymi capabilities; endpointy `GET /v1/sessions/{id}/pending-approvals` i `POST /v1/sessions/{id}/approvals/{approvalId}/resolve` delegują do ONE bez własnej kolejki. `tool_approval_request` jest odbierany jako zdarzenie sesji; odpowiedź jest skorelowana przez `approvalId`/`epoch`. |
 | `streamingBehavior` (pole `prompt`) | nieużywane | `prompt` jest wysyłany bez tego pola; FONE nie strumieniuje tur v1 (polling jobów), a legacy `/prompt/stream` mapuje zdarzenia SSE z transkryptu. Zostawione jako jawny follow-up, nie jako ukryte założenie. |
 
 `ask_user` a `tool_approval_request`: dwa osobne mechanizmy briefu. FONE używa
 `ask_user` wyłącznie jako zdarzenie sesji (`ask_user`) do wystawienia
-`pending-questions`; `tool_approval_request` nie jest obsługiwany po stronie FONE.
+`pending-questions`; `tool_approval_request` jest obsługiwany przez osobne,
+opcjonalne endpointy approval (sekcja 19) i nigdy nie jest rozstrzygany przez
+`answer_question` ani `answer_parent_input`.
 
 ## Błędy, EOF i awarie
 
@@ -114,3 +146,31 @@ w liczniku i w logu.
   i `::test_documented_metric_names_match_the_module` porównują sekcję handshake'u
   tego dokumentu z `HANDSHAKE_STATES` i `HANDSHAKE_METRIC_NAMES` — lista nazw w
   dokumencie nie może dryfować od kodu (review T043).
+
+
+## Polityka subagentów, mediacja pytań i approval (sekcja 19)
+
+FONE pozostaje wyłącznie adapterem REST: nie utrzymuje własnej kopii
+`SubagentPolicy`, kolejki `request_parent_input` ani stanu approval. Wszystkie
+odczyty i zapisy idą przez nowe opcjonalne komendy RPC ONE, wykrywane w
+handshake (`FONE_OPTIONAL_POLICY_COMMANDS`, `FONE_OPTIONAL_APPROVAL_COMMANDS`).
+Brak tych capabilities nie blokuje workera ani standardowych endpointów; nowe
+endpointy zwracają wtedy kontrolowany status `feature_unavailable` (503).
+
+| Komenda RPC ONE | Payload | Odpowiedź `data` | Endpoint FONE |
+| --- | --- | --- | --- |
+| `get_subagent_policy` | — | `enabled`, `effectiveEnabled`, `processCapabilityEnabled`, `settingsEnabled`, `runEnabled`, `hardDisabled`, `pausedReason`, `dispatchPaused`, `source` | `GET /v1/sessions/{id}/subagent-policy` |
+| `set_subagent_policy` | `enabled`, `scope` (`global`/`run`) | jak wyżej | `PUT /v1/sessions/{id}/subagent-policy` |
+| `get_pending_parent_inputs` | — | `requests[]` (`requestId`, `taskId`, `attemptId`, `graphId`, `question`, ...) | `GET /v1/sessions/{id}/pending-parent-inputs` |
+| `answer_parent_input` | `requestId`, `answer`, `cancelled`, `resolution` | `accepted`, `requestId`, `idempotent`, `status`, `resolution`, `answeredBy` | `POST /v1/sessions/{id}/parent-inputs/{requestId}/answer` |
+| `get_pending_approvals` | — | `approvals[]` z `approvalId`, `tool`, `origin`, `sessionId`, `taskId`, `attemptId`, `graphId`, `runNodeId`, `subagent` | `GET /v1/sessions/{id}/pending-approvals` |
+| `approval_resolve` | `approvalId`, `approved`, `reason`, `epoch` | `accepted` | `POST /v1/sessions/{id}/approvals/{approvalId}/resolve` |
+
+`answer_parent_input` i `approval_resolve` omijają lock aktywnego promptu
+(analogicznie do `cancel_task`), więc odpowiedź dociera do ONE także w trakcie
+tury. `get_pending_parent_inputs` jest odczytem po zdarzeniach push w
+istniejącym kanale zdarzeń; nie odpytuje aktywnego promptu przez lock.
+`answer_parent_input` nigdy nie zatwierdza narzędzia, a `answer_question` nigdy
+nie rozstrzyga approval. `source` polityki (`enabled`, `settings`, `run`,
+`process_capability`) pozwala odróżnić twarde `--no-subagents` od wyłączenia
+ustawieniem lub zakresem runa.

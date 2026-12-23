@@ -269,6 +269,33 @@ class TuiSessionView:
             self._replace_snapshot(result)
         return result if isinstance(result, dict) else {}
 
+    async def task_graph_snapshot(
+        self, graph_id: str | None = None, offset: int = 0, limit: int = 20,
+        revision: int | None = None,
+    ) -> dict[str, Any]:
+        """Bounded, detached Task DAG page routed through the facade command layer."""
+        command = getattr(self._facade, "command", None)
+        if callable(command):
+            reply = await self.command(
+                "task_graph_snapshot",
+                graph_id=graph_id, offset=offset, limit=limit,
+                revision=revision, epoch=self.epoch,
+            )
+            if isinstance(reply, dict) and isinstance(reply.get("result"), dict):
+                return reply
+            return {"result": reply, "error": None} if isinstance(reply, dict) else {"result": {}, "error": "invalid response"}
+        # Legacy/test facades exposing only the snapshot helper.
+        return await self._facade.task_graph_snapshot(self.epoch, graph_id, offset, 20, revision)
+
+    async def pending_parent_inputs(self) -> dict[str, Any]:
+        """Bounded parent-input mediation DTO for display (no human answer channel)."""
+        return await self.command("pending_parent_inputs", epoch=self.epoch)
+
+    def subagent_policy_snapshot(self) -> dict[str, Any]:
+        """Detached policy view already carried by the sidebar DTO."""
+        policy = self._snapshot["sidebar"].get("subagentsPolicy")
+        return dict(policy) if isinstance(policy, dict) else {}
+
     async def assistant_page(self, ref: str, offset: int, limit: int, width: int) -> dict[str, Any]:
         return await self.command(
             "assistant_page", ref=ref, offset=offset, limit=limit, width=width, epoch=self.epoch
@@ -664,6 +691,48 @@ def build_sidebar_snapshot(
 
     # T043: context-health metrics for the direct (non-view) session path.
     health = _build_context_health(session, stats)
+    policy_snapshot = (
+        session.subagent_policy_snapshot()
+        if callable(getattr(session, "subagent_policy_snapshot", None))
+        else None
+    )
+    self_policy_enabled = (
+        bool(policy_snapshot.get("effectiveEnabled"))
+        if isinstance(policy_snapshot, dict) and "effectiveEnabled" in policy_snapshot
+        else None
+    )
+    pending_parent_inputs = (
+        session.get_pending_parent_inputs()
+        if callable(getattr(session, "get_pending_parent_inputs", None))
+        else []
+    )
+    pending_parent_inputs = pending_parent_inputs if isinstance(pending_parent_inputs, list) else []
+    pending_parent_wait: float | None = None
+    for item in pending_parent_inputs:
+        if not isinstance(item, dict):
+            continue
+        created = item.get("createdAt")
+        if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0:
+            age = max(0.0, time.time() - float(created))
+            pending_parent_wait = age if pending_parent_wait is None else max(pending_parent_wait, age)
+    hard_disabled = bool(getattr(session, "subagents_hard_disabled", False))
+    settings_enabled = bool(getattr(getattr(session, "settings_manager", None),
+                                    "get_subagents_enabled", lambda: True)())
+    fallback_policy = {
+        "enabled": not hard_disabled and settings_enabled,
+        "effectiveEnabled": not hard_disabled and settings_enabled,
+        "processCapabilityEnabled": not hard_disabled,
+        "settingsEnabled": settings_enabled,
+        "runEnabled": True,
+        "hardDisabled": hard_disabled,
+        "pausedReason": None if not hard_disabled and settings_enabled else "subagents_disabled",
+        "dispatchPaused": None if not hard_disabled and settings_enabled else "subagents_disabled",
+        "source": (
+            "process_capability" if hard_disabled else
+            ("settings" if not settings_enabled else "enabled")
+        ),
+    }
+
     return {
         "model": f"{session.model.provider}/{session.model.id}" if session.model else "none",
         "thinking": getattr(session, "thinking_level", "medium"),
@@ -723,8 +792,12 @@ def build_sidebar_snapshot(
         "cost": float(stats.get("cost") or 0.0),
         **health,
         "subagentsHardDisabled": bool(getattr(session, "subagents_hard_disabled", False)),
-        "subagents": not bool(getattr(session, "subagents_hard_disabled", False))
-        and bool(getattr(getattr(session, "settings_manager", None), "get_subagents_enabled", lambda: True)()),
+        "subagents": self_policy_enabled if isinstance(self_policy_enabled, bool) else (
+            not hard_disabled and settings_enabled
+        ),
+        "subagentsPolicy": dict(policy_snapshot) if isinstance(policy_snapshot, dict) else fallback_policy,
+        "pendingParentInputs": len(pending_parent_inputs),
+        "pendingParentInputsWaitSeconds": round(pending_parent_wait, 1) if pending_parent_wait is not None else None,
         "bashOutput": bool(getattr(getattr(session, "settings_manager", None), "get_bash_show_output", lambda: True)()),
         "toolMaxSteps": getattr(getattr(session, "settings_manager", None), "get_tool_max_steps", lambda: 100)(),
         "mcpEnabled": mcp_manager is not None,
@@ -1316,7 +1389,9 @@ _SLASH_COMMANDS: tuple[str, ...] = (
     "/approval",
     "/autonomous",
     "/subagents",
+    "/parent-inputs",
     "/agents",
+    "/graph",
     "/details-show",
     "/mcp",
     "/history",
@@ -1603,6 +1678,176 @@ if TEXTUAL_AVAILABLE:
                 if (request == self._request and self.session.epoch == self.epoch and self.is_attached
                         and getattr(self.app, "session", self.session) is self.session):
                     self.query_one("#run-tree-notice", Static).update(f"Cancellation failed: {exc}")
+
+        def action_back(self) -> None:
+            self.dismiss()
+
+    class _TaskGraphInspector(ModalScreen[None]):
+        """Detached Task DAG view, separate from the parent-child run tree."""
+
+        BINDINGS = [
+            ("escape", "back", "Back"), ("r", "refresh_graph", "Refresh"),
+            ("n", "next_page", "Next"), ("p", "previous_page", "Previous"),
+        ]
+        DEFAULT_CSS = """
+        _TaskGraphInspector { align: center middle; background: $background 75%; }
+        #task-graph { width: 95%; height: 90%; border: round $primary; padding: 0 1; background: $panel; }
+        #task-graph-list { height: 1fr; }
+        #task-graph-details { height: auto; max-height: 12; overflow-y: auto; }
+        #task-graph-notice { height: auto; color: $warning; }
+        """
+
+        def __init__(self, session: TuiSessionView, *, graph_id: str | None = None) -> None:
+            super().__init__()
+            self.session = session
+            self.epoch = session.epoch
+            self.graph_id = graph_id
+            self.page: dict[str, Any] = {}
+            self.page_offset = 0
+            self.previous: list[int] = []
+            self._request = 0
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="task-graph"):
+                yield Static(
+                    "Task graph (task→task edges) · separate from parent→child run tree · "
+                    "↑/↓ select · N/P pages · R refresh · Esc back"
+                )
+                yield Static("", id="task-graph-summary", markup=False)
+                yield OptionList(id="task-graph-list", markup=False)
+                yield Static("", id="task-graph-details", markup=False)
+                yield Static("", id="task-graph-notice", markup=False)
+
+        async def on_mount(self) -> None:
+            await self._load(0)
+            self.query_one("#task-graph-list", OptionList).focus()
+
+        async def _load(self, offset: int, *, pinned: bool = False) -> bool:
+            self._request += 1
+            request = self._request
+            revision = self.page.get("revision") if pinned else None
+            try:
+                reply = await self.session.task_graph_snapshot(
+                    self.graph_id, offset, 20, revision,
+                )
+                if (request != self._request or self.session.epoch != self.epoch
+                        or getattr(self.app, "session", self.session) is not self.session
+                        or not self.is_attached):
+                    return False
+                page = reply.get("result")
+                if not isinstance(page, dict) or page.get("epoch") != self.epoch:
+                    raise ValueError(str(reply.get("error") or "Session changed or graph unavailable"))
+                if page.get("stale"):
+                    raise ValueError("Task graph revision changed; press R to restart from the first page")
+                if pinned and page.get("graphId") != self.page.get("graphId"):
+                    raise ValueError("Task graph changed; press R to restart from the first page")
+                if not offset:
+                    self.previous.clear()
+                self.page = page
+                self.page_offset = offset
+                self.graph_id = page.get("graphId") or self.graph_id
+                self._render_page()
+                self.query_one("#task-graph-notice", Static).update("")
+                return True
+            except Exception as exc:
+                if (request == self._request and self.session.epoch == self.epoch and self.is_attached
+                        and getattr(self.app, "session", self.session) is self.session):
+                    self.query_one("#task-graph-notice", Static).update(f"Task graph refresh failed: {exc}")
+                return False
+
+        def _render_page(self) -> None:
+            listing = self.query_one("#task-graph-list", OptionList)
+            if not self.page.get("available"):
+                listing.set_options([])
+                self.query_one("#task-graph-summary", Static).update("No task graph available.")
+                self.query_one("#task-graph-details", Static).update("")
+                return
+            tasks = self.page.get("tasks", [])
+            rows: list[Option] = []
+            for task in tasks:
+                attempts = task.get("attempts") or []
+                latest = attempts[-1] if attempts else {}
+                agent = task.get("preset") or "default"
+                model = task.get("model") or "session model"
+                deps_in = len(task.get("dependencies") or [])
+                deps_out = len(task.get("dependents") or [])
+                state = task.get("derived") or task.get("status")
+                reason = str(task.get("derivedReason") or "")
+                if len(reason) > 60:
+                    reason = reason[:59] + "…"
+                rows.append(Option(
+                    f"{task.get('taskId')} · {task.get('title')} · {state}"
+                    + (f" ({reason})" if reason else "")
+                    + f" · {agent}/{model} · attempt {latest.get('number', 0)}"
+                    + f" · in {deps_in} / out {deps_out}"
+                ))
+            listing.set_options(rows)
+            if tasks:
+                listing.highlighted = 0
+            counts = self.page.get("statusCounts", {})
+            waiting = int(counts.get("waiting_for_parent_input", 0) or 0)
+            waiting_note = f" · waiting for parent input: {waiting}" if waiting else ""
+            policy = (
+                self.session.subagent_policy_snapshot()
+                if callable(getattr(self.session, "subagent_policy_snapshot", None))
+                else {}
+            )
+            dispatch_paused = policy.get("dispatchPaused") if isinstance(policy, dict) else None
+            pause_note = (
+                f" · dispatch paused: {sanitize_display_text(str(dispatch_paused))[:60]}"
+                if dispatch_paused else ""
+            )
+            summary = (
+                f"Graph {self.page.get('graphId')} · rev {self.page.get('revision')}"
+                f" · tasks {self.page_offset + 1}–{self.page_offset + len(tasks)}"
+                f" / {self.page.get('totalTasks', len(tasks))}"
+                f" · counts {counts}{waiting_note}{pause_note}\n"
+                "Edges are logical task→task dependencies (distinct from the run tree's parent→child hierarchy)."
+            )
+            self.query_one("#task-graph-summary", Static).update(summary)
+            self._details()
+
+        def _details(self) -> None:
+            index = self.query_one("#task-graph-list", OptionList).highlighted
+            tasks = self.page.get("tasks", [])
+            task = tasks[index] if index is not None and index < len(tasks) else None
+            if not task:
+                self.query_one("#task-graph-details", Static).update("")
+                return
+            attempts = task.get("attempts") or []
+            lines = [
+                f"Task {task.get('taskId')} · {task.get('title')} · status {task.get('status')}"
+                f" · derived {task.get('derived')}" + (f" ({task.get('derivedReason')})" if task.get("derivedReason") else ""),
+                f"Preset: {task.get('preset') or 'default'} · model: {task.get('model') or 'session'}",
+                f"Depends on: {', '.join(task.get('dependencies') or []) or '(none)'}"
+                f" · Dependents: {', '.join(task.get('dependents') or []) or '(none)'}",
+            ]
+            for attempt in attempts:
+                lines.append(
+                    f"Attempt {attempt.get('number')} · {attempt.get('status')}"
+                    f" · runNode {attempt.get('runNodeId') or '-'} · session {attempt.get('sessionId') or '-'}"
+                )
+            if task.get("resultSummary"):
+                lines.append(f"Result: {task['resultSummary']}")
+            if task.get("errorSummary"):
+                lines.append(f"Error: {task['errorSummary']}")
+            self.query_one("#task-graph-details", Static).update("\n".join(lines))
+
+        def on_option_list_option_highlighted(self, event: OptionList.OptionHighlighted) -> None:
+            self._details()
+
+        async def action_refresh_graph(self) -> None:
+            await self._load(0)
+
+        async def action_next_page(self) -> None:
+            next_offset = self.page.get("nextOffset")
+            old_offset = self.page_offset
+            if next_offset is not None and await self._load(next_offset, pinned=True):
+                self.previous.append(old_offset)
+
+        async def action_previous_page(self) -> None:
+            if self.previous and await self._load(self.previous[-1], pinned=True) and self.previous:
+                self.previous.pop()
 
         def action_back(self) -> None:
             self.dismiss()
@@ -3188,13 +3433,19 @@ if TEXTUAL_AVAILABLE:
                 sidebar = self.session.sidebar
                 tool_approval = sidebar.get("toolApproval", sidebar.get("cooperation", False))
                 agent_autonomous = sidebar.get("agentAutonomous", True)
-                subagents = sidebar.get("subagents", True)
+                policy = self.session.subagent_policy_snapshot()
+                subagents = bool(policy.get("effectiveEnabled", sidebar.get("subagents", True)))
                 details = sidebar.get("bashOutput", True)
             else:
                 settings = self.session.settings_manager
                 tool_approval = bool(getattr(self.session, "tool_approval_enabled", False))
                 agent_autonomous = bool(getattr(self.session, "agent_autonomous", True))
-                subagents = settings.get_subagents_enabled()
+                snapshot = (
+                    self.session.subagent_policy_snapshot()
+                    if callable(getattr(self.session, "subagent_policy_snapshot", None))
+                    else {}
+                )
+                subagents = bool(snapshot.get("effectiveEnabled", settings.get_subagents_enabled()))
                 details = settings.get_bash_show_output()
             return command_actions({"streaming": self.session.is_streaming,
                 "tool_approval": tool_approval, "agent_autonomous": agent_autonomous,
@@ -7211,7 +7462,24 @@ if TEXTUAL_AVAILABLE:
             running_agents = sum(
                 1 for child in self._monitor_snapshot.get("children", []) if child.get("status") == "running"
             )
-            info_block.append(f"Subagents: {'on' if s['subagents'] else 'off'} ({running_agents} running)\n")
+            policy_source = ""
+            policy = s.get("subagentsPolicy") if isinstance(s.get("subagentsPolicy"), dict) else {}
+            if not s["subagents"] and policy.get("source"):
+                policy_source = f" · paused: {sanitize_display_text(str(policy.get('source')))}"
+            pending_parent = int(s.get("pendingParentInputs", 0) or 0)
+            parent_note = ""
+            if pending_parent:
+                wait_seconds = s.get("pendingParentInputsWaitSeconds")
+                wait_note = (
+                    f", oldest {float(wait_seconds):.0f}s"
+                    if isinstance(wait_seconds, (int, float)) and not isinstance(wait_seconds, bool)
+                    else ""
+                )
+                parent_note = f" · {pending_parent} parent input(s) pending{wait_note}"
+            info_block.append(
+                f"Subagents: {'on' if s['subagents'] else 'off'} ({running_agents} running)"
+                f"{policy_source}{parent_note}\n"
+            )
             info_block.append(f"Details: {'on' if s['bashOutput'] else 'off'}\n")
             cwd = sanitize_display_text(cwd_key)
             branch = self._cached_git_branch(cwd_key)
@@ -7876,7 +8144,7 @@ if TEXTUAL_AVAILABLE:
                     "info",
                 )
                 self._write(
-                    "/skill [list] | /skill:<name> [args] | /cooperation [on|off] | /subagents [on|off] | /details-show [on|off] | /history [n] (last 50 inputs; Ctrl+Up/Down) | /mcp [list|enable|disable] | /bash <command> | /paste-image",
+                    "/skill [list] | /skill:<name> [args] | /cooperation [on|off] | /subagents [on|off] | /parent-inputs | /details-show [on|off] | /history [n] (last 50 inputs; Ctrl+Up/Down) | /mcp [list|enable|disable] | /bash <command> | /paste-image",
                     "info",
                 )
                 self._write("/inspect-timeout", "info")
@@ -8392,6 +8660,13 @@ if TEXTUAL_AVAILABLE:
                 self._write_compaction_result(result, reason="manual")
                 self._refresh_sidebar()
                 return
+            if cmd.strip() == "/graph" or cmd.startswith("/graph "):
+                graph_id = cmd[len("/graph"):].strip() or None
+                if isinstance(session, TuiSessionView):
+                    self.push_screen(_TaskGraphInspector(session, graph_id=graph_id))
+                else:
+                    self._write("Task graph view requires the TUI runtime session.", "info")
+                return
             if cmd.strip() == "/tree":
                 if isinstance(session, TuiSessionView):
                     tree_result = await session.command("ui", operation="tree", payload={})
@@ -8656,11 +8931,18 @@ if TEXTUAL_AVAILABLE:
                 self._refresh_sidebar()
                 return
             if cmd == "/subagents":
-                if getattr(session, "subagents_hard_disabled", False):
+                snapshot = (
+                    session.subagent_policy_snapshot()
+                    if callable(getattr(session, "subagent_policy_snapshot", None))
+                    else {}
+                )
+                if getattr(session, "subagents_hard_disabled", False) or snapshot.get("hardDisabled"):
                     self._write("Subagents: unavailable (--no-subagents for this session).", "info")
                 else:
-                    state = session.settings_manager.get_subagents_enabled()
-                    self._write(f"Subagents: {'on' if state else 'off'}", "info")
+                    state = bool(snapshot.get("effectiveEnabled", session.settings_manager.get_subagents_enabled()))
+                    source = snapshot.get("source")
+                    suffix = f" (source: {source})" if isinstance(source, str) and source else ""
+                    self._write(f"Subagents: {'on' if state else 'off'}{suffix}", "info")
                 self._write("Usage: /subagents <on|off>", "info")
                 return
             if cmd.startswith("/subagents "):
@@ -8679,6 +8961,27 @@ if TEXTUAL_AVAILABLE:
                     session.settings_manager.set_subagents_enabled(mode == "on")
                 self._write(f"Subagents set to {mode}.", "info")
                 self._refresh_sidebar()
+                return
+            if cmd == "/parent-inputs":
+                if isinstance(session, TuiSessionView):
+                    reply = await session.pending_parent_inputs()
+                    requests = reply.get("requests") if isinstance(reply, dict) else None
+                else:
+                    getter = getattr(session, "get_pending_parent_inputs", None)
+                    requests = getter() if callable(getter) else []
+                if not isinstance(requests, list) or not requests:
+                    self._write("No pending parent-input requests.", "info")
+                    return
+                for item in requests[:32]:
+                    if not isinstance(item, dict):
+                        continue
+                    source = self._parent_input_source(item)
+                    blocking = "blocking" if item.get("blocking") is not False else "non-blocking"
+                    question = sanitize_display_text(str(item.get("question") or ""))[:300]
+                    self._write(
+                        f"[Mediation] {source} · {blocking} · {question}",
+                        "info",
+                    )
                 return
             # Keep /bash-show as an undocumented compatibility alias; settings
             # continue to use the legacy bash.showOutput storage key.
@@ -9912,12 +10215,50 @@ if TEXTUAL_AVAILABLE:
             summary = Text("PENDING TOOL APPROVAL\n", style=f"bold {self._theme.warn}")
             body_style = self._theme.screen_fg
             summary.append(f"Agent: {self._approval_origin_label(pending.get('origin'))}\n", style=body_style)
+            task_label = self._approval_source_label(pending)
+            if task_label:
+                summary.append(f"Source: {task_label}\n", style=body_style)
             summary.append(f"Tool: {sanitize_display_text(str(pending['tool']))}\n", style=body_style)
             summary.append(f"Arguments: {args or '{}'}\n", style=body_style)
             if queued:
                 summary.append(f"{queued} additional approval request(s) waiting\n", style=body_style)
             summary.append("Approve runs this tool. Reject sends the reason below.", style=body_style)
             return summary
+
+        @staticmethod
+        def _approval_source_label(pending: dict[str, Any]) -> str:
+            """Bounded task/attempt/run identity for the requesting child."""
+            parts: list[str] = []
+            for key, prefix in (
+                ("taskId", "task"), ("attemptId", "attempt"),
+                ("graphId", "graph"), ("runNodeId", "run node"),
+                ("sessionId", "session"),
+            ):
+                value = pending.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(f"{prefix} {sanitize_display_text(value)[:64]}")
+            if pending.get("subagent") is True and not parts:
+                parts.append("subagent")
+            return " · ".join(parts)
+
+        @staticmethod
+        def _parent_input_source(event: dict[str, Any]) -> str:
+            parts: list[str] = []
+            for key, prefix in (
+                ("taskId", "task"), ("attemptId", "attempt"), ("graphId", "graph"),
+                ("sourceRunNodeId", "run node"),
+            ):
+                value = event.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(f"{prefix} {sanitize_display_text(value)[:48]}")
+            # The host stamps the owner session into ``sourceSessionId``; the
+            # asking child is carried in ``sessionId``. Prefer it when present.
+            for key in ("sessionId", "sourceSessionId"):
+                value = event.get(key)
+                if isinstance(value, str) and value:
+                    parts.append(f"agent {sanitize_display_text(value)[:48]}")
+                    break
+            return " · ".join(parts) or "subagent"
 
         def _approval_origin_label(self, origin: Any) -> str:
             """Return a safe, bounded identity for the requesting session."""
@@ -10113,6 +10454,10 @@ if TEXTUAL_AVAILABLE:
 
         def action_show_agents(self) -> None:
             self._open_agents_panel()
+
+        def action_show_task_graph(self) -> None:
+            if isinstance(self.session, TuiSessionView):
+                self.push_screen(_TaskGraphInspector(self.session))
 
         def action_open_agent_link(self, token: int) -> None:
             """Open a trusted generated inline action target."""
@@ -10713,7 +11058,7 @@ if TEXTUAL_AVAILABLE:
 
         def action_help(self) -> None:
             self._write(
-                "/help /stats /state /status /tools /model /model-cycle /providers /thinking /thinking-cycle /temperature [value|mode] /preset [id] /theme /queue /steer /follow /compact /handoff /tree /navigate /fork /new /sessions [number|full ID] /login [status|refresh <provider>|provider [apiKey] [model] [subscription]] /logout /reload /retry /retry-cycle /skill [list] /skill:<name> [args] /config /extui /cooperation /subagents /agents /details-show /history /mcp /bash /paste-image /abort /clear /exit",
+                "/help /stats /state /status /tools /model /model-cycle /providers /thinking /thinking-cycle /temperature [value|mode] /preset [id] /theme /queue /steer /follow /compact /handoff /tree /graph [graphId] /navigate /fork /new /sessions [number|full ID] /login [status|refresh <provider>|provider [apiKey] [model] [subscription]] /logout /reload /retry /retry-cycle /skill [list] /skill:<name> [args] /config /extui /cooperation /subagents /agents /graph /details-show /history /mcp /bash /paste-image /abort /clear /exit",
                 "info",
             )
 
@@ -11028,6 +11373,9 @@ if TEXTUAL_AVAILABLE:
                     "origin": event.get("origin"),
                     "epoch": event.get("epoch"),
                     "displayArgs": display_args,
+                    **{key: event[key] for key in (
+                        "sessionId", "taskId", "attemptId", "graphId", "runNodeId", "subagent",
+                    ) if event.get(key) is not None},
                 }
                 if isinstance(self.session, TuiSessionView) and self._detached_waiter_epoch(pending) is None:
                     self._write("[Approval] ignored stale or invalid approval request", "error")
@@ -11038,6 +11386,54 @@ if TEXTUAL_AVAILABLE:
                 self._toast(f"Approve: {event.get('tool', 'tool')}", severity="warning", timeout=8.0)
             elif et == "tool_approval_rejected":
                 self._write(f"[Rejected] {event.get('tool')}: {event.get('reason', '')}", "warn")
+            elif et == "parent_input_requested":
+                source = self._parent_input_source(event)
+                blocking = event.get("blocking") is not False
+                mode = "" if blocking else " (non-blocking)"
+                reason = str(event.get("reason") or "")
+                self._write(
+                    f"[Mediation] context question from {source}{mode}: "
+                    f"{sanitize_display_text(str(event.get('question') or ''))[:500]}",
+                    "info",
+                )
+                if reason:
+                    self._write(f"[Mediation] reason: {sanitize_display_text(reason)[:300]}", "info")
+                recommendation = str(event.get("recommendation") or "")
+                if recommendation:
+                    self._write(
+                        f"[Mediation] recommendation: {sanitize_display_text(recommendation)[:300]}",
+                        "info",
+                    )
+                self._schedule_sidebar_refresh()
+            elif et == "parent_input_resolved":
+                source = self._parent_input_source(event)
+                resolution = str(event.get("resolution") or event.get("answerSource") or "answered")
+                by = str(event.get("answeredBy") or "")
+                by_note = f" by {sanitize_display_text(by)[:40]}" if by else ""
+                self._write(
+                    f"[Mediation] {source} resolved ({sanitize_display_text(resolution)[:80]}{by_note})",
+                    "info",
+                )
+                self._schedule_sidebar_refresh()
+            elif et == "parent_input_cancelled":
+                source = self._parent_input_source(event)
+                self._write(f"[Mediation] {source} cancelled", "warn")
+                self._schedule_sidebar_refresh()
+            elif et == "subagent_policy_changed":
+                state = "on" if event.get("effectiveEnabled") else "off"
+                source = str(event.get("source") or "")
+                suffix = f" (source: {sanitize_display_text(source)[:40]})" if source else ""
+                self._write(f"[Policy] Subagents: {state}{suffix}", "info")
+                self._schedule_sidebar_refresh()
+            elif et == "task_dispatch_paused":
+                reason = str(event.get("reason") or event.get("dispatchPaused") or "subagents_disabled")
+                self._write(f"[Graph] dispatch paused: {sanitize_display_text(reason)[:80]}", "warn")
+                self._schedule_sidebar_refresh()
+            elif et == "task_dispatch_resumed":
+                previous = str(event.get("previousReason") or "")
+                note = f" (previous: {sanitize_display_text(previous)[:80]})" if previous else ""
+                self._write(f"[Graph] dispatch resumed{note}", "info")
+                self._schedule_sidebar_refresh()
             elif et == "ask_user":
                 questions = event.get("questions")
                 pending = {

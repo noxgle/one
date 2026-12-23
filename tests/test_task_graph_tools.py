@@ -1,0 +1,222 @@
+"""Main Agent tools for Task DAG create/status/replan and execution policy."""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from one.core.task_graph import TaskStatus
+from one.core.task_graph_service import load_task_graph
+from tests.test_subagents import _mk_agent, _Provider
+
+
+def _tool(name: str, **args: Any) -> str:
+    return json.dumps({"tool": name, "args": args})
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_executes_via_subagent_lifecycle(tmp_path: Path) -> None:
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.providers = {"openai": _Provider([
+        _tool("task_graph_create", title="Plan", tasks=[
+            {"id": "t1", "title": "First", "description": "do first"},
+            {"id": "t2", "title": "Second", "description": "do second", "dependsOn": ["t1"]},
+        ]),
+        # Child 1
+        _tool("finish", summary="first done", goal_success=True),
+        # Child 2
+        _tool("finish", summary="second done", goal_success=True),
+        _tool("finish", summary="parent done", goal_success=True),
+    ])}
+    # The provider is shared by parent and children; scripted sequence matches lifecycle.
+    await agent.prompt("plan and execute")
+    assert agent.get_last_finish_result()["finished"] is True
+    # Sidecar persists the graph.
+    assert agent.session_manager.session_file is not None
+    graph = load_task_graph(agent)
+    assert graph is not None
+    assert [t.task_id for t in graph.tasks] == ["t1", "t2"]
+    assert graph.task("t1").status is TaskStatus.COMPLETED
+    assert graph.task("t2").status is TaskStatus.COMPLETED
+    attempt = graph.latest_attempt_for("t2")
+    assert attempt is not None and attempt.run_node_id and attempt.session_id
+    assert attempt.run_node_id != attempt.session_id
+
+
+def test_task_graph_tools_are_registered_with_schemas_and_prompt() -> None:
+    from one.resources.resource_loader import TOOL_ARG_SCHEMAS
+    from one.tools.index import DEFAULT_TOOL_NAMES, all_tools
+
+    for name in ("task_graph_create", "task_graph_status", "task_graph_replan"):
+        assert name in all_tools
+        assert name in DEFAULT_TOOL_NAMES
+        assert name in TOOL_ARG_SCHEMAS
+        assert all_tools[name].schema["additionalProperties"] is False
+        assert all_tools[name].schema["properties"]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_and_replan_roundtrip(tmp_path: Path) -> None:
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "title": "Plan",
+        "tasks": [{"id": "t1", "title": "First"}, {"id": "t2", "title": "Second", "dependsOn": ["t1"]}],
+    })
+    assert created["ok"] is True and created["executed"] is False
+    graph_id = created["graphId"]
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
+    assert status["ok"] is True and status["available"] is True
+    assert [t["taskId"] for t in status["page"]["tasks"]] == ["t1", "t2"]
+    assert status["page"]["states"]["t2"]["derived"] == "blocked"
+    replanned = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id,
+        "addTasks": [{"id": "t3", "title": "Third", "dependsOn": ["t2"]}],
+    })
+    assert replanned["ok"] is True and replanned["revision"] == 2
+    graph = load_task_graph(agent, graph_id)
+    assert graph is not None and len(graph.tasks) == 3 and graph.revision == 2
+    # Cycle or unknown dependency rejected without partial write.
+    bad = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id,
+        "addTasks": [{"id": "t4", "title": "Fourth", "dependsOn": ["missing"]}],
+    })
+    assert bad["ok"] is False
+    assert load_task_graph(agent, graph_id).revision == 2
+
+
+@pytest.mark.asyncio
+async def test_subagent_cannot_create_or_replan_graph(tmp_path: Path) -> None:
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent._subagent_depth = lambda: 1  # type: ignore[method-assign]
+    denied = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "t1", "title": "T"}],
+    })
+    assert denied["ok"] is False
+    assert denied["errorType"] == "TaskGraphPermissionDenied"
+    replan = await agent._execute_tool_by_name("task_graph_replan", {"graphId": "g"})
+    assert replan["ok"] is False and replan["errorType"] == "TaskGraphPermissionDenied"
+    # Mutation tools are not visible to subagents in prompt/tool listing.
+    agent._active_tools = ["task_graph_create", "task_graph_replan", "task_graph_status", "finish"]
+    visible = agent._model_visible_tools()
+    assert "task_graph_create" not in visible and "task_graph_replan" not in visible
+    assert "task_graph_status" in visible
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_rejects_cycle_and_disabled_subagents(tmp_path: Path) -> None:
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
+    bad = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "dependsOn": ["b"]}, {"id": "b", "title": "B", "dependsOn": ["a"]}],
+    })
+    assert bad["ok"] is False and bad["errorType"] == "InvalidTaskGraph"
+    agent._subagents_hard_disabled = True
+    disabled = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A"}],
+    })
+    assert disabled["ok"] is False and disabled["errorType"] == "TaskGraphUnavailable"
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_is_not_wrapped_by_normal_tool_timeout(tmp_path: Path) -> None:
+    """M1: the graph owns per-task watchdogs; tools.timeoutSec must not kill it."""
+    import asyncio
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
+    assert agent._effective_tool_timeout("task_graph_create", {}, 0.05) is None
+
+    async def slow_graph(args: dict[str, Any]) -> dict[str, Any]:
+        await asyncio.sleep(0.2)
+        return {"ok": True, "graphId": "g1", "executed": True, "finished": True}
+
+    agent._task_graph_create = slow_graph  # type: ignore[method-assign]
+    result = await agent._execute_tool_by_name(
+        "task_graph_create", {"tasks": [{"id": "a", "title": "A"}]}, timeout_sec=0.05,
+    )
+    assert result["ok"] is True
+    assert result["graphId"] == "g1"
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_invalid_page_returns_structured_error(tmp_path: Path) -> None:
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A"}],
+    })
+    bad = await agent._execute_tool_by_name(
+        "task_graph_status", {"graphId": created["graphId"], "limit": 999},
+    )
+    assert bad["ok"] is False and bad["errorType"] == "InvalidTaskGraphPage"
+
+
+@pytest.mark.asyncio
+async def test_graph_owned_run_finalizes_failed_state_and_clears_executor(tmp_path: Path) -> None:
+    """M2: a failed graph run is recorded as FAILED and the live executor is cleared."""
+    import asyncio
+
+    from one.core.run_context import NodeState
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
+    agent.session_manager = __import__("one.core.session_manager", fromlist=["SessionManager"]).SessionManager.create(
+        str(tmp_path), str(tmp_path / "sessions")
+    )
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+
+    async def failing_run(_args: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "graphId": "g", "executed": True, "finished": True}
+
+    agent._task_graph_create = failing_run  # type: ignore[method-assign]
+    # Drive the same lifecycle helper directly: final_state maps a failed
+    # summary to NodeState.FAILED and the context is finalized.
+    from one.core.agent_session import _task_graph_node_state
+
+    outcome = await agent._run_operation(
+        lambda: asyncio.sleep(0, result={"ok": False}), final_state=_task_graph_node_state,
+    )
+    assert outcome["ok"] is False
+    assert agent._last_run_context is not None
+    assert agent._last_run_context.node(agent._last_run_context.root_id).state is NodeState.FAILED
+
+    # Real executor is cleared from the session after _run_task_graph returns.
+    from one.core.session_manager import SessionManager
+    agent.session_manager = SessionManager.create(str(tmp_path / "s2"), str(tmp_path / "s2" / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+
+    class _FakeExecutor:
+        graph = None
+
+        async def run_graph(self, graph: Any) -> dict[str, Any]:
+            return {"finished": True, "statusCounts": {"completed": 1}, "states": {},
+                    "tasks": [], "dependencies": [], "attempts": []}
+
+    import one.core.task_graph_executor as executor_module
+
+    original = executor_module.TaskGraphExecutor
+    executor_module.TaskGraphExecutor = lambda *a, **k: _FakeExecutor()  # type: ignore[assignment]
+    try:
+        from one.core.task_graph import build_graph
+
+        summary = await agent._run_task_graph(build_graph("s", [{"id": "a", "title": "A"}]))
+    finally:
+        executor_module.TaskGraphExecutor = original
+    assert summary["ok"] is True
+    assert agent._task_graph_executor is None

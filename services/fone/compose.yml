@@ -13,7 +13,7 @@ services:
       context: ../..
       dockerfile: services/fone/Dockerfile
       args:
-        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.179}
+        ONE_AGENT_VERSION: ${ONE_AGENT_VERSION:-0.1.180}
     image: fone:${FONE_IMAGE_TAG:-local}
     container_name: ${FONE_CONTAINER_NAME:-fone}
     # .env is optional: defaults come from config.json and the image.
@@ -28,7 +28,7 @@ services:
       FONE_PORT: "8080"
       # Startup version gate (T042): the worker refuses to start when the `one`
       # binary reports a different version. Empty disables the gate.
-      FONE_ONE_VERSION: ${ONE_AGENT_VERSION:-0.1.179}
+      FONE_ONE_VERSION: ${ONE_AGENT_VERSION:-0.1.180}
     ports:
       - "${FONE_PUBLISH_ADDR:-127.0.0.1}:${FONE_PUBLISH_PORT:-8080}:8080"
     volumes:

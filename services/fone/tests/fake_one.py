@@ -81,6 +81,20 @@ FAKE_ADVERTISED_COMMANDS = (
     "follow_up",
     "abort",
     "get_protocol_info",
+    # Opcjonalne komendy grafowe (T021/T022) — fake odpowiada na nie, gdy są
+    # zadeklarowane w capabilities; testy starszego ONE podają własną listę.
+    "get_task_graph",
+    "get_task_graph_page",
+    "cancel_task",
+    "run_tree_page",
+    "run_history_page",
+    # Opcjonalne komendy polityki/mediacji/approval (sekcja 19, T036-T037).
+    "get_subagent_policy",
+    "set_subagent_policy",
+    "get_pending_parent_inputs",
+    "answer_parent_input",
+    "get_pending_approvals",
+    "approval_resolve",
 )
 
 RESULT_TEXTS = {
@@ -573,6 +587,99 @@ def main() -> None:
                     ensure_ascii=False,
                 )
             )
+
+        elif cmd_type == "get_task_graph" and "get_task_graph" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "get_task_graph", "success": True,
+                "data": {"available": True, "graphId": cmd.get("graphId") or "graph-1",
+                         "session_id": session_id, "title": "fake", "revision": 1,
+                         "taskCount": 1, "dependencyCount": 0, "statusCounts": {"pending": 1}},
+            }, ensure_ascii=False))
+
+        elif cmd_type == "get_task_graph_page" and "get_task_graph_page" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "get_task_graph_page", "success": True,
+                "data": {"available": True, "graphId": cmd.get("graphId") or "graph-1",
+                         "session_id": session_id, "title": "fake",
+                         "taskCount": 1, "dependencyCount": 0,
+                         "statusCounts": {"pending": 1},
+                         "offset": cmd.get("offset", 0), "limit": cmd.get("limit", 20),
+                         "revision": cmd.get("revision", 1),
+                         "states": {"t1": {"taskId": "t1", "derived": "ready"}},
+                         "totalTasks": 1, "nextOffset": None, "stale": False,
+                         "tasks": [{"taskId": "t1", "title": "Task 1", "status": "pending",
+                                    "derived": "ready", "derivedReason": None, "attempts": []}],
+                         "dependencies": []},
+            }, ensure_ascii=False))
+
+        elif cmd_type == "cancel_task" and "cancel_task" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "cancel_task", "success": True,
+                "data": {"accepted": True, "graphId": cmd.get("graphId"),
+                         "taskId": cmd.get("taskId")},
+            }, ensure_ascii=False))
+
+        elif cmd_type == "get_subagent_policy" and "get_subagent_policy" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "get_subagent_policy",
+                             "success": True, "data": {
+                                 "enabled": True, "effectiveEnabled": True,
+                                 "processCapabilityEnabled": True, "settingsEnabled": True,
+                                 "runEnabled": True, "hardDisabled": False,
+                                 "pausedReason": None, "dispatchPaused": None,
+                                 "source": "enabled"}}, ensure_ascii=False))
+        elif cmd_type == "set_subagent_policy" and "set_subagent_policy" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "set_subagent_policy",
+                             "success": True, "data": {
+                                 "enabled": bool(cmd.get("enabled")),
+                                 "effectiveEnabled": bool(cmd.get("enabled")),
+                                 "processCapabilityEnabled": True, "settingsEnabled": True,
+                                 "runEnabled": True, "hardDisabled": False,
+                                 "pausedReason": None if cmd.get("enabled") else "subagents_disabled",
+                                 "dispatchPaused": None if cmd.get("enabled") else "subagents_disabled",
+                                 "source": "enabled" if cmd.get("enabled") else "settings"}},
+                            ensure_ascii=False))
+        elif cmd_type == "get_pending_parent_inputs" and "get_pending_parent_inputs" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "get_pending_parent_inputs",
+                             "success": True, "data": {"requests": [
+                                 {"requestId": "req-1", "taskId": "t1", "attemptId": "a1",
+                                  "graphId": "g1", "question": "Which?",
+                                  "status": "pending", "blocking": True}
+                             ]}}, ensure_ascii=False))
+        elif cmd_type == "answer_parent_input" and "answer_parent_input" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "answer_parent_input",
+                             "success": True, "data": {
+                                 "accepted": True, "idempotent": False,
+                                 "requestId": cmd.get("requestId"),
+                                 "status": "cancelled" if cmd.get("cancelled") else "resolved",
+                                 "resolution": "cancelled" if cmd.get("cancelled") else cmd.get("resolution", "answered"),
+                                 "answeredBy": "human"}}, ensure_ascii=False))
+        elif cmd_type == "get_pending_approvals" and "get_pending_approvals" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "get_pending_approvals",
+                             "success": True, "data": {"approvals": []}}, ensure_ascii=False))
+        elif cmd_type == "approval_resolve" and "approval_resolve" in advertised_capabilities:
+            emit(json.dumps({"id": cmd_id, "type": "response", "command": "approval_resolve",
+                             "success": True, "data": {"accepted": True}}, ensure_ascii=False))
+
+        elif cmd_type == "run_history_page" and "run_history_page" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "run_history_page", "success": True,
+                "data": {"available": True, "runId": cmd.get("runId"), "historical": True,
+                         "offset": cmd.get("offset", 0), "limit": cmd.get("limit", 100),
+                         "totalNodes": 1, "nextOffset": None,
+                         "nodes": [{"nodeId": "n1", "parentNodeId": None,
+                                    "sessionId": session_id, "depth": 0,
+                                    "state": "completed", "reason": None}]},
+            }, ensure_ascii=False))
+
+        elif cmd_type == "run_tree_page" and "run_tree_page" in advertised_capabilities:
+            emit(json.dumps({
+                "id": cmd_id, "type": "response", "command": "run_tree_page", "success": True,
+                "data": {"available": True, "runId": "fake-run", "offset": cmd.get("offset", 0),
+                         "limit": cmd.get("limit", 100), "totalNodes": 1, "nextOffset": None,
+                         "nodes": [{"nodeId": "root", "parentNodeId": None,
+                                    "sessionId": session_id, "depth": 0,
+                                    "state": "running", "reason": None}]},
+            }, ensure_ascii=False))
 
         elif cmd_type == "get_protocol_info" and not args.no_protocol_info:
             # Handshake protokołu (T043). `--no-protocol-info` symuluje build

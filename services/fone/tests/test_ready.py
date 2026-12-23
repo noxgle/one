@@ -137,7 +137,7 @@ def test_sqlite_store_ping_roundtrip(tmp_path: Path) -> None:
     store = SQLiteStore(tmp_path)
     store.migrate()
     store.ping()
-    assert store.schema_version() == 3
+    assert store.schema_version() == 4
 
 
 def test_model_health_tracks_last_outcome(tmp_path: Path) -> None:

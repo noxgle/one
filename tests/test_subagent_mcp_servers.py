@@ -68,7 +68,7 @@ async def test_actual_child_visibility_and_shared_callback(tmp_path, monkeypatch
         provider = _NativeToolProvider()
         child.providers = {"openai": provider}
         await child._invoke_provider([{"role": "user", "content": "inspect"}])
-        assert set(provider.tool_names[0]) == {"finish", "spawn_subagent"} | allowed
+        assert set(provider.tool_names[0]) == {"finish", "spawn_subagent", "request_parent_input"} | allowed
         completed.append(child)
 
     monkeypatch.setattr(AgentSession, "prompt", prompt)
@@ -244,6 +244,7 @@ async def test_persistent_implicit_child_manual_resume_and_fork(tmp_path, monkey
     assert saved["presetStatePresent"]
     assert saved["presetState"]["mcp_servers"] == servers
     expected = {"finish", "spawn_subagent"} | ({"alpha_tool"} if servers else set())
+    expected_visible = expected | {"request_parent_input"}
 
     class Loader:
         async def reload(self):
@@ -270,6 +271,7 @@ async def test_persistent_implicit_child_manual_resume_and_fork(tmp_path, monkey
         assert session._mcp_server_ceiling == frozenset(servers)
         session.sync_mcp_tools()
         assert set(session.active_tools) == expected
+        assert set(session.model_visible_tools) == expected_visible
         assert "normal role" in session._build_runtime_system_prompt()
         with pytest.raises(RuntimeError, match="disabled"):
             await session._execute_tool_by_name("beta_tool", {})
@@ -279,7 +281,7 @@ async def test_persistent_implicit_child_manual_resume_and_fork(tmp_path, monkey
         provider = _NativeToolProvider()
         session.providers = {"openai": provider}
         await session._invoke_provider([{"role": "user", "content": "inspect"}])
-        assert set(provider.tool_names[0]) == expected
+        assert set(provider.tool_names[0]) == expected_visible
         assert manager.callback == session.sync_mcp_tools
 
     try:

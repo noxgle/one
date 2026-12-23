@@ -1,0 +1,95 @@
+---
+title: "Task DAG orchestration"
+---
+
+A Task DAG is a durable plan of logical tasks with explicit task-to-task
+dependencies, stored beside a session as `<session>.jsonl.tasks` (private
+SQLite sidecar). It sits beside `RunContext`, not inside it: `RunContext` still
+owns actual executions, the parent–child execution tree, budgets, deadlines and
+subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
+`session_id`); a logical task dependency never becomes a parent–child edge.
+
+## Model and invariants
+
+- The graph is acyclic, `task_id` values are unique, and the validator rejects
+  self-edges, duplicate edges, unknown references, cycles and size limits
+  (`MAX_TASKS`, `MAX_DEPENDENCIES`, per-task attempts/artifacts).
+- Persisted task statuses are `pending`, `running`, `completed`, `failed`,
+  `cancelled` and `interrupted`. `ready`, `blocked` and `blocked_by_failure`
+  are derived views, never stored.
+- Running and completed tasks are immutable during replan; their dependency
+  edges and recorded attempts cannot be rewritten. A legal replan increments
+  `revision` atomically and rejects partial writes.
+- `TaskResult` (bounded, redacted summary/error, `ArtifactRef` list,
+  `session_id`, `external_state`) is the only result contract crossing the task
+  boundary. Full histories, prompts and raw tool payloads are not stored in
+  graph tables.
+- IDs are distinct: `job_id` (FONE), `run_id` and `run_node_id` (`RunContext`),
+  `graph_id` (DAG), `task_id` (logical node), `attempt_id` (one try, the
+  idempotency key for completion events) and `session_id` (`AgentSession`).
+
+## Execution
+
+`GraphScheduler` is deterministic code (no model calls): ready tasks are
+ordered by priority, creation order and `task_id`, subject to available
+subagent capacity (`subagents.maxConcurrent` and
+`runBudget.maxActiveSubagents`), deadline and budget. `TaskDispatcher` reuses
+the existing subagent lifecycle (presets, models, tools, MCP policies, depth
+and concurrency limits, watchdogs and cleanup) through the same shared
+construction as `spawn_subagent`. `TaskGraphExecutor` reacts to each completed
+attempt immediately, so a fast branch does not wait for an unrelated slow one.
+
+Failure blocks only dependent tasks (`blocked_by_failure`); independent
+branches continue. Retry is explicit and limited by `maxAttempts`: each retry
+gets a new `attempt_id` and preserves the previous trace. Unknown external
+state (for example a timeout) is never treated as success and never retried
+automatically. After a restart, leftover `running` attempts become
+`interrupted` with `external_state=unknown`.
+
+Events `task_ready`, `task_started`, `task_progress`, `task_completed`,
+`task_failed`, `task_blocked` and `task_interrupted` are additive and carry
+`graphId`, `revision`, `taskId`, `attemptId` and bounded summaries. `agent_start`
+and `agent_end` now also include `runId` so FONE can map `job_id` to
+`one_run_id` explicitly rather than inferring it from `session_id`.
+
+## Agent tools and RPC
+
+Only the top-level Main Agent may create or replan a graph. The tools are
+`task_graph_create` (validated plan, optionally executed), `task_graph_status`
+(read-only) and `task_graph_replan` (controlled changes to pending parts).
+Subagents do not see the mutation tools and execution checks reject them too.
+
+RPC commands added in ONE:
+
+| Command | Purpose |
+|---|---|
+| `run_history_page` | bounded page of a specific persisted historical `runId` |
+| `get_task_graph` | graph metadata (`revision`, counts, derived states, diagnostics) |
+| `get_task_graph_page` | bounded task/attempt/dependency page; `revision` detects stale pages |
+| `cancel_task` | cancel a logical task/active attempt through the existing lifecycle |
+
+The TUI `/graph [graphId]` view is a separate modal from the run tree: it shows
+task status/derived state, preset/model, attempt number, incoming/outgoing
+dependency counts and result/error summaries, and labels task→task edges as
+distinct from the run tree's parent→child hierarchy. It consumes only detached
+DTO snapshots and pins `revision` across pages. Its summary also reports
+`waiting for parent input: N` when an attempt is in
+`waiting_for_parent_input`, and `dispatch paused: …` while subagent admission
+is OFF. Policy changes, dispatch pauses/resumes, and parent-input mediation
+events appear in the transcript as `[Policy]`, `[Graph]` and `[Mediation]`
+lines; `/parent-inputs` lists pending requests without creating a separate
+conversation channel per child.
+
+## FONE
+
+FONE does not store or compute its own DAG. It exposes the existing graph via
+REST (`GET /v1/jobs/{job_id}/execution-tree`, `GET /v1/runs/{run_id}/execution-tree`,
+`GET /v1/jobs/{job_id}/task-graph`, `GET /v1/runs/{run_id}/task-graph`,
+`POST /v1/runs/{run_id}/tasks/{task_id}/cancel`) and delegates to ONE RPC.
+Historical reads use `run_history_page`, not `run_tree_page`. Graph commands are
+optional capabilities in the handshake: an older ONE still starts and serves
+standard endpoints, while graph endpoints return a controlled
+`feature_unavailable` (HTTP 503). FONE SQLite stores only nullable
+`jobs.one_run_id`/`jobs.graph_id` references and existing `job_events`; live
+updates use the pushed `task_*` events during an active prompt rather than
+polling through the busy worker lock.

@@ -28,6 +28,19 @@ These are two separate settings, not one cooperation switch:
 - `tools.approval` gates the tools in `tools.approvalTools` behind Approve/Reject.
 - `agent.autonomous` decides whether the model may ask questions with `ask_user`.
 
+Subagent admission is a third independent axis: `subagents.enabled`
+(`SubagentPolicy`) controls whether new children may start. `--no-subagents`
+is a hard ceiling for the process; a run-scoped toggle or model decision cannot
+raise it. Subagents are forced autonomous at runtime and cannot call
+`ask_user` directly; they use the internal `request_parent_input` channel to
+their parent chain, and only the Main Agent can escalate to the human through
+`ask_user` when its own autonomy allows it. `tools.approval` stays inherited
+and independent of both autonomy and parent-input mediation. Turning subagent
+admission OFF leaves running children alive, pauses DAG dispatch and keeps
+ready tasks pending without failing or retrying them. Approval requests carry
+their source session/task/attempt identifiers. See
+[Cooperation and safety](../handbook/cooperation-and-safety.md).
+
 The defaults are `tools.approval: false` and `agent.autonomous: true`. Old
 configurations are interpreted on read: when `agent.autonomous` is absent and
 `tools.approval` is true, autonomy is treated as false to preserve the historical

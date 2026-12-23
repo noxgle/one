@@ -497,6 +497,27 @@ RULES: tuple[Rule, ...] = (
         ),
     ),
     Rule(
+        # Task DAG, central SubagentPolicy and parent-input mediation.
+        "task-graph",
+        (
+            "one/core/task_graph*.py",
+            "one/core/task_dispatcher.py",
+            "one/core/subagent_policy.py",
+            "one/core/parent_input.py",
+            "one/tools/task_graph_*.py",
+            "one/tools/request_parent_input.py",
+        ),
+        (
+            "tests/test_task_graph*.py",
+            "tests/test_subagent_policy.py",
+            "tests/test_parent_input.py",
+            "tests/test_subagents.py",
+            "tests/test_subagent_presets.py",
+            "tests/test_approval.py",
+            "tests/test_event_snapshots.py",
+        ),
+    ),
+    Rule(
         "local-provider-setup",
         ("one/core/local_provider_setup.py",),
         (

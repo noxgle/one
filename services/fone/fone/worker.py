@@ -22,6 +22,10 @@ from typing import Any
 from fone.metrics import worker_restarts_total
 from fone.models import RpcCommand
 from fone.protocol_handshake import (
+    FONE_OPTIONAL_APPROVAL_COMMANDS,
+    FONE_OPTIONAL_GRAPH_COMMANDS,
+    FONE_OPTIONAL_POLICY_COMMANDS,
+    last_protocol_handshake,
     record_protocol_handshake,
     record_protocol_handshake_disabled,
 )
@@ -119,6 +123,14 @@ class WorkerDeadError(Exception):
             value = getter()
             return value if isinstance(value, str) else None
         return None
+
+
+class GraphFeatureUnavailable(Exception):
+    """Starszy build ONE nie deklaruje opcjonalnej komendy grafowej."""
+
+    def __init__(self, command: str) -> None:
+        self.command = command
+        super().__init__(f"feature_unavailable: ONE does not advertise {command}")
 
 
 class WorkerNotRunningError(Exception):
@@ -608,6 +620,130 @@ class SessionWorker:
             result = await self._bridge.send_command(command)
             self._touch()
             return result
+
+    # ── Task DAG / execution tree (opcjonalne capabilities, T021) ───────
+
+    def supports_command(self, command: str) -> bool:
+        """Czy ostatni handshake zgłosił opcjonalną komendę (graf lub polityka)."""
+        verdict = last_protocol_handshake()
+        if verdict.state == "disabled":
+            # Handshake wyłączony: nie znamy capabilities, więc pozwalamy ONE
+            # jawnie odpowiedzieć (albo odrzucić komendę) zamiast blokować.
+            return True
+        optional = (FONE_OPTIONAL_GRAPH_COMMANDS | FONE_OPTIONAL_POLICY_COMMANDS
+                    | FONE_OPTIONAL_APPROVAL_COMMANDS)
+        if command not in optional:
+            return False
+        return command in verdict.advertised_commands
+
+    def supports_graph_command(self, command: str) -> bool:
+        """Czy ostatni handshake zgłosił opcjonalną komendę grafową."""
+        verdict = last_protocol_handshake()
+        if verdict.state == "disabled":
+            return True
+        if command not in FONE_OPTIONAL_GRAPH_COMMANDS:
+            return False
+        return command in verdict.advertised_commands
+
+    async def _graph_command(self, command: str, *, bypass_lock: bool = False,
+                             **fields: Any) -> dict[str, Any]:
+        """Wyślij komendę grafową; jawny błąd bez capability.
+
+        ``feature_unavailable`` jest kontrolowanym wyjątkiem domenowym, nie
+        cichym fallbackiem. Nie wykonuje RPC, gdy starszy ONE nie zgłosił
+        komendy w capabilities.
+
+        Domyślnie komenda przechodzi przez worker lock (spójna kolejność z
+        promptem, np. snapshoty po zakończeniu joba). ``bypass_lock=True``
+        (używane przez ``cancel_task``) wysyła ją bezpośrednio przez bridge,
+        gdy trwa aktywny prompt — inaczej anulowanie taska czekałoby na koniec
+        tury, którą ma przerwać.
+        """
+        if not self.supports_command(command):
+            raise GraphFeatureUnavailable(command)
+        cmd = RpcCommand(
+            id=f"{self._session_id}:{command}:{uuid.uuid4().hex[:8]}",
+            type=command,
+            **fields,
+        )
+        if (bypass_lock and self._state == WorkerState.BUSY
+                and self._bridge is not None and self._bridge._running):
+            try:
+                result = await self._bridge.send_command(cmd)
+            except RuntimeError as exc:
+                raise WorkerNotRunningError(self._session_id) from exc
+            self._touch()
+        else:
+            result = await self.send_command(cmd)
+        if not result.get("success"):
+            raise ControlCommandError(command, result.get("error"))
+        data = result.get("data")
+        return data if isinstance(data, dict) else {"available": False}
+
+    async def get_task_graph(self, graph_id: str | None = None) -> dict[str, Any]:
+        fields: dict[str, Any] = {}
+        if graph_id:
+            fields["graphId"] = graph_id
+        return await self._graph_command("get_task_graph", **fields)
+
+    async def get_task_graph_page(self, graph_id: str | None = None, offset: int = 0,
+                                  limit: int = 20, revision: int | None = None) -> dict[str, Any]:
+        fields: dict[str, Any] = {"offset": offset, "limit": limit}
+        if graph_id:
+            fields["graphId"] = graph_id
+        if revision is not None:
+            fields["revision"] = revision
+        return await self._graph_command("get_task_graph_page", **fields)
+
+    async def cancel_task(self, graph_id: str, task_id: str) -> dict[str, Any]:
+        return await self._graph_command(
+            "cancel_task", bypass_lock=True, graphId=graph_id, taskId=task_id
+        )
+
+    async def run_history_page(self, run_id: str, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        return await self._graph_command("run_history_page", runId=run_id, offset=offset, limit=limit)
+
+    async def run_tree_page(self, offset: int = 0, limit: int = 100) -> dict[str, Any]:
+        return await self._graph_command("run_tree_page", offset=offset, limit=limit)
+
+    async def get_subagent_policy(self) -> dict[str, Any]:
+        # Read-only and needed while a prompt runs: bypass the worker lock,
+        # like approval state and policy updates.
+        return await self._graph_command("get_subagent_policy", bypass_lock=True)
+
+    async def set_subagent_policy(self, enabled: bool, *, scope: str = "global") -> dict[str, Any]:
+        fields: dict[str, Any] = {"enabled": bool(enabled)}
+        if scope != "global":
+            fields["scope"] = scope
+        return await self._graph_command("set_subagent_policy", bypass_lock=True, **fields)
+
+    async def get_pending_parent_inputs(self) -> dict[str, Any]:
+        return await self._graph_command("get_pending_parent_inputs", bypass_lock=True)
+
+    async def answer_parent_input(self, request_id: str, answer: str = "", *,
+                                  cancelled: bool = False,
+                                  resolution: str = "answered") -> dict[str, Any]:
+        fields: dict[str, Any] = {"requestId": request_id}
+        if answer:
+            fields["answer"] = answer
+        if cancelled:
+            fields["cancelled"] = True
+        if resolution != "answered":
+            fields["resolution"] = resolution
+        # Like cancel_task, answering must reach ONE during an active prompt.
+        return await self._graph_command(
+            "answer_parent_input", bypass_lock=True, **fields
+        )
+
+    async def get_pending_approvals(self) -> dict[str, Any]:
+        return await self._graph_command("get_pending_approvals", bypass_lock=True)
+
+    async def resolve_approval(self, approval_id: str, approved: bool,
+                               reason: str, epoch: int) -> dict[str, Any]:
+        return await self._graph_command(
+            "approval_resolve", bypass_lock=True,
+            approvalId=approval_id, approved=bool(approved), reason=reason, epoch=epoch,
+        )
 
     async def get_state(self) -> dict[str, Any]:
         """Zwróć stan workera jako słownik."""

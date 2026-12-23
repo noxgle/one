@@ -391,6 +391,34 @@ class SessionManager:
         if self._persist and self._session_file and not Path(self._session_file).exists():
             self._rewrite()
 
+    @property
+    def task_graph_path(self) -> Path | None:
+        """Private SQLite sidecar behind the Task DAG; absent for memory sessions."""
+        if not self._persist or not self._session_file:
+            return None
+        return Path(self._session_file + ".tasks")
+
+    def task_graph_store(self, *, create: bool = True) -> Any:
+        """Return the durable TaskGraphStore for this persistent session.
+
+        ``create=False`` returns ``None`` when the sidecar has never been used,
+        so read paths do not create an empty database file in the session area.
+        """
+        path = self.task_graph_path
+        if path is None:
+            return None
+        if not create and not path.exists():
+            return None
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise ValueError("Invalid task graph sidecar")
+        if create:
+            # The sidecar belongs to a persisted session; make sure the JSONL
+            # header exists before creating the database beside it.
+            self.ensure_run_session()
+        from one.core.task_graph_store import TaskGraphStore
+
+        return TaskGraphStore(path)
+
     def create_checkpoint_manager(self):
         from one.core.checkpoints import CheckpointManager
 
@@ -805,6 +833,21 @@ class SessionManager:
                 "message": message,
             }
         )
+
+    def append_parent_input(self, record: dict[str, Any]) -> str:
+        """Persist one parent-input mediation request/resolution record."""
+        payload = dict(record)
+        payload.pop("type", None)
+        payload.pop("id", None)
+        payload.pop("parentId", None)
+        payload.pop("timestamp", None)
+        return self._append({
+            "type": "parent_input",
+            "id": _id(),
+            "parentId": self._leaf_id,
+            "timestamp": _now_iso(),
+            "record": payload,
+        })
 
     def append_preset_state(self, state: dict[str, Any]) -> str:
         """Append a versioned effective preset snapshot to this branch."""
@@ -1923,6 +1966,7 @@ class SessionManager:
         preset_state = None
         preset_state_present = False
         progress_state: dict[str, Any] | None = None
+        parent_inputs: dict[str, dict[str, Any]] = {}
 
         for e in path:
             t = e.get("type")
@@ -1953,6 +1997,10 @@ class SessionManager:
                 # boundary) reads back as no state.  A fork may keep the state
                 # only when the fork point belongs to the same task (§6).
                 progress_state = None if e.get("cleared") else e
+            elif t == "parent_input":
+                record = e.get("record")
+                if isinstance(record, dict) and isinstance(record.get("requestId"), str):
+                    parent_inputs[record["requestId"]] = dict(record)
 
         def append_entry(ent: dict[str, Any]) -> None:
             t = ent.get("type")
@@ -2026,6 +2074,7 @@ class SessionManager:
             "presetState": preset_state,
             "presetStatePresent": preset_state_present,
             "progressState": progress_state,
+            "parentInputs": parent_inputs,
         }
 
     def create_branched_session(self, leaf_id: str) -> str | None:
@@ -2247,6 +2296,13 @@ class SessionManager:
             if not evidence.is_file() or evidence.parent != directory:
                 raise ValueError("Invalid session evidence sidecar")
             evidence.unlink()
+        tasks = candidate.with_suffix(candidate.suffix + ".tasks")
+        for suffix in ("", "-wal", "-shm", "-journal"):
+            item = Path(str(tasks) + suffix)
+            if item.is_symlink():
+                raise ValueError("Invalid task graph sidecar")
+            if item.exists() and (not item.is_file() or item.parent != directory or item.stat().st_uid != os.getuid()):
+                raise ValueError("Invalid task graph sidecar")
         evidence_dir = candidate.with_suffix(candidate.suffix + ".evidence.d")
         if evidence_dir.exists():
             info = evidence_dir.stat()
@@ -2264,6 +2320,9 @@ class SessionManager:
                 raise ValueError("Invalid session transcript sidecar")
         history.unlink(missing_ok=True)
         runs.unlink(missing_ok=True)
+        tasks.unlink(missing_ok=True)
+        for suffix in ("-wal", "-shm", "-journal"):
+            Path(str(tasks) + suffix).unlink(missing_ok=True)
         candidate.with_suffix(candidate.suffix + ".snapshot").unlink(missing_ok=True)
         for suffix in ("", "-wal", "-shm"):
             Path(str(transcript) + suffix).unlink(missing_ok=True)

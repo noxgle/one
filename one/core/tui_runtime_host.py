@@ -14,6 +14,7 @@ import asyncio
 import inspect
 import json
 import os
+import time
 from collections import OrderedDict, deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -739,6 +740,8 @@ class TuiRuntimeHost:
                 "agent_end", "turn_end", "error", "compaction_end", "compaction_failed", "temperature_change",
                 "cooperation_changed", "tool_approval_changed", "agent_autonomy_changed",
                 "provider_request_end", "tool_call_end",
+                "parent_input_requested", "parent_input_resolved", "parent_input_cancelled",
+                "subagent_policy_changed", "task_dispatch_paused", "task_dispatch_resumed",
             }:
                 self._schedule_sidebar_refresh(epoch)
             elif stamped.get("type") == "model_change":
@@ -928,6 +931,52 @@ class TuiRuntimeHost:
                 return {"epoch": self._epoch, "accepted": False}
             context.cancel_tasks_subtree(node_id, "user_cancelled")
             return {"epoch": self._epoch, "accepted": True}
+        if command == "pending_parent_inputs" and set(payload) == {"epoch"}:
+            if type(payload["epoch"]) is not int or payload["epoch"] != self._epoch:
+                raise ValueError("Session changed")
+            getter = getattr(self._session(), "get_pending_parent_inputs", None)
+            requests = getter() if callable(getter) else []
+            # Detached, bounded display DTO: no live session/runtime objects.
+            bounded = []
+            for item in (requests if isinstance(requests, list) else [])[:32]:
+                if not isinstance(item, dict):
+                    continue
+                entry: dict[str, Any] = {}
+                for key in (
+                    "requestId", "taskId", "attemptId", "graphId", "question", "reason",
+                    "blocking", "recommendation", "alternatives", "sourceSessionId",
+                    "sourceRunNodeId", "parentSessionId", "status", "answer",
+                    "cancelled", "resolution", "escalated",
+                ):
+                    value = item.get(key)
+                    if key in {"alternatives", "escalated"}:
+                        if isinstance(value, list):
+                            entry[key] = [str(v)[:500] for v in value[:16] if isinstance(v, str)]
+                    elif value is None or isinstance(value, (str, bool, int, float)):
+                        entry[key] = value
+                bounded.append(entry)
+            return self._json({"epoch": self._epoch, "available": True, "requests": bounded})
+
+        if command == "task_graph_snapshot" and set(payload) == {"epoch", "graph_id", "offset", "limit", "revision"}:
+            if type(payload["epoch"]) is not int or payload["epoch"] != self._epoch:
+                raise ValueError("Session changed")
+            from one.core.task_graph_service import MAX_GRAPH_PAGE_SIZE, graph_page
+
+            limit = payload["limit"]
+            if type(limit) is not int or limit < 1:
+                raise ValueError("invalid task graph page limit")
+            limit = min(limit, MAX_GRAPH_PAGE_SIZE)
+            page = graph_page(self._session(), payload["graph_id"], payload["offset"], limit,
+                              revision=payload["revision"])
+            while True:
+                try:
+                    return self._json({"epoch": self._epoch, **page})
+                except RuntimeError:
+                    if limit == 1:
+                        raise
+                    limit = max(1, limit // 2)
+                    page = graph_page(self._session(), payload["graph_id"], payload["offset"], limit,
+                                      revision=payload["revision"])
         if command == "agents_page" and set(payload) == {"offset", "epoch"}:
             if payload["epoch"] != self._epoch:
                 raise ValueError("Session changed")
@@ -1046,6 +1095,65 @@ class TuiRuntimeHost:
             "health": cache.get("health", {}),
         }
 
+    @staticmethod
+    def _subagent_policy_snapshot(session: Any) -> dict[str, Any]:
+        snapshot = getattr(session, "subagent_policy_snapshot", None)
+        if callable(snapshot):
+            try:
+                value = snapshot()
+                if isinstance(value, dict):
+                    return value
+            except Exception:
+                pass
+        hard = bool(getattr(session, "subagents_hard_disabled", False))
+        settings_enabled = bool(getattr(getattr(session, "settings_manager", None),
+                                        "get_subagents_enabled", lambda: True)())
+        enabled = not hard and settings_enabled
+        source = "process_capability" if hard else ("settings" if not settings_enabled else "enabled")
+        return {
+            "enabled": enabled, "effectiveEnabled": enabled,
+            "processCapabilityEnabled": not hard,
+            "settingsEnabled": settings_enabled, "runEnabled": True,
+            "hardDisabled": hard,
+            "pausedReason": None if enabled else "subagents_disabled",
+            "dispatchPaused": None if enabled else "subagents_disabled",
+            "source": source,
+        }
+
+    @staticmethod
+    def _pending_parent_inputs_count(session: Any) -> int:
+        getter = getattr(session, "get_pending_parent_inputs", None)
+        if not callable(getter):
+            return 0
+        try:
+            value = getter()
+        except Exception:
+            return 0
+        return len(value) if isinstance(value, list) else 0
+
+    @staticmethod
+    def _pending_parent_inputs_wait_seconds(session: Any) -> float | None:
+        """Age in seconds of the oldest pending parent-input request."""
+        getter = getattr(session, "get_pending_parent_inputs", None)
+        if not callable(getter):
+            return None
+        try:
+            value = getter()
+        except Exception:
+            return None
+        if not isinstance(value, list) or not value:
+            return None
+        oldest: float | None = None
+        for item in value:
+            if not isinstance(item, dict):
+                continue
+            created = item.get("createdAt")
+            if isinstance(created, (int, float)) and not isinstance(created, bool) and created > 0:
+                oldest = created if oldest is None else min(oldest, float(created))
+        if oldest is None:
+            return None
+        return round(max(0.0, time.time() - oldest), 1)
+
     def _sidebar(self) -> dict[str, Any]:
         session = self._session()
         model = session.model
@@ -1095,8 +1203,10 @@ class TuiRuntimeHost:
             "temperatureMode": str(getattr(session, "temperature_mode", "balanced")),
             "retry": str(getattr(session.settings_manager, "get_retry_mode", lambda: "on")()),
             "subagentsHardDisabled": bool(getattr(session, "subagents_hard_disabled", False)),
-            "subagents": not bool(getattr(session, "subagents_hard_disabled", False))
-            and bool(session.settings_manager.get_subagents_enabled()),
+            "subagents": bool(self._subagent_policy_snapshot(session).get("effectiveEnabled", False)),
+            "subagentsPolicy": self._subagent_policy_snapshot(session),
+            "pendingParentInputs": self._pending_parent_inputs_count(session),
+            "pendingParentInputsWaitSeconds": self._pending_parent_inputs_wait_seconds(session),
             "contextPercent": float(usage.get("percent") or 0),
             "contextTotalPercent": usage.get("contextPercent"),
             "contextWindow": int(usage["contextWindow"])
@@ -2036,6 +2146,9 @@ class TuiRuntimeHost:
         }
         if operation == "set_model" and set(payload) == {"provider", "model", "save_default"}:
             pass
+        elif operation == "set_subagents" and set(payload) in ({"enabled"}, {"enabled", "scope"}):
+            if "scope" in payload and payload["scope"] not in {"global", "run"}:
+                raise ValueError("invalid TUI operation payload: set_subagents")
         elif operation not in schemas or set(payload) != schemas[operation]:
             raise ValueError(f"invalid TUI operation payload: {operation}")
         string_fields = {
@@ -2274,9 +2387,25 @@ class TuiRuntimeHost:
             session.settings_manager.set_retry_mode(mode)
             session.set_auto_retry_enabled(mode in ("on", "unlimited"))
         elif operation == "set_subagents":
-            if getattr(session, "subagents_hard_disabled", False):
-                raise ValueError("Subagents are unavailable for this session because it was started with --no-subagents.")
-            session.settings_manager.set_subagents_enabled(bool(payload["enabled"]))
+            enabled = bool(payload["enabled"])
+            scope = payload.get("scope", "global")
+            if scope not in {"global", "run"}:
+                raise ValueError("scope must be 'global' or 'run'")
+            if getattr(session, "subagents_hard_disabled", False) and (scope == "run" or enabled):
+                raise ValueError(
+                    "Subagents are unavailable for this session because it was started with --no-subagents."
+                )
+            if scope == "run":
+                set_run = getattr(session, "set_run_subagents_enabled", None)
+                if not callable(set_run):
+                    raise ValueError("run-scoped subagent policy is unavailable")
+                set_run(enabled)
+            else:
+                session.settings_manager.set_subagents_enabled(enabled)
+            notify = getattr(session, "notify_subagent_policy_changed", None)
+            if callable(notify):
+                notify()
+            self._schedule_sidebar_refresh(self._epoch)
         elif operation == "set_tool_approval":
             enabled = bool(payload["enabled"])
             session.settings_manager.set_tool_approval(enabled)
@@ -2513,12 +2642,17 @@ class TuiRuntimeHost:
         future: asyncio.Future[tuple[bool, str]] = asyncio.get_running_loop().create_future()
         origin = approval_callback_origin.get()
         origin_id = str(getattr(origin, "session_id", "") or "main")
+        source: dict[str, Any] = {}
+        getter = getattr(origin, "approval_source_fields", None)
+        if callable(getter):
+            source = dict(getter())
         pending = {
             "id": str(self._approval_counter),
             "future": future,
             "tool": tool_name,
             "origin": origin_id,
             "displayArgs": SubagentMonitor.display_tool_args(args),
+            "source": source,
         }
         self._approvals.append(pending)
         if self._approval_active is None:
@@ -2531,12 +2665,16 @@ class TuiRuntimeHost:
         ``tool_approval_request`` is the additive protocol event; the legacy
         ``tui_approval_request`` remains for existing TUI consumers.
         """
+        source = pending.get("source") if isinstance(pending.get("source"), dict) else {}
         payload = {
             "approvalId": pending["id"],
             "tool": pending.get("tool", "tool"),
             "origin": pending.get("origin", "main"),
             "displayArgs": pending.get("displayArgs", ""),
             "epoch": self._epoch,
+            **{key: source[key] for key in (
+                "sessionId", "taskId", "attemptId", "graphId", "runNodeId", "subagent",
+            ) if source.get(key) is not None},
         }
         self._session()._emit({"type": "tool_approval_request", **payload})
 
@@ -2545,6 +2683,7 @@ class TuiRuntimeHost:
             return
         self._approval_active = self._approvals.popleft()
         pending = self._approval_active
+        source = pending.get("source") if isinstance(pending.get("source"), dict) else {}
         # The neutral protocol event describes the request the human can answer
         # *now*; queued requests are announced when they become active.  This
         # keeps ``approval_resolve`` correlated with exactly one approvalId.
@@ -2556,6 +2695,9 @@ class TuiRuntimeHost:
                 "tool": pending.get("tool", "tool"),
                 "origin": pending.get("origin", "main"),
                 "displayArgs": pending.get("displayArgs", ""),
+                **{key: source[key] for key in (
+                    "sessionId", "taskId", "attemptId", "graphId", "runNodeId", "subagent",
+                ) if source.get(key) is not None},
             }
         )
 
@@ -2813,6 +2955,8 @@ TUI_COMMANDS = frozenset(
         "agent_link_page",
         "run_tree_page",
         "run_history_page",
+        "task_graph_snapshot",
+        "pending_parent_inputs",
         "cancel_run",
         "cancel_run_subtree",
         "prompt",

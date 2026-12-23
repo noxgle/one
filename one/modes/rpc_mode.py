@@ -10,8 +10,9 @@ from collections import deque
 from typing import Any
 
 from one.config import VERSION
+from one.core.agent_session import approval_callback_origin
 from one.core.provider_login import _redact_credentials, validate_and_fetch
-from one.core.sdk import cancel_run, run_tree_page
+from one.core.sdk import cancel_run, run_history_page, run_tree_page
 
 from .rpc_types import RpcResponse
 
@@ -54,11 +55,13 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "abort",
         "abort_bash",
         "abort_retry",
+        "answer_parent_input",
         "answer_question",
         "approval_resolve",
         "bash",
         "cancel_run",
         "cancel_run_subtree",
+        "cancel_task",
         "clear_extension_ui",
         "compact",
         "cycle_model",
@@ -68,6 +71,7 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "follow_up",
         "fork",
         "get_agent_autonomy",
+        "get_subagent_policy",
         "get_agents_files",
         "get_available_models",
         "get_branch",
@@ -79,6 +83,7 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "get_last_assistant_text",
         "get_messages",
         "get_pending_approvals",
+        "get_pending_parent_inputs",
         "get_pending_questions",
         "get_protocol_info",
         "get_prompts",
@@ -88,6 +93,8 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "get_settings",
         "get_skills",
         "get_state",
+        "get_task_graph",
+        "get_task_graph_page",
         "get_theme",
         "get_themes",
         "get_tool_approval",
@@ -105,8 +112,10 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "reload_resources",
         "request_extension_ui",
         "respond_extension_ui",
+        "run_history_page",
         "run_tree_page",
         "set_agent_autonomy",
+        "set_subagent_policy",
         "set_auto_compaction",
         "set_auto_retry",
         "set_config_value",
@@ -212,7 +221,21 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
             display_args = SubagentMonitor.display_tool_args(args)
         except Exception:
             display_args = ""
-        pending = {"id": approval_id, "tool": tool_name, "future": future, "displayArgs": display_args}
+        # Approval always names its originating session/agent so a parent,
+        # task or child identity is never collapsed into "main".
+        origin = approval_callback_origin.get()
+        origin_id = str(getattr(origin, "session_id", "") or "main")
+        source: dict[str, Any] = {}
+        getter = getattr(origin, "approval_source_fields", None)
+        if callable(getter):
+            try:
+                source = dict(getter())
+            except Exception:
+                source = {}
+        pending = {
+            "id": approval_id, "tool": tool_name, "future": future,
+            "displayArgs": display_args, "origin": origin_id, "source": source,
+        }
         approval_queue.append(pending)
         _publish_next_approval()
         try:
@@ -230,14 +253,18 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
             return
         approval_active = approval_queue.popleft()
         pending = approval_active
+        source = pending.get("source") if isinstance(pending.get("source"), dict) else {}
         output(
             {
                 "type": "tool_approval_request",
                 "approvalId": pending["id"],
                 "tool": pending["tool"],
-                "origin": "main",
+                "origin": pending.get("origin", "main"),
                 "displayArgs": pending.get("displayArgs", ""),
                 "epoch": rpc_epoch,
+                **{key: source[key] for key in (
+                    "sessionId", "taskId", "attemptId", "graphId", "runNodeId", "subagent",
+                ) if source.get(key) is not None},
             }
         )
 
@@ -425,6 +452,77 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 output(success(cid, ctype))
             elif ctype == "run_tree_page":
                 output(success(cid, ctype, run_tree_page(session, cmd.get("offset", 0), cmd.get("limit", 100))))
+            elif ctype == "run_history_page":
+                output(success(cid, ctype, run_history_page(
+                    session, cmd.get("runId"), cmd.get("offset", 0), cmd.get("limit", 100),
+                )))
+            elif ctype == "get_subagent_policy":
+                output(success(cid, ctype, session.subagent_policy_snapshot()))
+            elif ctype == "set_subagent_policy":
+                enabled = cmd.get("enabled")
+                scope = cmd.get("scope", "global")
+                if type(enabled) is not bool:
+                    raise ValueError("enabled must be a boolean")
+                if scope not in {"global", "run"}:
+                    raise ValueError("scope must be 'global' or 'run'")
+                if scope == "global":
+                    if getattr(session, "subagents_hard_disabled", False) and not enabled:
+                        raise ValueError(
+                            "Subagents are unavailable for this session because it was started with --no-subagents."
+                        )
+                    session.settings_manager.set_subagents_enabled(enabled)
+                else:
+                    set_run = getattr(session, "set_run_subagents_enabled", None)
+                    if not callable(set_run):
+                        raise ValueError("run-scoped subagent policy is unavailable")
+                    set_run(enabled)
+                notify = getattr(session, "notify_subagent_policy_changed", None)
+                if callable(notify):
+                    notify()
+                output(success(cid, ctype, session.subagent_policy_snapshot()))
+            elif ctype == "get_pending_parent_inputs":
+                output(success(cid, ctype, {
+                    "requests": session.get_pending_parent_inputs(),
+                }))
+            elif ctype == "answer_parent_input":
+                request_id = cmd.get("requestId")
+                if not isinstance(request_id, str) or not request_id:
+                    raise ValueError("requestId is required")
+                has_answer = isinstance(cmd.get("answer"), str)
+                cancelled = bool(cmd.get("cancelled", False))
+                resolution = cmd.get("resolution", "answered")
+                if not has_answer and not cancelled and resolution != "blocked":
+                    raise ValueError("answer, cancelled or resolution='blocked' is required")
+                if resolution not in {"answered", "recommended", "blocked"}:
+                    raise ValueError("resolution must be answered, recommended or blocked")
+                output(success(cid, ctype, session.answer_parent_input(
+                    request_id,
+                    answer=cmd.get("answer") if has_answer else "",
+                    cancelled=cancelled,
+                    resolution=str(resolution),
+                    source="human",
+                )))
+            elif ctype == "get_task_graph":
+                from one.core.task_graph_service import graph_summary
+
+                output(success(cid, ctype, graph_summary(session, cmd.get("graphId"))))
+            elif ctype == "get_task_graph_page":
+                from one.core.task_graph_service import graph_page
+
+                output(success(cid, ctype, graph_page(
+                    session, cmd.get("graphId"), cmd.get("offset", 0), cmd.get("limit", 20),
+                    revision=cmd.get("revision"),
+                )))
+            elif ctype == "cancel_task":
+                from one.core.task_graph_service import cancel_task as cancel_task_service
+
+                graph_id = cmd.get("graphId")
+                task_id = cmd.get("taskId")
+                if not isinstance(graph_id, str) or not graph_id:
+                    raise ValueError("graphId is required")
+                if not isinstance(task_id, str) or not task_id:
+                    raise ValueError("taskId is required")
+                output(success(cid, ctype, cancel_task_service(session, graph_id, task_id)))
             elif ctype in {"cancel_run", "cancel_run_subtree"}:
                 node_id = cmd.get("nodeId")
                 if ctype == "cancel_run_subtree" and (not isinstance(node_id, str) or not node_id):
@@ -476,6 +574,9 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                             "pendingMessageCount": session.pending_message_count,
                             "pendingQueues": session.get_pending_queues(),
                             "activeTools": session.active_tools,
+                            "subagentPolicy": session.subagent_policy_snapshot(),
+                            "pendingParentInputs": len(session.get_pending_parent_inputs())
+                                if hasattr(session, "get_pending_parent_inputs") else 0,
                             "autoRetryEnabled": session.auto_retry_enabled,
                             "lastSubagentTimeout": session.inspect_subagent_timeout(),
                             "run": run_tree_page(session, limit=1),
@@ -771,12 +872,19 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                         ctype,
                         {
                             "approvals": (
-                                [{
+                                [{**{
                                     "approvalId": str(active.get("id", "")),
                                     "tool": str(active.get("tool", "")),
-                                    "origin": "main",
+                                    "origin": str(active.get("origin", "main")),
                                     "epoch": rpc_epoch,
-                                }]
+                                }, **{
+                                    key: value for key, value in (
+                                        active.get("source") if isinstance(active.get("source"), dict)
+                                        else {}
+                                    ).items()
+                                    if key in {"sessionId", "taskId", "attemptId", "graphId",
+                                               "runNodeId", "subagent"} and value is not None
+                                }}]
                                 if isinstance(active, dict)
                                 else []
                             )

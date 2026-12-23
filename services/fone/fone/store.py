@@ -455,8 +455,8 @@ class SQLiteJobStore:
                         id, session_id, status, message, attachments_json,
                         result_text, error_code, error_msg, question,
                         created_at, started_at, finished_at, idempotency_key,
-                        events_count, transcript_truncated
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        events_count, transcript_truncated, one_run_id, graph_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(id) DO UPDATE SET
                         session_id = excluded.session_id,
                         status = excluded.status,
@@ -470,7 +470,9 @@ class SQLiteJobStore:
                         finished_at = excluded.finished_at,
                         idempotency_key = excluded.idempotency_key,
                         events_count = excluded.events_count,
-                        transcript_truncated = excluded.transcript_truncated
+                        transcript_truncated = excluded.transcript_truncated,
+                        one_run_id = COALESCE(jobs.one_run_id, excluded.one_run_id),
+                        graph_id = COALESCE(jobs.graph_id, excluded.graph_id)
                     """,
                     (
                         job.job_id,
@@ -488,6 +490,8 @@ class SQLiteJobStore:
                         job.idempotency_key,
                         events_count,
                         int(truncated),
+                        job.one_run_id,
+                        job.graph_id,
                     ),
                 )
                 conn.execute("COMMIT")
@@ -745,6 +749,8 @@ class SQLiteJobStore:
             events_count=int(row["events_count"]),
             transcript_truncated=bool(row["transcript_truncated"]),
             idempotency_key=row["idempotency_key"],
+            one_run_id=row["one_run_id"] if "one_run_id" in row.keys() else None,
+            graph_id=row["graph_id"] if "graph_id" in row.keys() else None,
             transcript=[],
             transcript_loaded=False,
         )

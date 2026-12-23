@@ -220,6 +220,10 @@ TLS enabled, cookies not forwarded between redirects.
 * `subagents.enabled`, `maxConcurrent`, `maxDepth`, `timeoutSec` (idle alias),
   `idleTimeoutSec` (1800; `0` disables the watchdog), `maxDurationSec` (0 =
   disabled; a positive value stops even an active stream at that limit).
+  `subagents.enabled` is the session setting in the `SubagentPolicy` admission
+  rule (`process_capability_enabled AND settings_enabled AND run_enabled`) shared
+  by `spawn_subagent` and Task DAG dispatch; `--no-subagents` is a hard process
+  ceiling that no setting or run override can raise.
 
 **askUser** — `askUser.timeoutSec` (0).
 

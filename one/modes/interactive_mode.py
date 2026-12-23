@@ -316,6 +316,12 @@ def _choose_question_answer(
     }
 
 
+def _subagents_effective_enabled(session: Any, snapshot: Any) -> bool:
+    if isinstance(snapshot, dict) and "effectiveEnabled" in snapshot:
+        return bool(snapshot["effectiveEnabled"])
+    return bool(session.settings_manager.get_subagents_enabled())
+
+
 class InteractiveMode:
     _THINKING_LEVELS = ["off", "on", "minimal", "low", "medium", "high", "xhigh"]
 
@@ -1217,11 +1223,19 @@ class InteractiveMode:
                 print(f"Updated {key}.")
                 continue
             if line.strip() == "/subagents":
-                if getattr(session, "subagents_hard_disabled", False):
+                snapshot = (session.get_subagent_policy()
+                            if hasattr(session, "get_subagent_policy") else None)
+                if getattr(session, "subagents_hard_disabled", False) or (
+                    isinstance(snapshot, dict) and snapshot.get("hardDisabled")
+                ):
                     print("Subagents: unavailable (--no-subagents for this session).")
                 else:
-                    state = session.settings_manager.get_subagents_enabled()
+                    state = _subagents_effective_enabled(session, snapshot)
                     print(f"Subagents: {'on' if state else 'off'}")
+                    if isinstance(snapshot, dict) and not state:
+                        source = snapshot.get("source") or snapshot.get("disabledBy")
+                        if source:
+                            print(f"Policy source: {sanitize_display_text(str(source))}")
                 print("Usage: /subagents <on|off>")
                 continue
             if line.startswith("/subagents "):
@@ -1229,10 +1243,21 @@ class InteractiveMode:
                 if mode not in {"on", "off"}:
                     print("Usage: /subagents <on|off>")
                     continue
-                if getattr(session, "subagents_hard_disabled", False):
+                snapshot = (session.get_subagent_policy()
+                            if hasattr(session, "get_subagent_policy") else None)
+                if getattr(session, "subagents_hard_disabled", False) or (
+                    isinstance(snapshot, dict) and snapshot.get("hardDisabled")
+                ):
                     print("Subagents are unavailable for this session because it was started with --no-subagents.")
                     continue
-                session.settings_manager.set_subagents_enabled(mode == "on")
+                if hasattr(session, "set_subagent_policy"):
+                    try:
+                        session.set_subagent_policy(mode == "on")
+                    except ValueError as exc:
+                        print(sanitize_display_text(str(exc)))
+                        continue
+                else:
+                    session.settings_manager.set_subagents_enabled(mode == "on")
                 print(f"Subagents set to {mode}.")
                 continue
             # /bash-show remains an undocumented compatibility alias for the

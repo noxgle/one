@@ -10,6 +10,76 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ### Added
 
+- **Subagent policy, autonomy and parent-input mediation (Task DAG Phase 8)** —
+  one central `SubagentPolicy` (`one/core/subagent_policy.py`, owned per
+  session) now guards admission for both the Task DAG scheduler and
+  `spawn_subagent` with the effective rule
+  `process_capability_enabled AND settings_enabled AND run_enabled` (the existing `subagents.enabled` session setting; no separate durable global policy axis). `--no-subagents`
+  is a hard ceiling; the snapshot exposes `source` (`process_capability`,
+  `settings`, `run`, `enabled`) and a typed `subagents_disabled` result replaces
+  the generic spawn error. OFF never cancels running children, fails tasks, or
+  retries because of the toggle: ready DAG tasks stay pending and resume after
+  ON without duplicate attempts (`task_dispatch_paused` /
+  `task_dispatch_resumed`). Children are forced autonomous at runtime and
+  cannot call `ask_user` (direct calls fail with `AskUserUnavailableInSubagent`);
+  their `tools.approval` remains inherited and independent. A new internal
+  `request_parent_input` tool and persisted session records mediate missing
+  context up the parent chain to the Main Agent, with correlated
+  `requestId`/`taskId`/`attemptId`, idempotent answers, additive
+  `parent_input_requested`/`parent_input_resolved`/`parent_input_cancelled`
+  events, optional non-blocking requests, and a waiting DAG attempt state
+  (`WAITING_FOR_PARENT_INPUT` / derived `blocked_waiting_input`) that resumes
+  the same attempt without a new `attempt_id`. Only the Main Agent can use
+  `ask_user`, and only when its own autonomy allows it; otherwise it adopts an
+  explicit safe recommendation or records `blocked`. A parent-input wait is
+  not treated as child idleness. Approval requests keep their origin and carry
+  `sessionId`/`taskId`/`attemptId`/`graphId`/`runNodeId` attribution. New RPC
+  commands `get_subagent_policy`, `set_subagent_policy` (global/run),
+  `get_pending_parent_inputs`, and `answer_parent_input`; RPC and TUI expose
+  policy source, pending parent inputs, and mediation/approval source labels
+  without opening a separate conversation channel per child. FONE adds
+  policy/parent-input/approval REST endpoints backed only by those optional RPC
+  commands (no local policy or queue) with controlled `feature_unavailable`
+  for older ONE builds. The TUI transcript distinguishes context questions
+  (`[Mediation]` with task/attempt/graph/run-node/agent source, reason and
+  recommendation), approvals (`PENDING TOOL APPROVAL` overlay with `Agent:` and
+  `Source:`), and ordinary child results; `/parent-inputs` lists open requests,
+  `[Policy]`/`[Graph]` lines report admission changes and dispatch pauses, the
+  sidebar exposes the age of the oldest pending parent input, and `/graph`
+  reports `waiting for parent input` and `dispatch paused`.
+  See `website/src/content/docs/handbook/cooperation-and-safety.md`.
+
+- **Task DAG orchestration (durable plan with task-to-task dependencies)** — a
+  new additive layer beside `RunContext`: `TaskGraph`/`TaskNode`/`TaskDependency`/
+  `TaskAttempt`/`ArtifactRef`/`TaskResult` models (`one/core/task_graph.py`),
+  a deterministic DAG validator with controlled replan rules
+  (`task_graph_validator.py`), a pure `GraphScheduler`
+  (`task_graph_scheduler.py`), an event-driven `TaskGraphExecutor`
+  (`task_graph_executor.py`) with immediate ready-task dispatch, explicit
+  limited retries (new `attempt_id` per retry; `external_state=unknown` is never
+  auto-retried) and a transactional SQLite sidecar `<session>.jsonl.tasks`
+  (`task_graph_store.py`, schema versions and restart recovery that marks
+  running attempts `interrupted`). `TaskDispatcher` extracts the shared
+  subagent construction from `AgentSession` so `spawn_subagent` and the DAG
+  use one lifecycle and existing `RunContext` limits/policies; a task attempt
+  maps to `run_node_id` + `session_id` without adding task edges to
+  `RunContext`. Additive `task_ready`/`task_started`/`task_progress`/
+  `task_completed`/`task_failed`/`task_blocked`/`task_interrupted` events
+  carry `graphId`, `revision`, `taskId`, `attemptId` and bounded redacted
+  summaries/artifacts only. Main Agent tools `task_graph_create`,
+  `task_graph_status`, `task_graph_replan` (subagents cannot mutate a graph);
+  RPC commands `run_history_page`, `get_task_graph`, `get_task_graph_page`,
+  `cancel_task`; TUI `/graph [graphId]` view separated from the parent-child
+  run tree with revision-aware pagination; additive graph metrics/diagnostics.
+  FONE exposes the existing graph through read-only REST endpoints
+  (`/v1/jobs/{job_id}/execution-tree`, `/v1/runs/{run_id}/execution-tree`,
+  `/v1/jobs/{job_id}/task-graph`, `/v1/runs/{run_id}/task-graph`,
+  `POST /v1/runs/{run_id}/tasks/{task_id}/cancel`), nullable `jobs.one_run_id`/
+  `jobs.graph_id` migration (`004_job_run_refs.sql`) and optional graph
+  capabilities; missing capabilities return controlled `feature_unavailable`.
+  See `website/src/content/docs/library/task-graph.md`. Existing
+  `spawn_subagent`, run tree and session behavior are unchanged.
+
 - **`services/fone` is now part of this repository** as a separate package (HTTP/SSE
   service driving `one --mode rpc` as a child process). Its image installs `one-agent`
   from the same commit instead of PyPI, `ARG ONE_AGENT_VERSION` is a compatibility pin

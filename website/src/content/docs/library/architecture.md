@@ -100,7 +100,7 @@ scroll container.
            │                              │
     ┌──────▼──────┐              ┌────────▼────────┐
     │ one/tools/  │              │ one/providers/  │
-    │  15 tools   │              │  adapters       │
+    │  18 tools   │              │  adapters       │
     └──────┬──────┘              └────────┬────────┘
            │                              │
     ┌──────▼──────────────────────────────▼────────┐
@@ -346,7 +346,8 @@ Images are rejected before any HTTP request if:
 
 **Directory:** `one/tools/`
 
-There are 14 registered tools:
+There are 18 default tools (plus the subagent-internal `request_parent_input`,
+which is never advertised to the Main Agent):
 
 | Tool | Description | Category |
 | --- | --- | --- |
@@ -364,6 +365,10 @@ There are 14 registered tools:
 | `plan` | Store an execution plan | Utility |
 | `ask_user` | Ask the human a question | Interactive |
 | `spawn_subagent` | Delegate subtask to subagent | Concurrent |
+| `request_parent_input` | Subagent-only mediated question to the parent chain | Internal mediation |
+| `task_graph_create` | Create a durable Task DAG (Main Agent only) | Orchestration |
+| `task_graph_status` | Read persisted Task DAG status | Read-only |
+| `task_graph_replan` | Controlled replan of pending DAG parts (Main Agent only) | Orchestration |
 | `apply_patch` | Apply OpenCode patch format | Mutating |
 
 ### 5.1 Tool categories
@@ -514,7 +519,7 @@ The TUI is built on Textual `>=0.74.0` and provides:
 - Streaming response rendering.
 - Tool lifecycle status display.
 - Session history and navigation.
-- Slash commands: `/help`, `/agents`, `/steer`, `/follow`, `/abort`, `/login`, `/mcp`, `/skill`, `/compact`, `/reload`.
+- Slash commands: `/help`, `/agents`, `/graph [graphId]`, `/parent-inputs`, `/subagents [on|off]`, `/steer`, `/follow`, `/abort`, `/login`, `/mcp`, `/skill`, `/compact`, `/reload`.
 - Keyboard shortcuts (Ctrl+P, Ctrl+C, Ctrl+L, Ctrl+Q, Ctrl+Z, Ctrl+R, etc.).
 - Image input via `--image`, paste, or `read_image` tool.
 - Tool-approval prompts (Ctrl+Z) and autonomy (Ctrl+Y) are independent.
@@ -523,8 +528,12 @@ The TUI is built on Textual `>=0.74.0` and provides:
    selected child, subject to the existing details toggle; generated **Inspect
    agent** stream entries open the same view with that child selected. It never
    switches to a child session or controls child execution.
-- Subagent enablement (Ctrl+S or `/subagents on|off`) only controls whether
-  subagent tools are available.
+- Subagent admission (Ctrl+S or `/subagents on|off`) is shared by
+  `spawn_subagent` and the Task DAG scheduler via `SubagentPolicy`;
+  `--no-subagents` is a hard process ceiling. `/graph` opens the detached Task
+  DAG inspector and `/parent-inputs` lists pending mediated questions. Approval
+  and parent-input events keep their source (`task`/`attempt`/`graph`/`run node`/
+  `agent`) in the single transcript surface.
 - Version display in sidebar.
 
 The stream buffer is capped at 500 entries; absolute indexes are rebased after
@@ -547,6 +556,11 @@ Supported commands:
 - `abort` — abort current turn.
 - `answer_question` — answer an `ask_user` question.
 - `get_pending_questions` — list pending questions.
+- `get_pending_parent_inputs` / `answer_parent_input` — parent-input mediation.
+- `get_subagent_policy` / `set_subagent_policy` — admission axis (global or run scope).
+- `get_pending_approvals` / `approval_resolve` — correlated tool approval.
+- `run_tree_page` / `run_history_page` — current or historical execution tree.
+- `get_task_graph` / `get_task_graph_page` / `cancel_task` — durable Task DAG.
 - `invoke_skill` — load and invoke a skill.
 - `get_skills` — list skill metadata.
 - `reload_resources` — reload skills, extensions, prompts.
@@ -610,7 +624,23 @@ Compaction maintains a rolling summary plus recent messages:
 - Default timeout: `subagents.timeoutSec` (1800s / 30 min).
 - On timeout: abort, collect diagnostics, return typed result with session ID.
 - Parent can inspect/resume the subagent session via the session manager.
-- Nested spawning is forbidden (recursion guard).
+- Child depth is bounded by `subagents.maxDepth` (default 3); deeper spawning
+  fails with a typed depth-limit error.
+- Children are forced autonomous at runtime and never call `ask_user` directly;
+  they use `request_parent_input`, mediated up the parent chain to the Main
+  Agent. `tools.approval` remains independent and carries source attribution.
+- `SubagentPolicy` is the single admission guard for both `spawn_subagent` and
+  `GraphScheduler`; an OFF policy leaves running children alive and pauses DAG
+  dispatch.
+
+## 16.1 Task DAG
+
+`one/core/task_graph*.py` plus `one/core/task_dispatcher.py` implement a durable
+plan (`<session>.jsonl.tasks` SQLite sidecar) beside `RunContext`. The
+deterministic `GraphScheduler` selects ready tasks, `TaskDispatcher` executes
+them through the shared subagent lifecycle, and `TaskGraphExecutor` reacts to
+each attempt immediately. Only the Main Agent may create or replan a graph.
+See [Task DAG orchestration](task-graph.md).
 
 ## 17. Testing
 
@@ -649,7 +679,7 @@ Compaction maintains a rolling summary plus recent messages:
 
 ## 18. Versioning
 
-- Single source of truth: `one/config.py:VERSION` (currently `0.1.154`).
+- Single source of truth: `one/config.py:VERSION` (currently `0.1.180`).
 - Drives `pyproject.toml` dynamic version and `one --version` output.
 - Bump before tags; tags must equal the VERSION string.
 - User-visible changes require a version bump, `CHANGELOG.md` Unreleased entry,
