@@ -273,9 +273,17 @@ class GraphScheduler:
             "sessionId": result.session_id or attempt.session_id,
             "summary": result.summary, "errorSummary": result.error_summary,
             "errorType": result.error_type,
-            "artifacts": [item.to_dict() for item in result.artifacts],
+            "artifacts": [
+                {**item.to_dict(),
+                 "taskId": item.task_id or attempt.task_id,
+                 "attemptId": item.attempt_id or attempt.attempt_id}
+                for item in result.artifacts
+            ],
             "externalState": result.external_state if not result.ok else "none",
             "timedOut": result.timed_out,
+            "report": result.report,
+            "reportErrors": list(result.report_errors),
+            "reportVerified": result.report_verified,
         })
         graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item for item in graph.attempts)
         updated = TaskNode.from_dict({

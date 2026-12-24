@@ -131,8 +131,29 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         for task_id, item in states.items() if item["derived"] == "blocked_by_failure"
     ]
     unknown = [task.task_id for task in graph.tasks if task.external_state == "unknown"]
+    # T089: a fan-in report task is verified only when an upstream task in its
+    # dependency closure is a dedicated verify step (task_id contains "verify").
+    incoming: dict[str, list[str]] = {}
+    for dep in graph.dependencies:
+        incoming.setdefault(dep.task_id, []).append(dep.depends_on)
+    unverified_reports: list[str] = []
+    for task in graph.tasks:
+        deps = incoming.get(task.task_id, [])
+        if len(deps) < 2:
+            continue
+        closure: set[str] = set()
+        stack = list(deps)
+        while stack:
+            current = stack.pop()
+            if current in closure:
+                continue
+            closure.add(current)
+            stack.extend(incoming.get(current, []))
+        if not any("verify" in ancestor.lower() for ancestor in closure):
+            unverified_reports.append(task.task_id)
     return {
         **graph_metrics(graph, states=states),
+        "unverifiedReports": unverified_reports,
         "blocked": blocked,
         "unknownExternalStateTasks": unknown,
         "hint": (

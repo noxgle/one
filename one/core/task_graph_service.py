@@ -4,6 +4,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+from datetime import UTC
 from typing import Any
 
 from one.core.task_graph import TaskGraph, build_graph
@@ -32,6 +33,15 @@ def _validate_page(offset: Any, limit: Any) -> tuple[int, int]:
     if type(limit) is not int or not 1 <= limit <= MAX_GRAPH_PAGE_SIZE:
         raise ValueError(f"limit must be an integer between 1 and {MAX_GRAPH_PAGE_SIZE}")
     return offset, limit
+
+
+def _utc_iso(timestamp: float | None) -> str | None:
+    """Runtime-formatted UTC ISO timestamp (never text from a child, T086)."""
+    if timestamp is None:
+        return None
+    from datetime import datetime
+
+    return datetime.fromtimestamp(float(timestamp), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
@@ -80,7 +90,10 @@ def graph_page(
     states = derived_states(graph)
     attempts_by_task: dict[str, list[dict[str, Any]]] = {}
     for attempt in graph.attempts:
-        attempts_by_task.setdefault(attempt.task_id, []).append(attempt.to_dict())
+        row = attempt.to_dict()
+        row["startedAtUtc"] = _utc_iso(attempt.started_at)
+        row["endedAtUtc"] = _utc_iso(attempt.ended_at)
+        attempts_by_task.setdefault(attempt.task_id, []).append(row)
     tasks = graph.tasks[offset:offset + limit]
     task_rows: list[dict[str, Any]] = []
     for task in tasks:

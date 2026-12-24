@@ -28,6 +28,7 @@ import re
 import time
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from one.core.provider_login import _redact_credentials
@@ -45,6 +46,8 @@ MAX_ATTEMPT_ID_CHARS = 320
 MAX_TOOLS_PER_TASK = 32
 MAX_URL_CHARS = 2048
 MAX_ARTIFACT_REF_CHARS = 2048
+MAX_REPORT_ERRORS = 8
+MAX_REPORT_FIELDS = 32
 
 _TASK_ID_RE = re.compile(rf"^[A-Za-z0-9_.:-]{{1,{MAX_ID_CHARS}}}$")
 
@@ -121,11 +124,24 @@ class TaskDependency:
 
 @dataclass(slots=True)
 class ArtifactRef:
+    """One verifiable file artifact observed by the runtime (T085).
+
+    ``sha256``, ``mtime`` and ``observed_at`` are read from the filesystem by
+    the runtime when the attempt is finalized — never taken from the child's
+    free-text report.  ``task_id``/``attempt_id`` bind each entry to its owner
+    so a replan or a second attempt cannot rewrite an earlier manifest.
+    """
+
     kind: str
     ref: str
     label: str = ""
     media_type: str = ""
     size_bytes: int | None = None
+    sha256: str | None = None
+    mtime: float | None = None
+    observed_at: float | None = None
+    task_id: str | None = None
+    attempt_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or not self.kind.strip() or len(self.kind) > 64:
@@ -140,10 +156,26 @@ class ArtifactRef:
             if type(self.size_bytes) is not int or self.size_bytes < 0:
                 raise ValueError("artifact size_bytes must be a non-negative integer or None")
             self.size_bytes = min(self.size_bytes, 10**18)
+        if self.sha256 is not None:
+            if not isinstance(self.sha256, str) or len(self.sha256) != 64:
+                raise ValueError("artifact sha256 must be a 64-char hex digest or None")
+            self.sha256 = self.sha256.lower()
+        for name in ("mtime", "observed_at"):
+            value = getattr(self, name)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"artifact {name} must be a timestamp or None")
+                setattr(self, name, float(value))
+        if self.task_id is not None:
+            self.task_id = validate_task_id(self.task_id, field_name="artifact task_id")
+        if self.attempt_id is not None:
+            self.attempt_id = bounded_redacted(self.attempt_id, MAX_ATTEMPT_ID_CHARS)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "ref": self.ref, "label": self.label,
-                "mediaType": self.media_type, "sizeBytes": self.size_bytes}
+                "mediaType": self.media_type, "sizeBytes": self.size_bytes,
+                "sha256": self.sha256, "mtime": self.mtime, "observedAt": self.observed_at,
+                "taskId": self.task_id, "attemptId": self.attempt_id}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ArtifactRef:
@@ -153,7 +185,65 @@ class ArtifactRef:
             label=raw.get("label", ""),
             media_type=raw.get("mediaType", raw.get("media_type", "")),
             size_bytes=raw.get("sizeBytes", raw.get("size_bytes")),
+            sha256=raw.get("sha256"),
+            mtime=raw.get("mtime"),
+            observed_at=raw.get("observedAt", raw.get("observed_at")),
+            task_id=raw.get("taskId", raw.get("task_id")),
+            attempt_id=raw.get("attemptId", raw.get("attempt_id")),
         )
+
+
+def observe_artifact(
+    path: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    task_id: str | None = None,
+    attempt_id: str | None = None,
+    label: str = "",
+    kind: str = "file",
+    now: float | None = None,
+    max_bytes: int = 64 * 1024 * 1024,
+) -> ArtifactRef | None:
+    """Read artifact facts from the filesystem (never from model text).
+
+    Returns ``None`` when the path is missing, not a regular file or larger
+    than *max_bytes*; callers fall back to a plain reference with unknown
+    metadata.  Reads are bounded so a manifest cannot stall a run.
+    """
+    import hashlib
+    from pathlib import Path as _Path
+
+    candidate = _Path(path)
+    if not candidate.is_absolute() and cwd is not None:
+        candidate = _Path(cwd) / candidate
+    try:
+        info = candidate.stat()
+    except OSError:
+        return None
+    if not candidate.is_file():
+        return None
+    if info.st_size > max_bytes:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with candidate.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    display = str(candidate)
+    if cwd is not None:
+        try:
+            display = str(candidate.resolve().relative_to(_Path(cwd).resolve()))
+        except (OSError, ValueError):
+            display = str(candidate)
+    return ArtifactRef(
+        kind=kind, ref=display, label=label or candidate.name,
+        media_type="", size_bytes=int(info.st_size),
+        sha256=digest.hexdigest(), mtime=float(info.st_mtime),
+        observed_at=time.time() if now is None else float(now),
+        task_id=task_id, attempt_id=attempt_id,
+    )
 
 
 @dataclass(slots=True)
@@ -267,6 +357,44 @@ class TaskNode:
         )
 
 
+def validate_task_report(report: Any) -> list[str]:
+    """Deterministic, code-free validation of a child's JSON report (T087).
+
+    Rules are structural only: a ``<name>Count`` counter must equal the length
+    of the matching ``<name>``/``<name>s``/``<name>es`` list, counters must be
+    non-negative integers (not booleans) and string ids must be non-empty.
+    Returns a bounded list of human-readable errors; empty means valid.
+    """
+    errors: list[str] = []
+    if report is None:
+        return errors
+    if not isinstance(report, dict):
+        return ["report must be a JSON object"]
+    if len(report) > MAX_REPORT_FIELDS:
+        errors.append(f"report has more than {MAX_REPORT_FIELDS} fields")
+    for key, value in list(report.items())[:MAX_REPORT_FIELDS]:
+        if not isinstance(key, str):
+            errors.append("report keys must be strings")
+            continue
+        if key.endswith("Count"):
+            stem = key[:-5]
+            if type(value) is not int or value < 0:
+                errors.append(f"{key} must be a non-negative integer")
+                continue
+            for candidate in (stem, stem + "s", stem + "es", stem + "ies"):
+                items = report.get(candidate)
+                if isinstance(items, list):
+                    if value != len(items):
+                        errors.append(f"{key}={value} does not match len({candidate})={len(items)}")
+                    break
+        elif key.lower().endswith("id") and not key.endswith("Ids"):
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{key} must be a non-empty string")
+        elif isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            errors.append(f"{key} must be a finite number")
+    return errors[:MAX_REPORT_ERRORS]
+
+
 @dataclass(slots=True)
 class TaskAttempt:
     attempt_id: str
@@ -283,6 +411,19 @@ class TaskAttempt:
     artifacts: tuple[ArtifactRef, ...] = ()
     external_state: str = "none"
     timed_out: bool = False
+    report: dict[str, Any] | None = None
+    report_errors: tuple[str, ...] = ()
+    report_verified: bool | None = None
+
+    @property
+    def report_status(self) -> str:
+        if self.report is None:
+            return "absent"
+        if self.report_errors:
+            return "invalid"
+        if self.report_verified is False:
+            return "unverified"
+        return "valid"
 
     def __post_init__(self) -> None:
         if (not isinstance(self.attempt_id, str) or not self.attempt_id.strip()
@@ -306,6 +447,25 @@ class TaskAttempt:
             self.error_type = bounded_redacted(self.error_type, 128) or None
         if self.external_state not in {"none", "known", "unknown"}:
             raise ValueError("attempt external_state must be none, known or unknown")
+        if self.report is not None and not isinstance(self.report, dict):
+            raise ValueError("attempt report must be a dict or None")
+        if self.report is None:
+            self.report_errors = ()
+            if self.report_verified is not None:
+                raise ValueError("attempt report_verified requires a report")
+        else:
+            import json as _json
+
+            encoded = _json.dumps(self.report, ensure_ascii=False, sort_keys=True)
+            if len(encoded) > 16_000:
+                raise ValueError("attempt report is too large")
+            self.report = _json.loads(encoded)
+            errors = validate_task_report(self.report)
+            if self.report_errors:
+                errors = list(self.report_errors)
+            self.report_errors = tuple(errors)[:MAX_REPORT_ERRORS]
+        if self.report_verified not in (None, True, False):
+            raise ValueError("attempt report_verified must be a bool or None")
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -315,6 +475,7 @@ class TaskAttempt:
             "summary": self.summary, "errorSummary": self.error_summary, "errorType": self.error_type,
             "artifacts": [item.to_dict() for item in self.artifacts],
             "externalState": self.external_state, "timedOut": self.timed_out,
+            "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
         }
 
     @classmethod
@@ -339,6 +500,9 @@ class TaskAttempt:
             artifacts=artifacts,
             external_state=str(raw.get("externalState", raw.get("external_state", "none"))),
             timed_out=bool(raw.get("timedOut", raw.get("timed_out", False))),
+            report=raw.get("report") if isinstance(raw.get("report"), dict) else None,
+            report_errors=tuple(raw.get("reportErrors") or ()),
+            report_verified=raw.get("reportVerified"),
         )
 
 
@@ -356,8 +520,37 @@ class TaskResult:
     external_state: str = "none"
     timed_out: bool = False
     cancelled: bool = False
+    report: dict[str, Any] | None = None
+    report_errors: tuple[str, ...] = ()
+    report_verified: bool | None = None
+
+    @property
+    def report_status(self) -> str:
+        """``absent`` | ``valid`` | ``invalid`` | ``unverified``."""
+        if self.report is None:
+            return "absent"
+        if self.report_errors:
+            return "invalid"
+        if self.report_verified is False:
+            return "unverified"
+        return "valid"
 
     def __post_init__(self) -> None:
+        if self.report is not None:
+            if not isinstance(self.report, dict):
+                raise ValueError("TaskResult.report must be a dict or None")
+            import json as _json
+
+            encoded = _json.dumps(self.report, ensure_ascii=False, sort_keys=True)
+            if len(encoded) > 16_000:
+                raise ValueError("TaskResult.report is too large")
+            object.__setattr__(self, "report", _json.loads(encoded))
+            errors = validate_task_report(self.report)
+            object.__setattr__(self, "report_errors", tuple(errors))
+        elif self.report_errors:
+            raise ValueError("TaskResult.report_errors requires a report")
+        if self.report_verified not in (None, True, False):
+            raise ValueError("TaskResult.report_verified must be a bool or None")
         if type(self.ok) is not bool:
             raise ValueError("TaskResult.ok must be a bool")
         if not isinstance(self.artifacts, (list, tuple)) or len(self.artifacts) > MAX_ARTIFACTS_PER_ATTEMPT:
@@ -378,6 +571,8 @@ class TaskResult:
             "sessionId": self.session_id, "runNodeId": self.run_node_id,
             "externalState": self.external_state, "timedOut": self.timed_out,
             "cancelled": self.cancelled,
+            "reportStatus": self.report_status,
+            "reportErrors": list(self.report_errors),
         }
 
     @classmethod
@@ -389,6 +584,19 @@ class TaskResult:
         if raw_ok:
             error_text = None
             error_type = None
+        artifacts: tuple[ArtifactRef, ...] = ()
+        raw_artifacts = payload.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            parsed: list[ArtifactRef] = []
+            for item in raw_artifacts[:MAX_ARTIFACTS_PER_ATTEMPT]:
+                if isinstance(item, ArtifactRef):
+                    parsed.append(item)
+                elif isinstance(item, dict) and item.get("ref"):
+                    try:
+                        parsed.append(ArtifactRef.from_dict(item))
+                    except ValueError:
+                        continue
+            artifacts = tuple(parsed)
         external = payload.get("externalState")
         if external not in {"none", "known", "unknown"}:
             if raw_ok:
@@ -403,16 +611,28 @@ class TaskResult:
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
         if timed_out:
             external = "unknown"
+        raw_report = payload.get("report")
+        report: dict[str, Any] | None = None
+        if isinstance(raw_report, dict):
+            try:
+                report = dict(raw_report)
+            except Exception:
+                report = None
         return cls(
             ok=raw_ok and not timed_out and not cancelled,
             summary=str(payload.get("summary") or payload.get("output") or ""),
             error_summary=str(error_text or ""),
             error_type=str(error_type) if error_type else None,
+            artifacts=artifacts,
             session_id=str(payload["sessionId"]) if payload.get("sessionId") else None,
             run_node_id=run_node_id,
             external_state=external,
             timed_out=timed_out,
             cancelled=cancelled,
+            report=report,
+            report_errors=tuple(validate_task_report(report)) if report is not None else (),
+            report_verified=payload.get("reportVerified")
+            if payload.get("reportVerified") in (None, True, False) else None,
         )
 
 

@@ -338,3 +338,28 @@ async def test_rpc_graph_page_reports_condition_blocked_reason(tmp_path: Path, m
     assert summary["metrics"]["blockedByCondition"] == 2
     # Additive metric, no attempt payload leaked.
     assert summary["available"] is True
+
+
+@pytest.mark.asyncio
+async def test_attempt_timestamps_are_runtime_utc_not_child_text(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T086: start/end come from TaskAttempt runtime fields, formatted UTC."""
+    from one.core.task_graph import TaskGraph
+    from one.core.task_graph_service import save_task_graph
+
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [{"id": "a", "title": "A"}])
+    stored = TaskGraph.from_dict({
+        **graph.to_dict(),
+        "tasks": [{**graph.task("a").to_dict(), "status": "completed"}],
+        "attempts": [{"attemptId": "at1", "taskId": "a", "number": 1, "status": "completed",
+                      "startedAt": 1700000000.0, "endedAt": 1700000010.0,
+                      "summary": "child claims started_at=1999-01-01T00:00:00Z"}],
+    })
+    save_task_graph(session, stored)
+    responses = await _run_rpc(monkeypatch, capsys, session, [json.dumps(
+        {"type": "get_task_graph_page", "id": "p1", "graphId": graph.graph_id, "limit": 5})])
+    page = _resp(responses, "get_task_graph_page", "p1")["data"]
+    attempt = page["tasks"][0]["attempts"][0]
+    assert attempt["startedAtUtc"] == "2023-11-14T22:13:20Z"
+    assert attempt["endedAtUtc"] == "2023-11-14T22:13:30Z"
+    assert "1999" not in attempt["startedAtUtc"]

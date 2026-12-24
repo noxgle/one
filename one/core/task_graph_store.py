@@ -12,6 +12,7 @@ credential-redacted on write (no prompts, tool output or secrets in tables).
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import stat
@@ -29,7 +30,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 2
+TASK_GRAPH_SCHEMA_VERSION = 3
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -115,6 +116,16 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
             requested_at REAL NOT NULL,
             PRIMARY KEY (graph_id, resume_id)
         )""",
+    ),
+    # Fala 2 (T085): verifiable artifact manifest fields (filesystem-derived).
+    3: (
+        """ALTER TABLE artifacts ADD COLUMN task_id TEXT""",
+        """ALTER TABLE artifacts ADD COLUMN sha256 TEXT""",
+        """ALTER TABLE artifacts ADD COLUMN mtime REAL""",
+        """ALTER TABLE artifacts ADD COLUMN observed_at REAL""",
+        """ALTER TABLE attempts ADD COLUMN report_json TEXT""",
+        """ALTER TABLE attempts ADD COLUMN report_errors_json TEXT""",
+        """ALTER TABLE attempts ADD COLUMN report_verified INTEGER""",
     ),
 }
 
@@ -299,23 +310,32 @@ class TaskGraphStore:
                 """INSERT INTO attempts(
                     graph_id, attempt_id, task_id, number, status, started_at, ended_at,
                     run_node_id, session_id, summary, error_summary, error_type,
-                    external_state, timed_out
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    external_state, timed_out, report_json, report_errors_json,
+                    report_verified
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
                     attempt.run_node_id, attempt.session_id, attempt.summary,
                     attempt.error_summary, attempt.error_type, attempt.external_state,
                     int(attempt.timed_out),
+                    _json.dumps(attempt.report, ensure_ascii=False, sort_keys=True)
+                    if attempt.report is not None else None,
+                    _json.dumps(list(attempt.report_errors), ensure_ascii=False)
+                    if attempt.report_errors else None,
+                    None if attempt.report_verified is None else int(attempt.report_verified),
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
                 conn.execute(
                     """INSERT INTO artifacts(
-                        graph_id, attempt_id, ordinal, kind, ref, label, media_type, size_bytes
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                        graph_id, attempt_id, ordinal, kind, ref, label, media_type, size_bytes,
+                        task_id, sha256, mtime, observed_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (graph.graph_id, attempt.attempt_id, ordinal, artifact.kind, artifact.ref,
-                     artifact.label, artifact.media_type, artifact.size_bytes),
+                     artifact.label, artifact.media_type, artifact.size_bytes,
+                     artifact.task_id, artifact.sha256,
+                     artifact.mtime, artifact.observed_at),
                 )
 
     def load_graph(self, graph_id: str | None = None) -> TaskGraph | None:
@@ -406,7 +426,12 @@ class TaskGraphStore:
             ).fetchall()
             artifacts = tuple(
                 ArtifactRef(kind=art["kind"], ref=art["ref"], label=art["label"],
-                            media_type=art["media_type"], size_bytes=art["size_bytes"])
+                            media_type=art["media_type"], size_bytes=art["size_bytes"],
+                            sha256=art["sha256"] if "sha256" in art.keys() else None,
+                            mtime=art["mtime"] if "mtime" in art.keys() else None,
+                            observed_at=art["observed_at"] if "observed_at" in art.keys() else None,
+                            task_id=art["task_id"] if "task_id" in art.keys() else None,
+                            attempt_id=item["attempt_id"])
                 for art in artifact_rows
             )
             attempts.append(TaskAttempt(
@@ -417,6 +442,13 @@ class TaskGraphStore:
                 error_summary=item["error_summary"], error_type=item["error_type"],
                 artifacts=artifacts, external_state=item["external_state"],
                 timed_out=bool(item["timed_out"]),
+                report=(json.loads(item["report_json"])
+                        if "report_json" in item.keys() and item["report_json"] else None),
+                report_errors=tuple(json.loads(item["report_errors_json"]))
+                if "report_errors_json" in item.keys() and item["report_errors_json"] else (),
+                report_verified=(None if "report_verified" not in item.keys()
+                                 or item["report_verified"] is None
+                                 else bool(item["report_verified"])),
             ))
         return TaskGraph(
             graph_id=graph_id, session_id=row["session_id"], title=row["title"],

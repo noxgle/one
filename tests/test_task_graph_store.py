@@ -33,14 +33,15 @@ def _graph(revision: int = 1) -> TaskGraph:
 
 def test_schema_version_and_round_trip(tmp_path: Path) -> None:
     store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
-    assert store.schema_version() == 2
+    assert store.schema_version() == 3
     graph = TaskGraph(
         "g1", "s1", title="Plan", revision=4,
         tasks=(TaskNode("a", "A", description="alpha", status=TaskStatus.RUNNING), TaskNode("b", "B")),
         dependencies=(TaskDependency("b", "a"),),
         attempts=(TaskAttempt("at1", "a", 1, status=TaskStatus.RUNNING, run_node_id="n1",
                               session_id="child-1",
-                              artifacts=(ArtifactRef("file", "reports/out.txt", label="out"),)),),
+                              artifacts=(ArtifactRef("file", "reports/out.txt", label="out",
+                                                     task_id="a", attempt_id="at1"),)),),
     )
     store.save_graph(graph)
     loaded = store.load_graph()
@@ -242,7 +243,7 @@ def test_phase9_migration_adds_backoff_columns_and_resume_ledger(tmp_path: Path)
         conn.close()
     os.chmod(path, 0o600)
     store = TaskGraphStore(path)
-    assert store.schema_version() == 2
+    assert store.schema_version() == 3
     loaded = store.load_graph("g1")
     assert loaded is not None and loaded.task("a").title == "A"
     assert loaded.task("a").retry_backoff_sec == 0 and loaded.task("a").retry_not_before is None
@@ -343,3 +344,55 @@ def test_store_refuses_stale_revision_snapshot(tmp_path: Path) -> None:
     with pytest.raises(TaskGraphStoreError, match="stale revision"):
         store.resume_and_save("r-stale", graph.graph_id, "a", "at-old", stale)
     assert store.get_resume(graph.graph_id, "r-stale") is None
+
+
+def test_artifact_manifest_survives_store_round_trip_and_keeps_old_attempt(tmp_path: Path) -> None:
+    from one.core.task_graph import ArtifactRef
+
+    store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
+    first = TaskGraph(
+        "g1", "s1", revision=1,
+        tasks=(TaskNode("a", "A", status=TaskStatus.COMPLETED), TaskNode("b", "B")),
+        dependencies=(TaskDependency("b", "a"),),
+        attempts=(TaskAttempt("at1", "a", 1, status=TaskStatus.COMPLETED, artifacts=(
+            ArtifactRef("file", "out/first.txt", size_bytes=5, sha256="b" * 64,
+                        mtime=1.0, observed_at=2.0, task_id="a", attempt_id="at1"),
+        )),),
+    )
+    store.save_graph(first)
+    second = TaskGraph.from_dict({
+        **first.to_dict(), "revision": 2,
+        "attempts": [*[a.to_dict() for a in first.attempts],
+                     {"attemptId": "at2", "taskId": "a", "number": 2, "status": "completed",
+                      "artifacts": [{"kind": "file", "ref": "out/second.txt", "label": "second",
+                                     "sha256": "c" * 64, "taskId": "a", "attemptId": "at2"}]}],
+    })
+    store.save_graph(second)
+    loaded = store.load_graph("g1")
+    assert loaded is not None
+    assert [a.attempt_id for a in loaded.attempts_for("a")] == ["at1", "at2"]
+    assert loaded.attempt("at1").artifacts[0].sha256 == "b" * 64
+    assert loaded.attempt("at1").artifacts[0].task_id == "a"
+    assert loaded.attempt("at2").artifacts[0].sha256 == "c" * 64
+
+
+def test_attempt_report_round_trip_preserves_status_and_errors(tmp_path: Path) -> None:
+    store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
+    attempt = TaskAttempt(
+        "at1", "a", 1, status=TaskStatus.COMPLETED,
+        report={"findings": ["x"], "findingsCount": 5},
+    )
+    graph = TaskGraph(
+        "g1", "s1",
+        tasks=(TaskNode("a", "A", status=TaskStatus.COMPLETED),),
+        dependencies=(),
+        attempts=(attempt,),
+    )
+    store.save_graph(graph)
+    loaded = store.load_graph("g1")
+    assert loaded is not None
+    got = loaded.attempt("at1")
+    assert got.report == {"findings": ["x"], "findingsCount": 5}
+    assert got.report_status == "invalid"
+    assert got.report_errors and "findingsCount=5" in got.report_errors[0]
+    assert loaded.to_dict() == graph.to_dict()

@@ -306,9 +306,55 @@ def create_child_session(
     return sub
 
 
-def task_spawn_args(node: TaskNode) -> dict[str, Any]:
+def fanin_context(graph: Any, task_id: str, *, limit: int = 16) -> str:
+    """Bounded predecessor context with artifact references (T088).
+
+    Child free-text summaries are labelled as *unverified*; filesystem-derived
+    artifact entries carry size + sha256 so an aggregating task can compare
+    claims with the manifest instead of trusting prose.
+    """
+    if graph is None:
+        return ""
+    try:
+        node = graph.task(task_id)
+    except (KeyError, AttributeError):
+        return ""
+    predecessors = [dep.depends_on for dep in graph.dependencies if dep.task_id == task_id]
+    if not predecessors:
+        return ""
+    lines = ["", "", "# Upstream results (runtime, unverified text + artifact manifest)"]
+    for pred_id in sorted(predecessors)[:limit]:
+        try:
+            pred = graph.task(pred_id)
+        except (KeyError, AttributeError):
+            continue
+        lines.append(f"- task {pred_id}: status={pred.status.value} (summary is UNVERIFIED prose)")
+        summary = (pred.result_summary or "").strip()
+        if summary:
+            lines.append(f"  summary: {summary[:400]}")
+        attempt = None
+        try:
+            attempt = graph.latest_attempt_for(pred_id)
+        except (AttributeError, KeyError):
+            attempt = None
+        if attempt is not None and attempt.artifacts:
+            for artifact in attempt.artifacts[:8]:
+                digest = artifact.sha256[:16] if artifact.sha256 else "unknown"
+                lines.append(
+                    f"  artifact: {artifact.ref} size={artifact.size_bytes} sha256={digest} "
+                    f"from attempt={artifact.attempt_id or attempt.attempt_id}"
+                )
+    if len(lines) <= 3:
+        return ""
+    return "\n".join(lines)
+
+
+def task_spawn_args(node: TaskNode, *, graph: Any = None) -> dict[str, Any]:
     """Build spawn_subagent-compatible arguments from a TaskNode."""
     prompt = (node.description or node.title).strip()[:MAX_TASK_PROMPT_CHARS]
+    context = fanin_context(graph, node.task_id) if graph is not None else ""
+    if context:
+        prompt = (prompt + context)[:MAX_TASK_PROMPT_CHARS]
     args: dict[str, Any] = {"task": prompt}
     if node.model:
         args["model"] = node.model
@@ -508,7 +554,7 @@ class TaskDispatcher:
                 emit_terminal(failure)
                 return failure
         try:
-            spec = resolve_spawn(self.parent, task_spawn_args(task))
+            spec = resolve_spawn(self.parent, task_spawn_args(task, graph=graph))
         except SubagentPolicyError as exc:
             # Defence in depth for a policy race after scheduler admission:
             # report a refused attempt with a typed reason so the graph can
@@ -598,5 +644,5 @@ class TaskDispatcher:
 
 __all__ = [
     "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "create_child_session",
-    "resolve_spawn", "task_spawn_args",
+    "fanin_context", "resolve_spawn", "task_spawn_args",
 ]

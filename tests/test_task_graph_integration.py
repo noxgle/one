@@ -1051,3 +1051,42 @@ async def test_manager_keeps_one_run_per_graph(tmp_path: Path) -> None:
     assert runs["count"] == 1
     assert second["scheduled"] is True
     assert second["reason"] == "already_running"
+
+
+@pytest.mark.asyncio
+async def test_manifest_captures_files_written_by_child_and_persists_manifest(tmp_path: Path) -> None:
+    """T085: runtime observes a file written by the child and stores sha256/task/attempt."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "spawn_subagent", "write", "finish"])
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "write", "args": {"path": "out/result.txt", "content": "manifest"}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "written", "goal_success": True}}),
+    ])}
+    graph = create_task_graph(agent, [
+        {"id": "writer", "title": "Write file", "description": "write out/result.txt",
+         "tools": ["write", "finish"], "maxAttempts": 1},
+    ])
+    from one.core.task_graph_executor import TaskGraphExecutor
+
+    executor = TaskGraphExecutor(agent, store=manager.task_graph_store())
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("writer")
+    assert attempt is not None and attempt.artifacts
+    artifact = attempt.artifacts[0]
+    assert artifact.ref == "out/result.txt"
+    assert artifact.sha256 is not None and len(artifact.sha256) == 64
+    assert artifact.task_id == "writer"
+    assert artifact.attempt_id == attempt.attempt_id
+    assert artifact.size_bytes == len(b"manifest")

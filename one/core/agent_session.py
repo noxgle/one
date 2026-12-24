@@ -669,6 +669,10 @@ class AgentSession:
             self._owns_temp_dir = True
         self._images: list[dict[str, Any]] | None = None
         self._tool_images: list[dict[str, Any]] = []
+        #: Files written or edited by this session (relative or absolute paths),
+        #: used by the Task DAG artifact manifest (T085).  Runtime observation
+        #: only: model text never adds entries here.
+        self._touched_paths: list[str] = []
         self._active_chat_tasks: set[asyncio.Task] = set()
         self._last_output_request: dict[str, Any] | None = None
         self._active_bash_tasks: set[asyncio.Task] = set()
@@ -1822,7 +1826,7 @@ class AgentSession:
             "task_graph_status": frozenset({"graphId", "offset", "limit"}),
             "task_graph_replan": frozenset({"graphId", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
             "request_parent_input": frozenset({"question", "reason", "blocking", "recommendation", "alternatives"}),
-            "finish": frozenset({"summary", "goal_success"}),
+            "finish": frozenset({"summary", "goal_success", "report"}),
         }
 
         def normalize_tool_args(tool: str, raw_args: Any) -> dict[str, Any] | None:
@@ -2598,7 +2602,7 @@ class AgentSession:
         raw = payload.get("rawResult") or {}
         summary = str(raw.get("summary") or payload.get("result") or "Task complete.").strip()
         goal_success = bool(raw.get("goal_success", payload.get("goal_success", True)))
-        return {
+        message = {
             "role": "assistant",
             "content": [{"type": "text", "text": summary}],
             "provider": self.model.provider if self.model else None,
@@ -2608,6 +2612,11 @@ class AgentSession:
             "goalSuccess": goal_success,
             "timestamp": int(time.time() * 1000),
         }
+        report = raw.get("report")
+        if isinstance(report, dict):
+            # Structured report validated at TaskResult level (T087).
+            message["report"] = report
+        return message
 
     async def _execute_tool_by_name(self, tool_name: str, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         # Direct callers must hit the same capability boundary before argument
@@ -2756,6 +2765,7 @@ class AgentSession:
             result = fn(cwd, path_arg or "", self._storage_dir or "")
         elif tool_name == "write":
             write_path, content_arg = self._validate_write_args(args)
+            self._note_touched_path(write_path)
             if checkpoint is None:
                 result = fn(cwd, write_path, content_arg)
             else:
@@ -2768,6 +2778,8 @@ class AgentSession:
                 checkpoint.replace_file(path.as_posix(), content_arg.encode("utf-8"))
                 result = {"content": [{"type": "text", "text": f"Successfully wrote {len(content_arg)} bytes to {write_path}"}], "details": None}
         elif tool_name == "edit":
+            if path_arg:
+                self._note_touched_path(path_arg)
             if checkpoint is None:
                 result = fn(cwd, path_arg or "", args.get("edits", []))
             else:
@@ -2827,7 +2839,8 @@ class AgentSession:
         elif tool_name == "bash":
             result = fn(cwd, args.get("command", ""), effective_timeout, self.settings_manager.get_shell_command_prefix())
         elif tool_name == "finish":
-            result = fn(args.get("summary", ""), bool(args.get("goal_success", True)))
+            result = fn(args.get("summary", ""), bool(args.get("goal_success", True)),
+                       report=args.get("report"))
             # Clear plan when finish is called (terminal tool)
             if self._plan is not None:
                 self._plan = None
@@ -4413,7 +4426,7 @@ class AgentSession:
                 )
                 error_text = error_text[:512]
                 summary = f"{error_text}" if not summary.startswith(("Subagent ", "Incompl")) else summary
-            return {
+            payload_out = {
                 "sessionId": sub_id,
                 "summary": summary,
                 "goalSuccess": bool(result.get("goalSuccess")),
@@ -4424,7 +4437,11 @@ class AgentSession:
                 "error": error_text,
                 "errorType": error_type,
                 "externalState": "unknown",
+                "artifacts": sub._observed_artifacts(),  # noqa: SLF001
             }
+            if isinstance(result.get("report"), dict):
+                payload_out["report"] = result["report"]
+            return payload_out
         except asyncio.CancelledError:
             # Preserve the existing lifecycle event payload while recording the
             # distinct monitor outcome and propagating cancellation unchanged.
@@ -8884,6 +8901,40 @@ class AgentSession:
                 return text.strip()
         return None
 
+    def _note_touched_path(self, path: Any) -> None:
+        """Record a runtime-observed file path for the artifact manifest."""
+        if not isinstance(path, str) or not path.strip():
+            return
+        cleaned = path.strip()
+        if cleaned not in self._touched_paths:
+            self._touched_paths.append(cleaned)
+            if len(self._touched_paths) > 64:
+                del self._touched_paths[:-64]
+
+    def touched_paths(self) -> list[str]:
+        """Files this session wrote/edited, in first-touch order (T085)."""
+        return list(self._touched_paths)
+
+    def _observed_artifacts(self) -> list[dict[str, Any]]:
+        """Filesystem-observed manifest entries for this session (T085).
+
+        Only files that still exist are returned, with runtime-computed size,
+        sha256, mtime and observation timestamp.  Free-text claims from a model
+        never add entries here.
+        """
+        from one.core.task_graph import MAX_ARTIFACTS_PER_ATTEMPT, observe_artifact
+
+        cwd = self.session_manager.cwd
+        entries: list[dict[str, Any]] = []
+        for path in self._touched_paths:
+            observed = observe_artifact(path, cwd=cwd)
+            if observed is None:
+                continue
+            entries.append(observed.to_dict())
+            if len(entries) >= MAX_ARTIFACTS_PER_ATTEMPT:
+                break
+        return entries
+
     def get_last_finish_result(self) -> dict[str, Any]:
         """Result of the last `finish` tool call, if any.
 
@@ -8891,11 +8942,14 @@ class AgentSession:
         """
         for m in reversed(self.messages):
             if m.get("role") == "assistant" and "goalSuccess" in m:
-                return {
+                result: dict[str, Any] = {
                     "finished": True,
                     "goalSuccess": bool(m.get("goalSuccess")),
                     "summary": self._assistant_text(m).strip(),
                 }
+                if isinstance(m.get("report"), dict):
+                    result["report"] = dict(m["report"])
+                return result
         return {"finished": False, "goalSuccess": False, "summary": ""}
 
     def get_last_user_text(self) -> str | None:

@@ -222,3 +222,26 @@ async def test_graph_owned_run_finalizes_failed_state_and_clears_executor(tmp_pa
         executor_module.TaskGraphExecutor = original
     assert summary["ok"] is True
     assert agent._task_graph_executor is None
+
+
+def test_fanin_context_labels_prose_unverified_and_lists_artifacts() -> None:
+    from one.core.task_dispatcher import fanin_context
+    from one.core.task_graph import ArtifactRef, TaskAttempt, TaskDependency, TaskGraph, TaskNode
+
+    attempt = TaskAttempt("at1", "impl", 1, status=TaskStatus.COMPLETED, artifacts=(
+        ArtifactRef("file", "out/x.py", size_bytes=10, sha256="d" * 64,
+                    task_id="impl", attempt_id="at1"),
+    ))
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(TaskNode("impl", "Impl", status=TaskStatus.COMPLETED, result_summary="done"),
+               TaskNode("tests", "Tests", status=TaskStatus.COMPLETED),
+               TaskNode("report", "Report")),
+        dependencies=(TaskDependency("tests", "impl"), TaskDependency("report", "impl"),
+                      TaskDependency("report", "tests")),
+        attempts=(attempt,),
+    )
+    context = fanin_context(graph, "report")
+    assert "UNVERIFIED" in context
+    assert "out/x.py" in context and "sha256=" + "d" * 16 in context
+    assert "task impl" in context and "task tests" in context
