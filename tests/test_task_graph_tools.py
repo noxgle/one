@@ -407,3 +407,119 @@ async def test_task_graph_status_dependencies_not_silently_emptied(tmp_path: Pat
     assert page["dependenciesTruncated"] is False
     assert page["totalDependencies"] == 1
     assert page["dependencies"][0]["taskId"] == "b"
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_text_keeps_tasks_when_payload_is_large(tmp_path: Path) -> None:
+    """Graph-run regression: a normal 8-node graph with long prompts must not
+    lose its task list or mislabel the page as text-truncated."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    tasks = [
+        {"id": f"t{i}", "title": f"Task {i}",
+         "description": ("detailed prompt " * 40) + f" id={i}", "maxAttempts": 2,
+         "tools": ["bash", "finish"]}
+        for i in range(8)
+    ]
+    created = await agent._execute_tool_by_name("task_graph_create", {"execute": False, "tasks": tasks})
+    assert created["ok"] is True
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"], "limit": 20})
+    text = status["content"][0]["text"]
+    assert len(text) <= 8000
+    doc = _json.loads(text)
+    assert doc["truncated"] is False and doc["hasMore"] is False
+    assert [row["taskId"] for row in doc["tasks"]] == [f"t{i}" for i in range(8)]
+    assert doc["totalTasks"] == 8
+    assert "states" in doc and doc["states"]["t0"]["derived"] == "ready"
+    assert doc["tasks"][0]["description"] if "description" in doc["tasks"][0] else True
+    # Per-task rows stay bounded (attempts collapse into a digest).
+    assert "attempts" not in doc["tasks"][0] or isinstance(doc["tasks"][0]["attempts"], int)
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_text_distinguishes_has_more_from_text_truncation(tmp_path: Path) -> None:
+    """The JSON text marks page truncation as hasMore and instruction, never as
+    the generic output-size cap (textTruncated)."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": f"t{i}", "title": f"T{i}", "description": f"do {i}"} for i in range(8)],
+    })
+    page = await agent._execute_tool_by_name("task_graph_status", {
+        "graphId": created["graphId"], "offset": 0, "limit": 5,
+    })
+    doc = _json.loads(page["content"][0]["text"])
+    assert doc["hasMore"] is True and doc["truncated"] is True
+    assert doc["nextOffset"] == 5
+    assert "offset=5" in doc["pageInstruction"]
+    assert "textTruncated" not in doc
+    assert [row["taskId"] for row in doc["tasks"]] == [f"t{i}" for i in range(5)]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_text_shortens_task_list_explicitly_when_oversize(tmp_path: Path) -> None:
+    """An extreme graph remains valid JSON: omitted rows are counted and named."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    tasks = [
+        {"id": f"b{i}", "title": f"B{i}", "description": "x" * 2600, "maxAttempts": 1,
+         "tools": ["bash", "finish"], "dependsOn": [f"b{i-1}"] if i else []}
+        for i in range(40)
+    ]
+    created = await agent._execute_tool_by_name("task_graph_create", {"execute": False, "tasks": tasks})
+    assert created["ok"] is True
+    status = await agent._execute_tool_by_name("task_graph_status", {
+        "graphId": created["graphId"], "limit": 50,
+    })
+    text = status["content"][0]["text"]
+    assert len(text) <= 8000
+    doc = _json.loads(text)
+    assert doc["totalTasks"] == 40
+    assert "tasksOmitted" in doc and doc["tasksOmitted"] >= 1
+    assert doc["firstOmittedTaskId"] in {f"b{i}" for i in range(40)}
+    assert doc["tasks"], "at least one task row must remain visible"
+    assert "textTruncated" not in doc
+
+
+@pytest.mark.asyncio
+async def test_task_graph_replan_text_carries_execution_contract(tmp_path: Path) -> None:
+    """The model-visible replan text must include scheduled/dispatched/readyCount."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    replan = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": created["graphId"], "execute": False,
+        "addTasks": [{"id": "b", "title": "B", "description": "do b"}],
+    })
+    assert replan["ok"] is True
+    doc = _json.loads(replan["content"][0]["text"])
+    for key in ("graphId", "revision", "statusCounts", "scheduled", "dispatched",
+                "readyCount", "finished", "executionState", "reason"):
+        assert key in doc, key

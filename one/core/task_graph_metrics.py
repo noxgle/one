@@ -177,11 +177,31 @@ def _blocked_entries(graph: TaskGraph, states: dict[str, dict[str, Any]],
                 predecessor = failed[0] if failed else (deps[0][0] if deps else None)
             elif derived == "blocked_by_condition":
                 predecessor = deps[0][0] if deps else None
+        # Follow a blocked chain to the task that actually failed/terminated,
+        # so `verify -> report -> bench(failed)` names bench, not only report.
+        cause = predecessor
+        seen: set[str] = set()
+        while cause is not None and cause not in seen and derived == "blocked_by_failure":
+            seen.add(cause)
+            cause_state = states.get(cause, {})
+            if cause_state.get("derived") != "blocked_by_failure":
+                break
+            nxt = None
+            for dep, _ in incoming.get(cause, []):
+                dep_state = states.get(dep, {})
+                if dep_state.get("derived") in ("failed", "interrupted", "cancelled",
+                                                "blocked_by_failure"):
+                    nxt = dep
+                    break
+            if nxt is None:
+                break
+            cause = nxt
         rows.append({
             "taskId": task.task_id,
             "derived": derived,
             "reason": reason,
             "predecessorTaskId": predecessor,
+            "rootCauseTaskId": cause,
             "condition": condition,
         })
     return rows

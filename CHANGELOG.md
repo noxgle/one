@@ -8,6 +8,22 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG live-test fixes (2026-12-24)** — found by the real 7-node DAG run on
+  `openrouter/openrouter/free`:
+  - **`task_graph_status` no longer drops tasks in the model-visible text.** The
+    bounded text now keeps the page metadata, task rows (with an attempt
+    digest) and states; `truncated`/`hasMore` mean "more pages", while a size
+    cap is reported separately as `textTruncated`. Ahead of the cap, detail is
+    shed in a fixed order and an extreme graph shrinks the task list with
+    `tasksOmitted`/`firstOmittedTaskId` instead of returning a header-only
+    payload.
+  - **`task_graph_replan` text carries the execution contract.** The text
+    content now includes `scheduled`, `dispatched`, `readyCount`, `finished`,
+    `executionState` and `reason` (previously only in the structured fields).
+  - **`rootCauseTaskId` in block diagnostics.** `blockedByFailureTasks` follows a
+    blocked chain to the task that actually failed/terminated (e.g.
+    `verify -> report -> bench`), alongside the direct `predecessorTaskId`.
+
 - **Task DAG quality wave (L2–L6, D1–D3)** — second review follow-up on the
   Task DAG work, additive and user-visible:
   - **Verifiable artifact manifest (T085).** `ArtifactRef` now carries

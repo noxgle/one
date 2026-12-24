@@ -171,9 +171,20 @@ never disagree.
 `graph_diagnostics()` reports both block classes separately, preserving the
 semantic difference: `blockedByFailure`/`blockedByCondition` remain counts and
 `blockedByFailureTasks`/`blockedByConditionTasks` are detail lists with
-`taskId`, `derived`, `reason`, `predecessorTaskId` and `condition`. Neither
-kind is presented as a failed task; the legacy `blocked` list is kept for
-existing consumers (failed class only).
+`taskId`, `derived`, `reason`, `predecessorTaskId`, `rootCauseTaskId` (the task
+that actually failed/terminated at the end of a blocked chain) and
+`condition`. Neither kind is presented as a failed task; the legacy `blocked`
+list is kept for existing consumers (failed class only).
+
+The model-visible text of `task_graph_status` is a bounded JSON document that
+keeps the page metadata, a compact row per task (attempts collapse to a count
+plus a `lastAttempt` digest) and derived states; it fits the size cap by
+shedding detail in a fixed order (states → summaries → task tail with
+`tasksOmitted`/`firstOmittedTaskId`). `truncated`/`hasMore` always mean "more
+pages"; when the text itself had to be shortened the separate `textTruncated`
+marker is set. The `task_graph_replan` text content carries the same execution
+contract as its structured fields (`scheduled`, `dispatched`, `readyCount`,
+`finished`, `executionState`, `reason`).
 
 ### Lead time versus ready wait
 
