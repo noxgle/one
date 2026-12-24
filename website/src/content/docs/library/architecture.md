@@ -679,7 +679,7 @@ See [Task DAG orchestration](task-graph.md).
 
 ## 18. Versioning
 
-- Single source of truth: `one/config.py:VERSION` (currently `0.1.182`).
+- Single source of truth: `one/config.py:VERSION` (currently `0.1.183`).
 - Drives `pyproject.toml` dynamic version and `one --version` output.
 - Bump before tags; tags must equal the VERSION string.
 - User-visible changes require a version bump, `CHANGELOG.md` Unreleased entry,

@@ -42,7 +42,7 @@ and is answered with `data`:
 ```json
 {"id":"h1","type":"response","command":"get_protocol_info","success":true,
  "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
-         "oneVersion":"0.1.182","capabilities":["abort","prompt","wait_for_idle","..."]}}
+         "oneVersion":"0.1.183","capabilities":["abort","prompt","wait_for_idle","..."]}}
 ```
 
 - `protocolVersion` is the **framing** version: JSON-lines commands on stdin,

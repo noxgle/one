@@ -161,7 +161,7 @@ def test_prompt_includes_all_schemas_regression():
     assert "- grep {pattern, path?, progress_summary?}" in prompt
     assert "- find {pattern?, path?, progress_summary?}" in prompt
     assert "- ls {path?}" in prompt
-    assert "- finish {summary, goal_success}" in prompt
+    assert "- finish {summary, goal_success, report?}" in prompt
     assert "- plan {plan: [{step, status}]}" in prompt
 
 
