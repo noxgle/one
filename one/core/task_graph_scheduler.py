@@ -15,8 +15,11 @@ from one.core.task_graph import (
     TaskNode,
     TaskResult,
     TaskStatus,
+    attempt_counters,
+    attempt_counts_toward_budget,
+    classify_retry_disposition,
 )
-from one.core.task_graph_validator import derived_states
+from one.core.task_graph_validator import derived_states, graph_is_finished
 
 
 class GraphScheduler:
@@ -52,10 +55,7 @@ class GraphScheduler:
     @staticmethod
     def counts_toward_attempts(attempt: TaskAttempt) -> bool:
         """An admission refusal is not a logical try and never consumes a retry."""
-        return not (
-            attempt.status is TaskStatus.INTERRUPTED
-            and attempt.error_type == "subagents_disabled"
-        )
+        return attempt_counts_toward_budget(attempt)
 
     def effective_attempt_count(self, graph: TaskGraph, task_id: str) -> int:
         return sum(1 for attempt in graph.attempts_for(task_id)
@@ -250,6 +250,16 @@ class GraphScheduler:
                     "status": graph.task(attempt.task_id).status.value, "ready": []}
         node = graph.task(attempt.task_id)
         timestamp = self._now(now)
+        # T094: retry is decided by the runtime retry disposition, never by
+        # guessing from external_state alone.
+        disposition = classify_retry_disposition(
+            ok=result.ok,
+            cancelled=result.cancelled,
+            timed_out=result.timed_out,
+            error_type=result.error_type,
+            external_state=result.external_state,
+        )
+        retry_available = False
         if result.cancelled:
             attempt_status = TaskStatus.CANCELLED
             task_status = TaskStatus.CANCELLED
@@ -261,7 +271,7 @@ class GraphScheduler:
             task_status = TaskStatus.INTERRUPTED
         else:
             retry_available = (
-                result.external_state != "unknown"
+                disposition == "retryable"
                 and attempt.number < node.max_attempts
             )
             attempt_status = TaskStatus.FAILED
@@ -273,9 +283,18 @@ class GraphScheduler:
             "sessionId": result.session_id or attempt.session_id,
             "summary": result.summary, "errorSummary": result.error_summary,
             "errorType": result.error_type,
-            "artifacts": [item.to_dict() for item in result.artifacts],
+            "artifacts": [
+                {**item.to_dict(),
+                 "taskId": item.task_id or attempt.task_id,
+                 "attemptId": item.attempt_id or attempt.attempt_id}
+                for item in result.artifacts
+            ],
             "externalState": result.external_state if not result.ok else "none",
             "timedOut": result.timed_out,
+            "retryDisposition": disposition,
+            "report": result.report,
+            "reportErrors": list(result.report_errors),
+            "reportVerified": result.report_verified,
         })
         graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item for item in graph.attempts)
         updated = TaskNode.from_dict({
@@ -285,18 +304,18 @@ class GraphScheduler:
             "externalState": result.external_state if not result.ok else "none",
             "retryNotBefore": (
                 timestamp + node.retry_backoff_sec
-                if (not result.ok and not result.cancelled and not result.timed_out
-                    and result.external_state != "unknown"
-                    and attempt.number < node.max_attempts and node.retry_backoff_sec)
+                if (retry_available and node.retry_backoff_sec)
                 else None
             ),
         })
         graph.tasks = tuple(updated if item.task_id == attempt.task_id else item for item in graph.tasks)
         graph.touch(timestamp)
         ready = self.get_ready_tasks(graph, now=timestamp)
+        counters = attempt_counters(graph, attempt.task_id)
         return {"applied": True, "idempotent": False, "taskId": attempt.task_id,
                 "status": task_status.value, "attemptStatus": attempt_status.value,
                 "retryEligible": task_status is TaskStatus.PENDING,
+                "retryDisposition": disposition, **counters,
                 "ready": [item.task_id for item in ready]}
 
     def refuse_attempt(
@@ -305,6 +324,7 @@ class GraphScheduler:
         attempt_id: str,
         *,
         reason: str = "subagents_disabled",
+        error_type: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Undo an unadmitted attempt without failing its logical task.
@@ -327,8 +347,9 @@ class GraphScheduler:
             "status": TaskStatus.INTERRUPTED.value,
             "endedAt": timestamp,
             "errorSummary": reason,
-            "errorType": "subagents_disabled",
+            "errorType": error_type or reason,
             "externalState": "none",
+            "retryDisposition": "not_applicable",
         })
         graph.attempts = tuple(refused if item.attempt_id == attempt_id else item
                                for item in graph.attempts)
@@ -445,10 +466,4 @@ class GraphScheduler:
         ``pending`` (derived states are never persisted), but the graph run
         itself is finished: there is no runnable task left.
         """
-        states = derived_states(graph)
-        return all(
-            task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED,
-                            TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
-            or states[task.task_id]["derived"] in ("blocked_by_failure", "blocked_by_condition")
-            for task in graph.tasks
-        )
+        return graph_is_finished(graph)

@@ -178,3 +178,99 @@ def test_metrics_report_condition_blocked_and_retry_backoff_tasks() -> None:
     assert metrics["blockedByCondition"] == 1
     assert metrics["retryBackoffActive"] == 1  # only the pending task with retryNotBefore
     assert metrics["readyCount"] == 0
+
+
+# ── Fala 2 / T085: filesystem-derived artifact manifest ───────────────────
+
+
+def test_observe_artifact_reads_hash_size_and_identity_from_filesystem(tmp_path) -> None:
+    from one.core.task_graph import observe_artifact
+
+    target = tmp_path / "out.txt"
+    target.write_text("hello manifest", encoding="utf-8")
+    entry = observe_artifact("out.txt", cwd=tmp_path, task_id="t1", attempt_id="a1")
+    assert entry is not None
+    assert entry.ref == "out.txt"
+    assert entry.task_id == "t1" and entry.attempt_id == "a1"
+    assert entry.size_bytes == len(b"hello manifest")
+    assert entry.sha256 is not None and len(entry.sha256) == 64
+    assert entry.mtime is not None and entry.observed_at is not None
+    # Missing file is not inventing an artifact.
+    assert observe_artifact("missing.txt", cwd=tmp_path) is None
+
+
+def test_artifact_manifest_round_trips_and_is_bound_to_task_and_attempt() -> None:
+    from one.core.task_graph import ArtifactRef, TaskAttempt, TaskGraph, TaskNode, TaskStatus
+
+    artifact = ArtifactRef(
+        "file", "reports/out.txt", label="out", size_bytes=3, sha256="a" * 64,
+        mtime=1.5, observed_at=2.5, task_id="a", attempt_id="at1",
+    )
+    attempt = TaskAttempt("at1", "a", 1, status=TaskStatus.COMPLETED, artifacts=(artifact,))
+    graph = TaskGraph("g", "s", tasks=(TaskNode("a", "A", status=TaskStatus.COMPLETED),),
+                      dependencies=(), attempts=(attempt,))
+    restored = TaskGraph.from_dict(graph.to_dict())
+    got = restored.attempt("at1").artifacts[0]
+    assert got.sha256 == "a" * 64 and got.task_id == "a" and got.attempt_id == "at1"
+    assert got.mtime == 1.5 and got.observed_at == 2.5
+
+
+# ── Fala 2 / T087: JSON report validation is structural, never code ───────
+
+
+def test_report_counter_mismatch_is_flagged() -> None:
+    from one.core.task_graph import TaskResult, validate_task_report
+
+    errors = validate_task_report({"findings": ["a", "b", "c", "d", "e", "f"], "findingsCount": 2})
+    assert errors and "findingsCount=2" in errors[0]
+    result = TaskResult.from_subagent_result({
+        "sessionId": "s", "summary": "x", "goalSuccess": True, "finished": True, "ok": True,
+        "report": {"findings": ["a", "b"], "findingsCount": 9},
+    })
+    assert result.report is not None
+    assert result.report_status == "invalid"
+    assert result.report_errors
+    valid = TaskResult.from_subagent_result({
+        "sessionId": "s", "summary": "x", "goalSuccess": True, "finished": True, "ok": True,
+        "report": {"findings": ["a", "b"], "findingsCount": 2, "severity": "low"},
+    })
+    assert valid.report_status == "valid" and not valid.report_errors
+    assert validate_task_report({"findingsCount": True}) == ["findingsCount must be a non-negative integer"]
+
+
+def test_metrics_flag_fanin_report_without_verify_ancestor() -> None:
+    from one.core.task_graph import TaskDependency, TaskGraph, TaskNode, TaskStatus
+    from one.core.task_graph_metrics import graph_diagnostics
+
+    def _graph(with_verify: bool) -> TaskGraph:
+        tasks = [TaskNode("impl", "Impl", status=TaskStatus.COMPLETED),
+                 TaskNode("tests", "Tests", status=TaskStatus.COMPLETED),
+                 TaskNode("report", "Report", status=TaskStatus.COMPLETED)]
+        deps = [TaskDependency("tests", "impl"), TaskDependency("report", "impl"),
+                TaskDependency("report", "tests")]
+        if with_verify:
+            tasks.append(TaskNode("verify", "Verify", status=TaskStatus.COMPLETED))
+            deps = [*deps, TaskDependency("verify", "impl"), TaskDependency("report", "verify")]
+        return TaskGraph("g", "s", tasks=tuple(tasks), dependencies=tuple(deps))
+
+    assert graph_diagnostics(_graph(False))["unverifiedReports"] == ["report"]
+    assert graph_diagnostics(_graph(True))["unverifiedReports"] == []
+
+
+def test_result_maps_goal_failure_to_known_and_admission_failure_to_none() -> None:
+    """L3/T094: clean goal-failure is resumable/retryable; admission has no effects."""
+    goal = TaskResult.from_subagent_result({
+        "ok": False, "finished": True, "goalSuccess": False, "sessionId": "s",
+        "error": "Subagent finished but goal was not successful",
+        "errorType": "GoalNotSatisfied", "externalState": "unknown",
+    })
+    assert goal.ok is False and goal.error_type == "GoalNotSatisfied"
+    assert goal.external_state == "known"
+    unavailable = TaskResult.from_subagent_result({
+        "ok": False, "error": "no provider", "errorType": "SubagentProviderUnavailable",
+    })
+    assert unavailable.external_state == "none"
+    transient = TaskResult.from_subagent_result({
+        "ok": False, "error": "503", "errorType": "SubagentTransientError",
+    })
+    assert transient.external_state == "known"

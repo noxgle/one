@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import time
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -181,6 +182,17 @@ class SettingsManager:
         self._errors: list[dict[str, Any]] = []
         self._in_memory = in_memory
         self._initial = deepcopy(initial or {}) if in_memory else None
+        # When this manager loaded its settings layers. A settings file changed
+        # by another process (e.g. `one config`) is not picked up by an already
+        # loaded manager, so this timestamp documents when the effective values
+        # were read (T092 reload contract).
+        self._loaded_at = time.time()
+        self._loaded_global_mtime: float | None = None
+        if self._global_path is not None:
+            try:
+                self._loaded_global_mtime = self._global_path.stat().st_mtime
+            except OSError:
+                self._loaded_global_mtime = None
         # True when a caller (typically a runtime override) explicitly set the
         # key after construction.  A real manager still treats its global file
         # layer as the raw source.
@@ -304,6 +316,24 @@ class SettingsManager:
 
     def merged(self) -> dict[str, Any]:
         return _deep_merge(_deep_merge(DEFAULT_SETTINGS, self._global), self._project)
+
+    def loaded_at(self) -> float:
+        """Epoch when this manager read its settings layers (stable for its life)."""
+        return self._loaded_at
+
+    def global_file_changed_after_load(self) -> bool:
+        """True when settings.json changed on disk since this manager loaded it.
+
+        Another process writing the file does not refresh a live manager; callers
+        report that the new value applies to the next session or run (T092).
+        """
+        if self._global_path is None or self._in_memory:
+            return False
+        try:
+            mtime = self._global_path.stat().st_mtime
+        except OSError:
+            return False
+        return self._loaded_global_mtime is None or mtime > self._loaded_global_mtime
 
     def get_preset_overrides(self) -> dict[str, dict[str, Any]]:
         """Validate each settings scope before merging, including shadowed values."""

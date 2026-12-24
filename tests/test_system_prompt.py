@@ -41,7 +41,7 @@ async def test_system_prompt_includes_header_tools_and_project_context(tmp_path:
     assert "- read {path, offset?, limit?, progress_summary?}" in prompt
     assert "- bash {command, timeout?, progress_summary?}" in prompt
     assert "- grep {pattern, path?, progress_summary?}" in prompt
-    assert "- finish {summary, goal_success}" in prompt
+    assert "- finish {summary, goal_success, report?}" in prompt
 
     # Project context still appended.
     assert "Project rules here." in prompt

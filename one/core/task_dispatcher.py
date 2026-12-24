@@ -28,6 +28,7 @@ from one.core.run_context import NodeState
 from one.core.session_manager import SessionManager
 from one.core.subagent_policy import SubagentPolicy, SubagentPolicyError
 from one.core.task_graph import (
+    MAX_TOOLS_PER_TASK,
     TaskNode,
     TaskResult,
     bounded_redacted,
@@ -306,9 +307,55 @@ def create_child_session(
     return sub
 
 
-def task_spawn_args(node: TaskNode) -> dict[str, Any]:
+def fanin_context(graph: Any, task_id: str, *, limit: int = 16) -> str:
+    """Bounded predecessor context with artifact references (T088).
+
+    Child free-text summaries are labelled as *unverified*; filesystem-derived
+    artifact entries carry size + sha256 so an aggregating task can compare
+    claims with the manifest instead of trusting prose.
+    """
+    if graph is None:
+        return ""
+    try:
+        node = graph.task(task_id)
+    except (KeyError, AttributeError):
+        return ""
+    predecessors = [dep.depends_on for dep in graph.dependencies if dep.task_id == task_id]
+    if not predecessors:
+        return ""
+    lines = ["", "", "# Upstream results (runtime, unverified text + artifact manifest)"]
+    for pred_id in sorted(predecessors)[:limit]:
+        try:
+            pred = graph.task(pred_id)
+        except (KeyError, AttributeError):
+            continue
+        lines.append(f"- task {pred_id}: status={pred.status.value} (summary is UNVERIFIED prose)")
+        summary = (pred.result_summary or "").strip()
+        if summary:
+            lines.append(f"  summary: {summary[:400]}")
+        attempt = None
+        try:
+            attempt = graph.latest_attempt_for(pred_id)
+        except (AttributeError, KeyError):
+            attempt = None
+        if attempt is not None and attempt.artifacts:
+            for artifact in attempt.artifacts[:8]:
+                digest = artifact.sha256[:16] if artifact.sha256 else "unknown"
+                lines.append(
+                    f"  artifact: {artifact.ref} size={artifact.size_bytes} sha256={digest} "
+                    f"from attempt={artifact.attempt_id or attempt.attempt_id}"
+                )
+    if len(lines) <= 3:
+        return ""
+    return "\n".join(lines)
+
+
+def task_spawn_args(node: TaskNode, *, graph: Any = None) -> dict[str, Any]:
     """Build spawn_subagent-compatible arguments from a TaskNode."""
     prompt = (node.description or node.title).strip()[:MAX_TASK_PROMPT_CHARS]
+    context = fanin_context(graph, node.task_id) if graph is not None else ""
+    if context:
+        prompt = (prompt + context)[:MAX_TASK_PROMPT_CHARS]
     args: dict[str, Any] = {"task": prompt}
     if node.model:
         args["model"] = node.model
@@ -321,6 +368,107 @@ def task_spawn_args(node: TaskNode) -> dict[str, Any]:
     if node.timeout_sec:
         args["timeout"] = node.timeout_sec
     return args
+
+
+def validate_task_spec(parent: Any, task: Any, *, index: int | None = None) -> None:
+    """Static preflight of one TaskNode spec before persisting a graph (T090).
+
+    Only *static* problems are rejected here — an unknown tool name, a tool
+    forbidden by the parent capability ceiling or MCP policy, a missing
+    preset, an unsupported sandbox, an unknown MCP server, an empty
+    description/prompt.  Dynamic conditions (provider temporarily unavailable,
+    runtime concurrency limit, transient API errors) stay checks at dispatch
+    time in ``resolve_spawn``.  Raising ``ValueError`` makes
+    ``task_graph_create`` / ``task_graph_replan`` fail before any write.
+    """
+    from one.core.task_graph import TaskNode
+
+    if not isinstance(task, TaskNode):
+        raise ValueError("validate_task_spec requires a TaskNode")
+    label = f"tasks[{index}]" if index is not None else f"task {task.task_id}"
+    # T090/L1: a task without a description has no deterministic prompt; the
+    # child would improvise paths instead of following the graph plan.
+    if not (task.description or "").strip():
+        raise ValueError(
+            f"{label} ({task.task_id}) requires a non-empty description: "
+            "the description is the subagent prompt and must state the goal and target paths"
+        )
+    if len((task.description or "").strip()) > MAX_TASK_PROMPT_CHARS:
+        raise ValueError(f"{label} ({task.task_id}) description exceeds {MAX_TASK_PROMPT_CHARS} chars")
+    active_tools = set(getattr(parent, "_active_tools", ()) or ())
+    active_mcp_tools = {
+        name for name in active_tools
+        if getattr(parent, "_mcp_manager", None) is not None
+        and parent._mcp_manager.has_tool(name)  # noqa: SLF001
+    }
+    policy = getattr(parent, "_tool_policy", None)
+    if task.tools is not None:
+        if len(task.tools) == 0:
+            raise ValueError(
+                f"{label} ({task.task_id}).tools must not be empty — omit it to inherit the parent's tools"
+            )
+        if len(task.tools) > MAX_TOOLS_PER_TASK:
+            raise ValueError(f"{label} ({task.task_id}).tools exceeds {MAX_TOOLS_PER_TASK} entries")
+        bad = [name for name in task.tools if name not in all_tools and name not in active_mcp_tools]
+        if bad:
+            raise ValueError(f"{label} ({task.task_id}): Unknown tools: {', '.join(bad)}")
+        forbidden = [name for name in task.tools if name not in active_tools]
+        if forbidden:
+            raise ValueError(
+                f"{label} ({task.task_id}) requests tools outside the parent tool set: "
+                + ", ".join(forbidden)
+            )
+        if policy is not None:
+            denied = [name for name in task.tools if not policy.permits(name)]
+            if denied:
+                raise ValueError(
+                    f"{label} ({task.task_id}) requests tools forbidden by the parent capability policy: "
+                    + ", ".join(denied)
+                )
+    if task.preset is not None:
+        try:
+            preset = discover_presets(getattr(parent.resource_loader, "agent_dir", None))[task.preset]
+        except KeyError as exc:
+            raise ValueError(f"{label} ({task.task_id}): Invalid preset {task.preset}") from exc
+        if preset.sandboxes:
+            raise ValueError(f"{label} ({task.task_id}): Preset requests unsupported sandboxes")
+        if policy is not None:
+            allowed, _ = parent._resolve_preset_tools(  # noqa: SLF001
+                preset, list(active_tools), policy
+            )
+            if not allowed:
+                raise ValueError(
+                    f"{label} ({task.task_id}): preset {task.preset} has no tools permitted by the parent policy"
+                )
+    if task.mcp_servers is not None:
+        manager = getattr(parent, "_mcp_manager", None)
+        known_servers: set[str] = set()
+        if manager is not None:
+            status = getattr(manager, "server_status", None)
+            if callable(status):
+                known_servers.update(row["name"] for row in status())
+            known_servers.update(t.server for t in manager.tools())
+        unknown = set(task.mcp_servers) - known_servers
+        if unknown:
+            raise ValueError(f"{label} ({task.task_id}): Unknown MCP servers: " + ", ".join(sorted(unknown)))
+        ceiling = getattr(parent, "_mcp_enabled_ceiling", None)
+        if isinstance(ceiling, (set, frozenset, list, tuple)) and ceiling:
+            outside = set(task.mcp_servers) - set(ceiling)
+            if outside:
+                raise ValueError(
+                    f"{label} ({task.task_id}) requests MCP servers outside the parent ceiling: "
+                    + ", ".join(sorted(outside))
+                )
+    if task.model is not None:
+        if not isinstance(task.model, str) or not task.model.strip():
+            raise ValueError(f"{label} ({task.task_id}): model must be a non-empty provider/model string")
+        if task.model.strip():
+            parser = getattr(parent, "_parse_subagent_model", None)
+            if callable(parser):
+                try:
+                    parser(task.model)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f"{label} ({task.task_id}): Model is invalid: {task.model}: {exc}") from exc
 
 
 class TaskDispatcher:
@@ -382,14 +530,43 @@ class TaskDispatcher:
         """Detached source identity for approval/parent-input events."""
         return {"taskId": task_id, "attemptId": attempt_id}
 
+    def capacity_diagnostics(self) -> dict[str, Any]:
+        """Report configured, run-scoped and effective concurrency plus reload facts (T092).
+
+        ``subagents.maxConcurrent`` is read from the settings manager that was
+        loaded when the session started; ``runBudget.maxActiveSubagents`` is
+        frozen in ``RunContext.limits`` at run start. Both apply "from the next
+        session or run" — neither reloads an active session/run. Zero in the run
+        limit means "no additional ceiling".
+        """
+        settings = self.parent.settings_manager
+        configured = max(1, settings.get_subagents_max_concurrent())
+        context = getattr(self.parent, "_run_context", None)  # noqa: SLF001
+        run_limit = int(context.limits.max_active_subagents) if context is not None else 0
+        effective = min(configured, run_limit) if run_limit else configured
+        loaded_at = None
+        loader = getattr(settings, "loaded_at", None)
+        if callable(loader):
+            from datetime import UTC, datetime
+
+            loaded_at = datetime.fromtimestamp(float(loader()), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        changed = False
+        checker = getattr(settings, "global_file_changed_after_load", None)
+        if callable(checker):
+            changed = bool(checker())
+        return {
+            "settingsMaxConcurrent": configured,
+            "configuredMaxConcurrent": configured,
+            "runMaxActiveSubagents": run_limit,
+            "effectiveMaxConcurrent": effective,
+            "configurationReloadedAt": loaded_at,
+            "settingsFileChangedAfterLoad": changed,
+            "reloadContract": "next_session_or_run",
+        }
+
     def capacity_limit(self) -> int:
         """Return the effective child-session concurrency limit for this session."""
-        settings = self.parent.settings_manager
-        limit = max(1, settings.get_subagents_max_concurrent())
-        context = getattr(self.parent, "_run_context", None)  # noqa: SLF001
-        if context is not None and context.limits.max_active_subagents:
-            limit = min(limit, context.limits.max_active_subagents)
-        return limit
+        return int(self.capacity_diagnostics()["effectiveMaxConcurrent"])
 
     def capacity_available(self) -> tuple[int, int]:
         """Return free slots (excluding executor-owned active tasks) and the limit."""
@@ -500,15 +677,20 @@ class TaskDispatcher:
                     self.parent._run_node_id, manager.session_id  # noqa: SLF001
                 ).node_id
             except ValueError as exc:
+                # A full RunContext capacity is a transient admission refusal,
+                # not a task failure: the executor pauses and retries dispatch
+                # when a slot frees (T094). Other admission failures stay typed.
+                capacity = "active subagent limit" in str(exc)
                 failure = TaskResult(
-                    ok=False, error_summary=str(exc), error_type="RunAdmissionError",
+                    ok=False, error_summary=str(exc),
+                    error_type="RunCapacityExceeded" if capacity else "RunAdmissionError",
                     external_state="none", session_id=manager.session_id,
                 )
                 emit_started()
                 emit_terminal(failure)
                 return failure
         try:
-            spec = resolve_spawn(self.parent, task_spawn_args(task))
+            spec = resolve_spawn(self.parent, task_spawn_args(task, graph=graph))
         except SubagentPolicyError as exc:
             # Defence in depth for a policy race after scheduler admission:
             # report a refused attempt with a typed reason so the graph can
@@ -596,7 +778,15 @@ class TaskDispatcher:
             store.save_graph(graph)
 
 
+def capacity_diagnostics(session: Any) -> dict[str, Any]:
+    """Detached capacity/reload diagnostics for a session (T092)."""
+    if not hasattr(session, "settings_manager"):
+        return {}
+    return TaskDispatcher(session).capacity_diagnostics()
+
+
 __all__ = [
-    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "create_child_session",
-    "resolve_spawn", "task_spawn_args",
+    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
+    "create_child_session", "fanin_context", "resolve_spawn", "task_spawn_args",
+    "validate_task_spec",
 ]

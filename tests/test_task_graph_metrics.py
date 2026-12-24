@@ -1,0 +1,166 @@
+"""Task DAG metrics/diagnostics: shared finished, both block kinds, lead time (T095/T097)."""
+# Copyright (c) 2026 picon
+# SPDX-License-Identifier: MIT
+# Source: https://github.com/noxgle/one
+from __future__ import annotations
+
+from itertools import permutations
+
+import pytest
+
+from one.core.task_graph import TaskAttempt, TaskDependency, TaskGraph, TaskNode, TaskStatus
+from one.core.task_graph_metrics import graph_diagnostics, graph_metrics
+from one.core.task_graph_scheduler import GraphScheduler
+from one.core.task_graph_validator import derived_states, graph_is_finished
+
+
+def _assert_finished_agreement(graph: TaskGraph) -> None:
+    expected = GraphScheduler().is_finished(graph)
+    assert graph_is_finished(graph) is expected
+    assert graph_metrics(graph)["finished"] is expected
+    assert graph_diagnostics(graph)["finished"] is expected
+
+
+def test_finished_agrees_for_success_completed_and_failed_conditions() -> None:
+    cases = [
+        # success chain, predecessor failed -> successor blocked_by_failure
+        TaskGraph(
+            "g", "s",
+            tasks=(TaskNode("a", "A", status=TaskStatus.FAILED), TaskNode("b", "B")),
+            dependencies=(TaskDependency("b", "a", "success"),),
+        ),
+        # failed-condition cleanup on a successful predecessor -> blocked_by_condition
+        TaskGraph(
+            "g", "s",
+            tasks=(TaskNode("a", "A", status=TaskStatus.COMPLETED), TaskNode("cleanup", "C")),
+            dependencies=(TaskDependency("cleanup", "a", "failed"),),
+        ),
+        # completed condition on a failed predecessor -> ready (not finished)
+        TaskGraph(
+            "g", "s",
+            tasks=(TaskNode("a", "A", status=TaskStatus.FAILED), TaskNode("any", "Any")),
+            dependencies=(TaskDependency("any", "a", "completed"),),
+        ),
+        # failed-condition cleanup that is runnable after failure -> not finished
+        TaskGraph(
+            "g", "s",
+            tasks=(TaskNode("a", "A", status=TaskStatus.FAILED), TaskNode("cleanup", "C")),
+            dependencies=(TaskDependency("cleanup", "a", "failed"),),
+        ),
+    ]
+    for graph in cases:
+        _assert_finished_agreement(graph)
+
+
+def test_finished_agrees_for_mixed_block_chains_and_permutations() -> None:
+    tasks = (
+        TaskNode("a", "A", status=TaskStatus.FAILED),
+        TaskNode("b", "B"),  # success-dep of failed a -> blocked_by_failure
+        TaskNode("c", "C"),  # success-dep of b -> blocked_by_failure (chain)
+        TaskNode("ok", "Ok", status=TaskStatus.COMPLETED),
+        TaskNode("cleanup", "Cleanup"),  # failed-dep of ok -> blocked_by_condition
+        TaskNode("after", "After"),  # dep of cleanup -> condition chain
+    )
+    dependencies = (
+        TaskDependency("b", "a", "success"),
+        TaskDependency("c", "b", "success"),
+        TaskDependency("cleanup", "ok", "failed"),
+        TaskDependency("after", "cleanup", "success"),
+    )
+    # Sampled permutations keep the test fast while covering order independence.
+    task_orders = list(permutations(tasks))[::40]
+    dep_orders = list(permutations(dependencies))[::3]
+    for task_order in task_orders:
+        for dep_order in dep_orders:
+            graph = TaskGraph("g", "s", tasks=task_order, dependencies=dep_order)
+            states = derived_states(graph)
+            assert states["b"]["derived"] == "blocked_by_failure"
+            assert states["c"]["derived"] == "blocked_by_failure"
+            assert states["cleanup"]["derived"] == "blocked_by_condition"
+            assert states["after"]["derived"] == "blocked_by_condition"
+            assert graph_is_finished(graph) is True
+            _assert_finished_agreement(graph)
+
+
+def test_finished_is_false_while_runnable_or_active_work_remains() -> None:
+    pending_ready = TaskGraph("g", "s", tasks=(TaskNode("a", "A"),))
+    assert graph_is_finished(pending_ready) is False
+    _assert_finished_agreement(pending_ready)
+    running = TaskGraph(
+        "g", "s", tasks=(TaskNode("a", "A", status=TaskStatus.RUNNING),),
+        attempts=(TaskAttempt("a1", "a", 1, status=TaskStatus.RUNNING),),
+    )
+    assert GraphScheduler().is_finished(running) is False
+    assert graph_metrics(running)["finished"] is False
+    waiting = TaskGraph("g", "s", tasks=(TaskNode("a", "A", status=TaskStatus.WAITING_FOR_PARENT_INPUT),))
+    assert GraphScheduler().is_finished(waiting) is False
+    assert graph_metrics(waiting)["finished"] is False
+
+
+def test_diagnostics_report_both_block_kinds_with_reason_and_predecessor() -> None:
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(
+            TaskNode("a", "A", status=TaskStatus.FAILED),
+            TaskNode("b", "B"),  # blocked_by_failure via a
+            TaskNode("ok", "Ok", status=TaskStatus.COMPLETED),
+            TaskNode("cleanup", "Cleanup"),  # blocked_by_condition via ok
+        ),
+        dependencies=(
+            TaskDependency("b", "a", "success"),
+            TaskDependency("cleanup", "ok", "failed"),
+        ),
+    )
+    diagnostics = graph_diagnostics(graph)
+    # Counts stay on the metric keys; detail lists are additive and separate.
+    assert diagnostics["blockedByFailure"] == 1
+    assert diagnostics["blockedByCondition"] == 1
+    failure_rows = diagnostics["blockedByFailureTasks"]
+    condition_rows = diagnostics["blockedByConditionTasks"]
+    assert [row["taskId"] for row in failure_rows] == ["b"]
+    assert failure_rows[0]["reason"] == "dependency_failed"
+    assert failure_rows[0]["predecessorTaskId"] == "a"
+    assert failure_rows[0]["derived"] == "blocked_by_failure"
+    assert [row["taskId"] for row in condition_rows] == ["cleanup"]
+    assert condition_rows[0]["reason"] == "condition_not_met:ok:failed"
+    assert condition_rows[0]["predecessorTaskId"] == "ok"
+    assert condition_rows[0]["condition"] == "failed"
+    assert condition_rows[0]["derived"] == "blocked_by_condition"
+    # Neither block class is represented as a failed task.
+    assert diagnostics["statusCounts"].get("failed") == 1
+    assert [row["taskId"] for row in diagnostics["blocked"]] == ["b"]
+
+
+def test_task_lead_time_and_deprecated_ready_wait_alias_share_one_value() -> None:
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(TaskNode("a", "A", created_at=10.0),),
+        attempts=(TaskAttempt("a1", "a", 1, status=TaskStatus.COMPLETED,
+                              started_at=13.0, ended_at=15.0),),
+    )
+    metrics = graph_metrics(graph)
+    assert metrics["taskLeadTimeSeconds"] == {"count": 1, "total": 3.0, "max": 3.0}
+    # Additive alias: identical value, not a second, differently-defined metric.
+    assert metrics["readyWaitSeconds"] == metrics["taskLeadTimeSeconds"]
+
+
+def test_lead_time_is_not_misreported_as_ready_wait_for_retries() -> None:
+    """The lead-time interval spans plan time to first start; retries do not add to it."""
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(TaskNode("a", "A", created_at=10.0),),
+        attempts=(
+            TaskAttempt("a1", "a", 1, status=TaskStatus.FAILED, started_at=20.0, ended_at=22.0),
+            TaskAttempt("a2", "a", 2, status=TaskStatus.COMPLETED, started_at=30.0, ended_at=35.0),
+        ),
+    )
+    metrics = graph_metrics(graph)
+    assert metrics["taskLeadTimeSeconds"]["total"] == 10.0
+    assert metrics["retryCount"] == 1
+
+
+@pytest.mark.parametrize("task_status", [TaskStatus.COMPLETED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED])
+def test_terminal_statuses_count_as_finished(task_status: TaskStatus) -> None:
+    graph = TaskGraph("g", "s", tasks=(TaskNode("a", "A", status=task_status),))
+    assert graph_is_finished(graph) is True
+    assert graph_metrics(graph)["finished"] is True

@@ -4,9 +4,10 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+from datetime import UTC
 from typing import Any
 
-from one.core.task_graph import TaskGraph, build_graph
+from one.core.task_graph import TaskGraph, attempt_counters, build_graph
 from one.core.task_graph_metrics import graph_diagnostics
 from one.core.task_graph_scheduler import GraphScheduler
 from one.core.task_graph_store import TaskGraphStore
@@ -34,6 +35,15 @@ def _validate_page(offset: Any, limit: Any) -> tuple[int, int]:
     return offset, limit
 
 
+def _utc_iso(timestamp: float | None) -> str | None:
+    """Runtime-formatted UTC ISO timestamp (never text from a child, T086)."""
+    if timestamp is None:
+        return None
+    from datetime import datetime
+
+    return datetime.fromtimestamp(float(timestamp), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
     """Return metadata for one or the latest persisted graph (no task rows)."""
     if graph_id is not None and (not isinstance(graph_id, str) or not graph_id):
@@ -45,9 +55,19 @@ def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
     if graph is None:
         return {"available": False}
     states = derived_states(graph)
-    return {"available": True, **graph.to_summary(),
-            "states": states,
-            "metrics": graph_diagnostics(graph, states=states)}
+    from one.core.task_dispatcher import capacity_diagnostics
+
+    diagnostics: dict[str, Any] = {
+        "available": True, **graph.to_summary(),
+        "states": states,
+        "metrics": graph_diagnostics(graph, states=states),
+    }
+    # T092: report configured/run/effective subagent concurrency and the
+    # reload contract alongside the graph summary (additive field).
+    capacity = capacity_diagnostics(session)
+    if capacity:
+        diagnostics["capacity"] = capacity
+    return diagnostics
 
 
 def graph_page(
@@ -75,12 +95,16 @@ def graph_page(
             "available": True, **metadata, "stale": True,
             "requestedRevision": revision, "tasks": [], "dependencies": [],
             "attempts": [], "offset": offset, "totalTasks": len(graph.tasks),
-            "nextOffset": None,
+            "nextOffset": None, "truncated": False, "hasMore": False,
+            "dependenciesTruncated": False, "totalDependencies": len(graph.dependencies),
         }
     states = derived_states(graph)
     attempts_by_task: dict[str, list[dict[str, Any]]] = {}
     for attempt in graph.attempts:
-        attempts_by_task.setdefault(attempt.task_id, []).append(attempt.to_dict())
+        row = attempt.to_dict()
+        row["startedAtUtc"] = _utc_iso(attempt.started_at)
+        row["endedAtUtc"] = _utc_iso(attempt.ended_at)
+        attempts_by_task.setdefault(attempt.task_id, []).append(row)
     tasks = graph.tasks[offset:offset + limit]
     task_rows: list[dict[str, Any]] = []
     for task in tasks:
@@ -91,12 +115,22 @@ def graph_page(
         row["dependencies"] = state.get("dependencies", [])
         row["dependents"] = state.get("dependents", [])
         row["attempts"] = attempts_by_task.get(task.task_id, [])
+        # T094: consistent attempt counters on every task row. Admission
+        # refusals never consume the retry budget.
+        row.update(attempt_counters(graph, task.task_id))
         task_rows.append(row)
-    dependencies = [dep.to_dict() for dep in graph.dependencies][:MAX_GRAPH_DEPENDENCY_PAGE]
+    all_dependencies = [dep.to_dict() for dep in graph.dependencies]
+    dependencies = all_dependencies[:MAX_GRAPH_DEPENDENCY_PAGE]
+    next_offset = offset + limit if offset + limit < len(graph.tasks) else None
     return {
         "available": True, **metadata, "stale": False,
         "offset": offset, "limit": limit, "totalTasks": len(graph.tasks),
-        "nextOffset": offset + limit if offset + limit < len(graph.tasks) else None,
+        # T096: explicit page indicators, not only nextOffset.
+        "nextOffset": next_offset,
+        "truncated": next_offset is not None,
+        "hasMore": next_offset is not None,
+        "dependenciesTruncated": len(all_dependencies) > MAX_GRAPH_DEPENDENCY_PAGE,
+        "totalDependencies": len(all_dependencies),
         "tasks": task_rows, "dependencies": dependencies,
         "states": states,
     }
@@ -116,6 +150,10 @@ def create_task_graph(
         str(getattr(session, "session_id", "") or "session"),
         tasks, title=title, graph_id=graph_id, dependencies=dependencies,
     )
+    from one.core.task_dispatcher import validate_task_spec
+
+    for index, task in enumerate(graph.tasks):
+        validate_task_spec(session, task, index=index)
     store = _store(session, create=True)
     if store is not None:
         store.save_graph(graph)

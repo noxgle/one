@@ -38,7 +38,33 @@ subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
 `GraphScheduler` is deterministic code (no model calls): ready tasks are
 ordered by priority, creation order and `task_id`, subject to available
 subagent capacity (`subagents.maxConcurrent` and
-`runBudget.maxActiveSubagents`), deadline and budget. `TaskDispatcher` reuses
+`runBudget.maxActiveSubagents`), deadline and budget.
+
+### Concurrency limit contract and diagnostics
+
+`subagents.maxConcurrent` is read from the settings manager loaded when the
+session starts. Writing it from another process (for example `one config`)
+does **not** refresh a live session, and `runBudget.maxActiveSubagents` is
+frozen into `RunContext.limits` when the run starts. Both therefore take effect
+from the **next session or run**, never mid-session or mid-run; lowering a
+limit never cancels children already running — it only restricts new
+dispatches.
+
+`GET /task graph` (`graph_summary` / `get_task_graph`) reports an additive
+`capacity` object, built by `TaskDispatcher.capacity_diagnostics()`:
+
+| Field | Meaning |
+| --- | --- |
+| `configuredMaxConcurrent` / `settingsMaxConcurrent` | `subagents.maxConcurrent` from the loaded settings (minimum 1) |
+| `runMaxActiveSubagents` | frozen `RunLimits.max_active_subagents` (`0` = no additional run ceiling) |
+| `effectiveMaxConcurrent` | `min(configured, run)` when the run limit is positive, otherwise `configured` |
+| `configurationReloadedAt` | UTC time the settings layers were loaded (never updated by another process) |
+| `settingsFileChangedAfterLoad` | `true` when `settings.json` changed on disk since load — restart the session to apply it |
+| `reloadContract` | `next_session_or_run` |
+
+With `settingsMaxConcurrent=4` and `runMaxActiveSubagents=2`, the reported
+`effectiveMaxConcurrent` is `2`; the scheduler admits only new dispatches up to
+that limit and never cancels a running child to enforce a smaller value. `TaskDispatcher` reuses
 the existing subagent lifecycle (presets, models, tools, MCP policies, depth
 and concurrency limits, watchdogs and cleanup) through the same shared
 construction as `spawn_subagent`. `TaskGraphExecutor` reacts to each completed
@@ -54,6 +80,29 @@ redispatched until that time. Unknown external state (for example a timeout or
 a crash) is never treated as success and never retried or resumed automatically.
 After a restart, leftover `running` attempts become `interrupted` with
 `external_state=unknown`.
+
+### Retry disposition and attempt counters
+
+Whether a failed attempt may consume the next try is decided by the runtime
+classification `retry_disposition` (stored on every `TaskAttempt`), not by
+inferring it from `external_state`:
+
+| Disposition | Errors | Auto-retry | Counts toward `maxAttempts` |
+| --- | --- | --- | --- |
+| `retryable` | transient provider/API failure (`SubagentTransientError`) or a clean `GoalNotSatisfied` (`external_state=known`) | up to `maxAttempts`, honouring `retryBackoffSec` | yes |
+| `permanent` | `SubagentProviderUnavailable`, `InvalidTaskGraph`, `TaskGraphUnavailable`, `RunAdmissionError` | no — the task fails fast with the remaining budget visible | yes |
+| `unknown_external_state` | timeout, crash, cancellation, missing `finish` (`IncompleteExecution`) | no — requires reconciliation / `resume_task` refusal | yes |
+| `not_applicable` | success, cancellation, or admission refusal (`subagents_disabled`, `RunCapacityExceeded`) | refusal keeps the task `pending`, no logical try | no |
+
+A clean child `finish(goal_success=false)` now maps to `external_state=known`
+(previously `unknown`), so `maxAttempts` retries and `resume_task` work. A
+`RunContext` capacity exhaustion is `RunCapacityExceeded`: the attempt is
+recorded as an interrupted admission refusal, the task stays `pending`, the
+executor pauses briefly and tries again — it is never mistaken for a task
+failure. `task_graph_status` and every task row/summary expose consistent
+`attemptsUsed`, `attemptsRemaining`, `maxAttempts` and `retryDisposition`;
+`graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
+`attemptBudgetExhaustedTasks`.
 
 ### graph lifecycle and the resume contract
 
@@ -99,6 +148,41 @@ persists the plan without starting any work. The store refuses to write a
 snapshot older than the stored revision, so an in-flight executor cannot erase
 a replan.
 
+### Page indicators and status ergonomics
+
+`graph_page()` / `task_graph_status` / `get_task_graph_page` return explicit
+page indicators instead of relying on a bare `nextOffset`: `truncated`,
+`hasMore`, `nextOffset`, `totalTasks`, `totalDependencies` and
+`dependenciesTruncated`. The `task_graph_status` tool payload also carries
+`truncated`, `hasMore`, `nextOffset` and `pageInstruction`; when more tasks
+remain, the plain-text content starts with an instruction naming the exact
+`offset` to request next, so an agent cannot silently act on a partial page.
+Dependencies stay bounded by `MAX_GRAPH_DEPENDENCY_PAGE` with an explicit
+truncation flag.
+
+### Shared `finished` and block diagnostics
+
+`graph_is_finished()` is the single definition of "no further work can run
+without a replan", shared by `GraphScheduler.is_finished()`, `graph_metrics`,
+RPC and TUI. It treats both `blocked_by_failure` and `blocked_by_condition`
+(plus terminal statuses) as finished, so the metric and the scheduler can
+never disagree.
+
+`graph_diagnostics()` reports both block classes separately, preserving the
+semantic difference: `blockedByFailure`/`blockedByCondition` remain counts and
+`blockedByFailureTasks`/`blockedByConditionTasks` are detail lists with
+`taskId`, `derived`, `reason`, `predecessorTaskId` and `condition`. Neither
+kind is presented as a failed task; the legacy `blocked` list is kept for
+existing consumers (failed class only).
+
+### Lead time versus ready wait
+
+`graph_metrics().taskLeadTimeSeconds` measures the interval from task creation
+(plan time) to the first attempt start. It is **not** the time spent in
+`derived=ready`, and retries do not add to it. The previous key
+`readyWaitSeconds` is kept as a deprecated additive alias with the identical
+value; it will be removed in a future breaking release.
+
 ### Explicit resume
 
 `resume_task` (RPC, and `POST /v1/runs/{run_id}/tasks/{task_id}/resume` in FONE)
@@ -121,6 +205,29 @@ Only the top-level Main Agent may create or replan a graph. The tools are
 `task_graph_create` (validated plan, optionally executed), `task_graph_status`
 (read-only) and `task_graph_replan` (controlled changes to pending parts).
 Subagents do not see the mutation tools and execution checks reject them too.
+
+### Task specification contract
+
+`task_graph_create` and `task_graph_replan` run the same static preflight
+(`validate_task_spec`) before anything is written to the `TaskGraphStore`, so a
+bad plan never leaves a persisted revision that can only fail at dispatch:
+
+- `description` is required and must be non-empty — it becomes the child prompt,
+  so it has to name the goal and the target paths. A title alone is rejected.
+- `tools` must be non-empty when present and every name must be active in the
+  parent session and permitted by the parent capability policy; `preset` must
+  exist and not request sandboxes; `mcpServers` must be known servers inside the
+  parent MCP ceiling; `model` must be a valid `provider/model` pair.
+- Only *static* errors fail preflight. Provider availability, runtime
+  concurrency and transient API failures remain dispatch-time checks in
+  `resolve_spawn`, and the runtime re-checks the tool set at dispatch, so a
+  change between create and execution is still enforced.
+
+`dependsOn` has a single contract everywhere: a task id or a list of ids, both
+in `tasks[].dependsOn` and in `dependencies[].dependsOn`. A list is normalized
+by one shared helper (`dependency_edges`) into one `TaskDependency` per id for
+create, replan, RPC and TUI consumers; a malformed value produces an explicit
+message instead of an ID-validation error caused by casting a list to a string.
 
 RPC commands added in ONE:
 

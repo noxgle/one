@@ -28,6 +28,7 @@ import re
 import time
 from dataclasses import dataclass
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 
 from one.core.provider_login import _redact_credentials
@@ -45,6 +46,8 @@ MAX_ATTEMPT_ID_CHARS = 320
 MAX_TOOLS_PER_TASK = 32
 MAX_URL_CHARS = 2048
 MAX_ARTIFACT_REF_CHARS = 2048
+MAX_REPORT_ERRORS = 8
+MAX_REPORT_FIELDS = 32
 
 _TASK_ID_RE = re.compile(rf"^[A-Za-z0-9_.:-]{{1,{MAX_ID_CHARS}}}$")
 
@@ -86,6 +89,75 @@ def validate_task_id(value: Any, *, field_name: str = "task_id") -> str:
 
 DEPENDENCY_CONDITIONS = frozenset({"success", "completed", "failed"})
 
+# T094: explicit runtime retry classification, independent of external_state.
+# ``retryable`` consumes the maxAttempts budget, ``permanent`` fails fast
+# without another attempt, ``unknown_external_state`` never retries
+# automatically and requires reconciliation, and ``not_applicable`` marks
+# outcomes that are not logical task failures (success, cancellation, an
+# admission refusal such as subagents_disabled or a lost capacity race).
+RETRY_DISPOSITIONS = frozenset({
+    "retryable", "permanent", "unknown_external_state", "not_applicable",
+})
+PERMANENT_RETRY_ERROR_TYPES = frozenset({
+    "SubagentProviderUnavailable", "InvalidTaskGraph", "TaskGraphUnavailable",
+    "RunAdmissionError",
+})
+REFUSAL_RETRY_ERROR_TYPES = frozenset({"subagents_disabled", "RunCapacityExceeded"})
+# A transient provider/API failure that exhausted (or had disabled) in-child
+# retries; the graph-level retry budget applies with retryBackoffSec.
+TRANSIENT_RETRY_ERROR_TYPES = frozenset({"SubagentTransientError"})
+
+
+def attempt_counts_toward_budget(attempt: TaskAttempt) -> bool:
+    """False for admission refusals (they are not a logical task try)."""
+    return not (
+        attempt.status is TaskStatus.INTERRUPTED
+        and attempt.error_type in REFUSAL_RETRY_ERROR_TYPES
+    )
+
+
+def attempt_counters(graph: TaskGraph, task_id: str) -> dict[str, Any]:
+    """Consistent ``attemptsUsed``/``attemptsRemaining``/``maxAttempts`` (T094)."""
+    task = graph.task(task_id)
+    used = sum(1 for attempt in graph.attempts_for(task_id)
+               if attempt_counts_toward_budget(attempt))
+    remaining = max(0, task.max_attempts - used)
+    latest = graph.latest_attempt_for(task_id)
+    return {
+        "attemptsUsed": used,
+        "attemptsRemaining": remaining,
+        "maxAttempts": task.max_attempts,
+        "retryDisposition": latest.retry_disposition if latest is not None else None,
+    }
+
+
+def classify_retry_disposition(
+    *,
+    ok: bool,
+    cancelled: bool = False,
+    timed_out: bool = False,
+    error_type: str | None = None,
+    external_state: str = "none",
+) -> str:
+    """Return the runtime-controlled retry disposition for one outcome (T094).
+
+    Priority: success/refusal/cancellation are not task failures, unknown
+    external state (timeout, crash, missing finish) never auto-retries,
+    configuration/admission failures are permanent, everything else is a
+    transient failure eligible for another attempt up to ``maxAttempts``.
+    """
+    if ok:
+        return "not_applicable"
+    if error_type in REFUSAL_RETRY_ERROR_TYPES:
+        return "not_applicable"
+    if timed_out or cancelled or external_state == "unknown":
+        return "unknown_external_state"
+    if error_type in PERMANENT_RETRY_ERROR_TYPES:
+        return "permanent"
+    # Both transient provider errors and unclassified runtime failures are
+    # retryable up to maxAttempts.
+    return "retryable"
+
 
 def validate_condition(value: Any) -> str:
     if value not in DEPENDENCY_CONDITIONS:
@@ -112,20 +184,65 @@ class TaskDependency:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> TaskDependency:
+        depends = raw.get("dependsOn")
+        if isinstance(depends, list):
+            raise ValueError(
+                "dependsOn must be a single task id string; use dependency_edges() to expand a list"
+            )
         return cls(
             task_id=str(raw.get("taskId", "")),
-            depends_on=str(raw.get("dependsOn", "")),
+            depends_on=str(depends if depends is not None else ""),
             condition=str(raw.get("condition", "success")),
         )
 
 
+def dependency_edges(raw: dict[str, Any], *, index: int | None = None) -> list[TaskDependency]:
+    """Normalize one dependency spec into TaskDependency rows (T091).
+
+    ``dependencies[].dependsOn`` accepts a single task id (string) or a list
+    of ids — a list expands into one edge per id, matching ``tasks[].dependsOn``.
+    The error for a malformed value is explicit instead of the raw
+    ``invalid characters`` validation from casting a list to a string.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("dependencies entries must be objects")
+    task_id = raw.get("taskId", raw.get("task_id"))
+    depends = raw.get("dependsOn", raw.get("depends_on"))
+    condition = raw.get("condition", "success")
+    where = f"dependencies[{index}]" if index is not None else f"dependency for {task_id}"
+    if isinstance(depends, str):
+        ids: list[Any] = [depends]
+    elif isinstance(depends, list):
+        if not depends:
+            raise ValueError(f"{where}.dependsOn must not be an empty list")
+        if not all(isinstance(item, str) for item in depends):
+            raise ValueError(f"{where}.dependsOn must be a string or a list of task id strings")
+        ids = list(depends)
+    else:
+        raise ValueError(f"{where}.dependsOn must be a task id string or a list of task id strings")
+    return [TaskDependency(str(task_id or ""), dep, condition) for dep in ids]
+
+
 @dataclass(slots=True)
 class ArtifactRef:
+    """One verifiable file artifact observed by the runtime (T085).
+
+    ``sha256``, ``mtime`` and ``observed_at`` are read from the filesystem by
+    the runtime when the attempt is finalized — never taken from the child's
+    free-text report.  ``task_id``/``attempt_id`` bind each entry to its owner
+    so a replan or a second attempt cannot rewrite an earlier manifest.
+    """
+
     kind: str
     ref: str
     label: str = ""
     media_type: str = ""
     size_bytes: int | None = None
+    sha256: str | None = None
+    mtime: float | None = None
+    observed_at: float | None = None
+    task_id: str | None = None
+    attempt_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.kind, str) or not self.kind.strip() or len(self.kind) > 64:
@@ -140,10 +257,26 @@ class ArtifactRef:
             if type(self.size_bytes) is not int or self.size_bytes < 0:
                 raise ValueError("artifact size_bytes must be a non-negative integer or None")
             self.size_bytes = min(self.size_bytes, 10**18)
+        if self.sha256 is not None:
+            if not isinstance(self.sha256, str) or len(self.sha256) != 64:
+                raise ValueError("artifact sha256 must be a 64-char hex digest or None")
+            self.sha256 = self.sha256.lower()
+        for name in ("mtime", "observed_at"):
+            value = getattr(self, name)
+            if value is not None:
+                if isinstance(value, bool) or not isinstance(value, (int, float)):
+                    raise ValueError(f"artifact {name} must be a timestamp or None")
+                setattr(self, name, float(value))
+        if self.task_id is not None:
+            self.task_id = validate_task_id(self.task_id, field_name="artifact task_id")
+        if self.attempt_id is not None:
+            self.attempt_id = bounded_redacted(self.attempt_id, MAX_ATTEMPT_ID_CHARS)
 
     def to_dict(self) -> dict[str, Any]:
         return {"kind": self.kind, "ref": self.ref, "label": self.label,
-                "mediaType": self.media_type, "sizeBytes": self.size_bytes}
+                "mediaType": self.media_type, "sizeBytes": self.size_bytes,
+                "sha256": self.sha256, "mtime": self.mtime, "observedAt": self.observed_at,
+                "taskId": self.task_id, "attemptId": self.attempt_id}
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> ArtifactRef:
@@ -153,7 +286,65 @@ class ArtifactRef:
             label=raw.get("label", ""),
             media_type=raw.get("mediaType", raw.get("media_type", "")),
             size_bytes=raw.get("sizeBytes", raw.get("size_bytes")),
+            sha256=raw.get("sha256"),
+            mtime=raw.get("mtime"),
+            observed_at=raw.get("observedAt", raw.get("observed_at")),
+            task_id=raw.get("taskId", raw.get("task_id")),
+            attempt_id=raw.get("attemptId", raw.get("attempt_id")),
         )
+
+
+def observe_artifact(
+    path: str | Path,
+    *,
+    cwd: str | Path | None = None,
+    task_id: str | None = None,
+    attempt_id: str | None = None,
+    label: str = "",
+    kind: str = "file",
+    now: float | None = None,
+    max_bytes: int = 64 * 1024 * 1024,
+) -> ArtifactRef | None:
+    """Read artifact facts from the filesystem (never from model text).
+
+    Returns ``None`` when the path is missing, not a regular file or larger
+    than *max_bytes*; callers fall back to a plain reference with unknown
+    metadata.  Reads are bounded so a manifest cannot stall a run.
+    """
+    import hashlib
+    from pathlib import Path as _Path
+
+    candidate = _Path(path)
+    if not candidate.is_absolute() and cwd is not None:
+        candidate = _Path(cwd) / candidate
+    try:
+        info = candidate.stat()
+    except OSError:
+        return None
+    if not candidate.is_file():
+        return None
+    if info.st_size > max_bytes:
+        return None
+    digest = hashlib.sha256()
+    try:
+        with candidate.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(65536), b""):
+                digest.update(chunk)
+    except OSError:
+        return None
+    display = str(candidate)
+    if cwd is not None:
+        try:
+            display = str(candidate.resolve().relative_to(_Path(cwd).resolve()))
+        except (OSError, ValueError):
+            display = str(candidate)
+    return ArtifactRef(
+        kind=kind, ref=display, label=label or candidate.name,
+        media_type="", size_bytes=int(info.st_size),
+        sha256=digest.hexdigest(), mtime=float(info.st_mtime),
+        observed_at=time.time() if now is None else float(now),
+        task_id=task_id, attempt_id=attempt_id,
+    )
 
 
 @dataclass(slots=True)
@@ -267,6 +458,44 @@ class TaskNode:
         )
 
 
+def validate_task_report(report: Any) -> list[str]:
+    """Deterministic, code-free validation of a child's JSON report (T087).
+
+    Rules are structural only: a ``<name>Count`` counter must equal the length
+    of the matching ``<name>``/``<name>s``/``<name>es`` list, counters must be
+    non-negative integers (not booleans) and string ids must be non-empty.
+    Returns a bounded list of human-readable errors; empty means valid.
+    """
+    errors: list[str] = []
+    if report is None:
+        return errors
+    if not isinstance(report, dict):
+        return ["report must be a JSON object"]
+    if len(report) > MAX_REPORT_FIELDS:
+        errors.append(f"report has more than {MAX_REPORT_FIELDS} fields")
+    for key, value in list(report.items())[:MAX_REPORT_FIELDS]:
+        if not isinstance(key, str):
+            errors.append("report keys must be strings")
+            continue
+        if key.endswith("Count"):
+            stem = key[:-5]
+            if type(value) is not int or value < 0:
+                errors.append(f"{key} must be a non-negative integer")
+                continue
+            for candidate in (stem, stem + "s", stem + "es", stem + "ies"):
+                items = report.get(candidate)
+                if isinstance(items, list):
+                    if value != len(items):
+                        errors.append(f"{key}={value} does not match len({candidate})={len(items)}")
+                    break
+        elif key.lower().endswith("id") and not key.endswith("Ids"):
+            if not isinstance(value, str) or not value.strip():
+                errors.append(f"{key} must be a non-empty string")
+        elif isinstance(value, float) and (value != value or value in (float("inf"), float("-inf"))):
+            errors.append(f"{key} must be a finite number")
+    return errors[:MAX_REPORT_ERRORS]
+
+
 @dataclass(slots=True)
 class TaskAttempt:
     attempt_id: str
@@ -283,6 +512,20 @@ class TaskAttempt:
     artifacts: tuple[ArtifactRef, ...] = ()
     external_state: str = "none"
     timed_out: bool = False
+    report: dict[str, Any] | None = None
+    report_errors: tuple[str, ...] = ()
+    report_verified: bool | None = None
+    retry_disposition: str | None = None
+
+    @property
+    def report_status(self) -> str:
+        if self.report is None:
+            return "absent"
+        if self.report_errors:
+            return "invalid"
+        if self.report_verified is False:
+            return "unverified"
+        return "valid"
 
     def __post_init__(self) -> None:
         if (not isinstance(self.attempt_id, str) or not self.attempt_id.strip()
@@ -306,6 +549,28 @@ class TaskAttempt:
             self.error_type = bounded_redacted(self.error_type, 128) or None
         if self.external_state not in {"none", "known", "unknown"}:
             raise ValueError("attempt external_state must be none, known or unknown")
+        if self.report is not None and not isinstance(self.report, dict):
+            raise ValueError("attempt report must be a dict or None")
+        if self.report is None:
+            self.report_errors = ()
+            if self.report_verified is not None:
+                raise ValueError("attempt report_verified requires a report")
+        else:
+            import json as _json
+
+            encoded = _json.dumps(self.report, ensure_ascii=False, sort_keys=True)
+            if len(encoded) > 16_000:
+                raise ValueError("attempt report is too large")
+            self.report = _json.loads(encoded)
+            errors = validate_task_report(self.report)
+            if self.report_errors:
+                errors = list(self.report_errors)
+            self.report_errors = tuple(errors)[:MAX_REPORT_ERRORS]
+        if self.report_verified not in (None, True, False):
+            raise ValueError("attempt report_verified must be a bool or None")
+        if self.retry_disposition is not None and self.retry_disposition not in RETRY_DISPOSITIONS:
+            raise ValueError("attempt retry_disposition must be one of: "
+                             + ", ".join(sorted(RETRY_DISPOSITIONS)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -315,6 +580,8 @@ class TaskAttempt:
             "summary": self.summary, "errorSummary": self.error_summary, "errorType": self.error_type,
             "artifacts": [item.to_dict() for item in self.artifacts],
             "externalState": self.external_state, "timedOut": self.timed_out,
+            "retryDisposition": self.retry_disposition,
+            "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
         }
 
     @classmethod
@@ -339,6 +606,10 @@ class TaskAttempt:
             artifacts=artifacts,
             external_state=str(raw.get("externalState", raw.get("external_state", "none"))),
             timed_out=bool(raw.get("timedOut", raw.get("timed_out", False))),
+            report=raw.get("report") if isinstance(raw.get("report"), dict) else None,
+            report_errors=tuple(raw.get("reportErrors") or ()),
+            report_verified=raw.get("reportVerified"),
+            retry_disposition=raw.get("retryDisposition", raw.get("retry_disposition")),
         )
 
 
@@ -356,8 +627,37 @@ class TaskResult:
     external_state: str = "none"
     timed_out: bool = False
     cancelled: bool = False
+    report: dict[str, Any] | None = None
+    report_errors: tuple[str, ...] = ()
+    report_verified: bool | None = None
+
+    @property
+    def report_status(self) -> str:
+        """``absent`` | ``valid`` | ``invalid`` | ``unverified``."""
+        if self.report is None:
+            return "absent"
+        if self.report_errors:
+            return "invalid"
+        if self.report_verified is False:
+            return "unverified"
+        return "valid"
 
     def __post_init__(self) -> None:
+        if self.report is not None:
+            if not isinstance(self.report, dict):
+                raise ValueError("TaskResult.report must be a dict or None")
+            import json as _json
+
+            encoded = _json.dumps(self.report, ensure_ascii=False, sort_keys=True)
+            if len(encoded) > 16_000:
+                raise ValueError("TaskResult.report is too large")
+            object.__setattr__(self, "report", _json.loads(encoded))
+            errors = validate_task_report(self.report)
+            object.__setattr__(self, "report_errors", tuple(errors))
+        elif self.report_errors:
+            raise ValueError("TaskResult.report_errors requires a report")
+        if self.report_verified not in (None, True, False):
+            raise ValueError("TaskResult.report_verified must be a bool or None")
         if type(self.ok) is not bool:
             raise ValueError("TaskResult.ok must be a bool")
         if not isinstance(self.artifacts, (list, tuple)) or len(self.artifacts) > MAX_ARTIFACTS_PER_ATTEMPT:
@@ -378,6 +678,8 @@ class TaskResult:
             "sessionId": self.session_id, "runNodeId": self.run_node_id,
             "externalState": self.external_state, "timedOut": self.timed_out,
             "cancelled": self.cancelled,
+            "reportStatus": self.report_status,
+            "reportErrors": list(self.report_errors),
         }
 
     @classmethod
@@ -389,13 +691,31 @@ class TaskResult:
         if raw_ok:
             error_text = None
             error_type = None
+        artifacts: tuple[ArtifactRef, ...] = ()
+        raw_artifacts = payload.get("artifacts")
+        if isinstance(raw_artifacts, list):
+            parsed: list[ArtifactRef] = []
+            for item in raw_artifacts[:MAX_ARTIFACTS_PER_ATTEMPT]:
+                if isinstance(item, ArtifactRef):
+                    parsed.append(item)
+                elif isinstance(item, dict) and item.get("ref"):
+                    try:
+                        parsed.append(ArtifactRef.from_dict(item))
+                    except ValueError:
+                        continue
+            artifacts = tuple(parsed)
         external = payload.get("externalState")
         if external not in {"none", "known", "unknown"}:
             if raw_ok:
                 external = "none"
+            elif error_type in {"GoalNotSatisfied", "SubagentTransientError"}:
+                # Clean finish without goal success, or a transient provider
+                # error after in-child retries: effects are inspectable and
+                # the graph may retry up to maxAttempts.
+                external = "known"
             elif error_type in {"SubagentProviderUnavailable", "InvalidTaskGraph",
                                "TaskGraphUnavailable", "RunAdmissionError",
-                               "subagents_disabled"}:
+                               "RunCapacityExceeded", "subagents_disabled"}:
                 external = "none"
             else:
                 external = "unknown"
@@ -403,16 +723,34 @@ class TaskResult:
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
         if timed_out:
             external = "unknown"
+        # L3/T094: an older/over-broad "unknown" from the child lifecycle must
+        # not hide a cleanly classified outcome: a finished goal-failure or a
+        # transient provider error is known and inspectable.
+        if (not timed_out and not cancelled and external == "unknown"
+                and error_type in {"GoalNotSatisfied", "SubagentTransientError"}):
+            external = "known"
+        raw_report = payload.get("report")
+        report: dict[str, Any] | None = None
+        if isinstance(raw_report, dict):
+            try:
+                report = dict(raw_report)
+            except Exception:
+                report = None
         return cls(
             ok=raw_ok and not timed_out and not cancelled,
             summary=str(payload.get("summary") or payload.get("output") or ""),
             error_summary=str(error_text or ""),
             error_type=str(error_type) if error_type else None,
+            artifacts=artifacts,
             session_id=str(payload["sessionId"]) if payload.get("sessionId") else None,
             run_node_id=run_node_id,
             external_state=external,
             timed_out=timed_out,
             cancelled=cancelled,
+            report=report,
+            report_errors=tuple(validate_task_report(report)) if report is not None else (),
+            report_verified=payload.get("reportVerified")
+            if payload.get("reportVerified") in (None, True, False) else None,
         )
 
 
@@ -613,14 +951,12 @@ def build_graph(
     deps: list[TaskDependency] = []
     seen_edges: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_deps):
-        if not isinstance(raw, dict):
-            raise ValueError(f"dependencies[{index}] must be an object")
-        dep = TaskDependency.from_dict(raw)
-        edge = (dep.task_id, dep.depends_on)
-        if edge in seen_edges:
-            raise ValueError(f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}")
-        seen_edges.add(edge)
-        deps.append(dep)
+        for dep in dependency_edges(raw, index=index):
+            edge = (dep.task_id, dep.depends_on)
+            if edge in seen_edges:
+                raise ValueError(f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}")
+            seen_edges.add(edge)
+            deps.append(dep)
     graph = TaskGraph(
         graph_id=graph_id or f"graph-{uuid4().hex[:16]}",
         session_id=session_id,
@@ -642,6 +978,7 @@ __all__ = [
     "ACTIVE_TASK_STATUSES", "ArtifactRef", "DEPENDENCY_CONDITIONS", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
     "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
     "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
-    "TaskResult", "TaskStatus", "bounded_redacted", "build_graph", "new_task_node",
-    "validate_task_id",
+    "TaskResult", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
+    "attempt_counts_toward_budget", "attempt_counters", "bounded_redacted", "build_graph",
+    "classify_retry_disposition", "new_task_node", "validate_task_id",
 ]

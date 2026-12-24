@@ -8,6 +8,67 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG quality wave (L2–L6, D1–D3)** — second review follow-up on the
+  Task DAG work, additive and user-visible:
+  - **Verifiable artifact manifest (T085).** `ArtifactRef` now carries
+    `sha256`, `mtime`, `observedAt`, `taskId` and `attemptId`; the runtime
+    observes files written/edited by a child from the filesystem and attaches
+    them to the subagent payload. Older attempts keep their own manifest.
+    Store schema v3 persists the fields.
+  - **Runtime attempt timestamps (T086).** Attempt start/end in graph pages
+    come from runtime `TaskAttempt` fields (`startedAtUtc`/`endedAtUtc`), never
+    from child text.
+  - **Structured report validation (T087).** `finish` accepts an optional
+    structured `report`; `validate_task_report()` checks counters against list
+    lengths structurally (no code evaluation). `TaskResult`/`TaskAttempt`
+    persist `reportStatus`/`reportErrors` and never present an unverified
+    child text as a fact.
+  - **Fan-in evidence (T088).** Fan-in prompt context labels predecessor
+    summaries `UNVERIFIED` and lists artifact refs with sha256/size/attempt;
+    `graph_diagnostics` flags fan-in report tasks without a dedicated verify
+    ancestor (`unverifiedReports`).
+  - **Task spec preflight (T090).** `validate_task_spec()` runs before any
+    `task_graph_create`/`task_graph_replan` write: non-empty `description`
+    (the child prompt, closing the empty-description gap), active + policy
+    tools, existing preset without sandboxes, known MCP servers inside the
+    parent ceiling and a valid `provider/model`. Dynamic checks stay at
+    dispatch. A bad plan no longer persists a revision that can only fail later.
+  - **One `dependsOn` contract (T091).** Both `tasks[].dependsOn` and
+    `dependencies[].dependsOn` accept a task id or a list of ids, normalized by
+    one helper (`dependency_edges`) into one edge per id for create, replan,
+    RPC and TUI; malformed values produce an explicit message.
+  - **`maxConcurrent` contract and diagnostics (T092).** Changing
+    `subagents.maxConcurrent` from another process applies from the next
+    session or run (never reloads an active session/run) and lowering it never
+    cancels running children. `get_task_graph` reports a `capacity` object
+    (`configuredMaxConcurrent`, `runMaxActiveSubagents`,
+    `effectiveMaxConcurrent`, `configurationReloadedAt`,
+    `settingsFileChangedAfterLoad`, `reloadContract`).
+  - **Explicit retry disposition (T093, T094).** Retry is no longer inferred
+    from `external_state`: `classify_retry_disposition()` yields `retryable`,
+    `permanent`, `unknown_external_state` or `not_applicable`, persisted on
+    every attempt (schema v4). A clean `finish(goal_success=false)` is now
+    `external_state=known` and retryable, a permanent
+    `SubagentProviderUnavailable` fails fast, and transient provider errors are
+    retryable under `maxAttempts` with `retryBackoffSec`. `subagents_disabled`
+    and a new `RunCapacityExceeded` admission refusal never consume a retry;
+    the executor pauses briefly on a full `RunContext` capacity instead of
+    failing the task. Task rows/apply_result report `attemptsUsed`,
+    `attemptsRemaining`, `maxAttempts` and `retryDisposition`.
+  - **Shared `finished` and block diagnostics (T095).** `graph_is_finished()`
+    is the single definition shared by the scheduler, metrics, RPC and TUI
+    (now including `blocked_by_condition`). `graph_diagnostics()` exposes
+    `blockedByFailureTasks`/`blockedByConditionTasks` with reason, predecessor
+    and condition, keeping the counts and the legacy `blocked` list.
+  - **Status pagination (T096).** `graph_page()` adds `truncated`, `hasMore`,
+    `dependenciesTruncated` and `totalDependencies`; `task_graph_status`
+    returns them at top level plus a `pageInstruction` and prefixes the text
+    content with the exact next `offset`. The TUI `/graph` summary notes more
+    pages.
+  - **`taskLeadTimeSeconds` (T097).** Metrics expose `taskLeadTimeSeconds`
+    (task creation to first attempt start); `readyWaitSeconds` stays as a
+    documented deprecated alias with the identical value.
+
 - **Task DAG Phase 9 review fixes (P9-001…P9-005)** — pre-merge corrections to
   the Phase 9 work, no architectural change:
   - **Truthful resume (P9-001).** A finished run no longer hides a resume: the
