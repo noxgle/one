@@ -283,7 +283,7 @@ End the task with a terminal summary and success flag. When ask_user is availabl
 
 Default list: yes.
 
-Prompt syntax: `{summary, goal_success, report?}  # terminal task result with full summary or answer; report is an optional structured JSON object validated by the runtime (counters must match list lengths); do not use summary to ask for missing information when ask_user is available`
+Prompt syntax: `{summary, goal_success, report?}  # terminal task result; report is optional JSON with matching counters; do not ask if ask_user is available`
 
 ```json
 {
@@ -625,7 +625,7 @@ Create a durable Task DAG plan (tasks with dependencies) and execute it through 
 
 Default list: yes.
 
-Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn (id or [ids]), condition?}]} # dependency condition is success|completed|failed (closed set; failed enables cleanup/compensation tasks) # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
+Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # condition is success|completed|failed (failed enables cleanup tasks); dependencies[].dependsOn accepts one id or a list # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only); execute=false only persists it. Use for multi-step work with explicit dependencies, unrelated to the session parent/child tree`
 
 ```json
 {
@@ -773,7 +773,7 @@ Read the persisted Task DAG status (tasks with attemptsUsed/attemptsRemaining/ma
 
 Default list: yes.
 
-Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived ready/blocked_flags states, attempts with retryDisposition and attempt counters, dependencies; paged response includes hasMore/truncated/nextOffset`
+Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived states, attempts (retryDisposition, counters), dependencies; paged response carries hasMore/nextOffset`
 
 ```json
 {
