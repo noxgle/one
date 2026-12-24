@@ -123,3 +123,26 @@ def test_settings_write_after_load_is_reported_without_mutating_live_manager(tmp
     # A fresh manager (next session) picks the new value up.
     relabeled = SettingsManager(str(tmp_path), str(agent_dir))
     assert relabeled.get_subagents_max_concurrent() == 4
+
+
+@pytest.mark.asyncio
+async def test_capacity_refusal_in_execute_task_is_typed_and_consumes_no_budget(tmp_path: Path) -> None:
+    """T094: RunContext capacity exhaustion is an admission refusal, not a task failure."""
+    from one.core.run_context import RunContext, RunLimits
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskNode
+
+    agent = _mk_agent(tmp_path, tools=["finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+
+    context = RunContext("s", RunLimits(max_active_subagents=1))
+    context.register(context._root_id, "other-session")
+    agent._run_context = context
+    agent._run_node_id = context._root_id
+    dispatcher = TaskDispatcher(agent)
+    node = TaskNode("a", "A", description="do a", tools=("finish",))
+    result = await dispatcher.execute_task(node, graph_id="g", revision=1, attempt_id="at-a1")
+    assert result.ok is False and result.error_type == "RunCapacityExceeded"
+    assert result.external_state == "none"

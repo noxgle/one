@@ -4114,6 +4114,7 @@ class AgentSession:
             "content": [{"type": "text", "text": safe_error}],
             "error": safe_error,
             "errorType": "SubagentProviderUnavailable",
+            "externalState": "none",
         }
 
     def _all_images(self) -> list[dict[str, Any]] | None:
@@ -4429,9 +4430,13 @@ class AgentSession:
                     error_text = "Subagent finished but goal was not successful"
                     error_type = "GoalNotSatisfied"
                 provider_failure = getattr(sub, "_subagent_provider_failure", None)
+                transient_failure = getattr(sub, "_subagent_transient_failure", None)
                 if provider_failure:
                     error_text = provider_failure
                     error_type = "SubagentProviderUnavailable"
+                elif transient_failure:
+                    error_text = transient_failure
+                    error_type = "SubagentTransientError"
                 # Sanitise: strip anything that looks like an API key / secret.
                 error_text = re.sub(
                     r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)",
@@ -4440,6 +4445,20 @@ class AgentSession:
                 )
                 error_text = error_text[:512]
                 summary = f"{error_text}" if not summary.startswith(("Subagent ", "Incompl")) else summary
+            # L3/T094: a clean finish with goalSuccess=false left the external
+            # state known (the child completed its turn; its effects can be
+            # inspected and the task retried or resumed).  Only an incomplete
+            # turn (no finish call) or an unknown provider failure keeps
+            # externalState=unknown.  Admission failures before execution are
+            # reported with externalState="none".
+            if ok:
+                child_external = "none"
+            elif error_type in {"GoalNotSatisfied", "SubagentTransientError"}:
+                child_external = "known"
+            elif error_type == "SubagentProviderUnavailable":
+                child_external = "none"
+            else:
+                child_external = "unknown"
             payload_out = {
                 "sessionId": sub_id,
                 "summary": summary,
@@ -4450,7 +4469,7 @@ class AgentSession:
                 "content": [{"type": "text", "text": summary}],
                 "error": error_text,
                 "errorType": error_type,
-                "externalState": "unknown",
+                "externalState": child_external,
                 "artifacts": sub._observed_artifacts(),  # noqa: SLF001
             }
             if isinstance(result.get("report"), dict):
@@ -7629,6 +7648,15 @@ class AgentSession:
                                         f"{error_text}"
                                     )
                                     error_text = self._subagent_provider_failure
+                                elif not isinstance(e, _CompactionInputError) and self._is_retryable_error(error_text):
+                                    # Transient provider/API failure (rate limit,
+                                    # 5xx, network hiccup) after in-child
+                                    # retries were disabled or exhausted.  The
+                                    # graph may retry with its own backoff.
+                                    self._subagent_transient_failure = self._redact_provider_error(
+                                        f"Temporary provider error ({self.model.provider}/{self.model.id}): "
+                                        f"{error_text}"
+                                    )
                                 error_msg = {
                                     "role": "assistant",
                                     "content": [{"type": "text", "text": error_text}],

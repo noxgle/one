@@ -7,7 +7,7 @@ from __future__ import annotations
 from datetime import UTC
 from typing import Any
 
-from one.core.task_graph import TaskGraph, build_graph
+from one.core.task_graph import TaskGraph, attempt_counters, build_graph
 from one.core.task_graph_metrics import graph_diagnostics
 from one.core.task_graph_scheduler import GraphScheduler
 from one.core.task_graph_store import TaskGraphStore
@@ -114,6 +114,9 @@ def graph_page(
         row["dependencies"] = state.get("dependencies", [])
         row["dependents"] = state.get("dependents", [])
         row["attempts"] = attempts_by_task.get(task.task_id, [])
+        # T094: consistent attempt counters on every task row. Admission
+        # refusals never consume the retry budget.
+        row.update(attempt_counters(graph, task.task_id))
         task_rows.append(row)
     dependencies = [dep.to_dict() for dep in graph.dependencies][:MAX_GRAPH_DEPENDENCY_PAGE]
     return {

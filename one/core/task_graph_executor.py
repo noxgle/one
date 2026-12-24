@@ -110,18 +110,20 @@ class TaskGraphExecutor:
     def _finish_attempt(self, graph: TaskGraph, task_id: str, attempt_id: str,
                         result: TaskResult, attempts_by_task: dict[str, str] | None = None) -> None:
         """Apply one finished attempt result and emit the matching additive event."""
-        if result.error_type == "subagents_disabled" and not result.ok:
-            # Policy OFF is admission control, never a task failure: restore
-            # the pending task and mark only the unadmitted attempt interrupted.
-            self.scheduler.refuse_attempt(graph, attempt_id, reason="subagents_disabled")
+        if result.error_type in ("subagents_disabled", "RunCapacityExceeded") and not result.ok:
+            # Policy OFF or a full RunContext capacity is admission control,
+            # never a task failure: restore the pending task and mark only the
+            # unadmitted attempt interrupted so it consumes no retry budget.
+            reason = result.error_type
+            self.scheduler.refuse_attempt(graph, attempt_id, reason=reason, error_type=reason)
             if attempts_by_task is not None:
                 attempts_by_task.pop(task_id, None)
             self._save(graph)
-            self._dispatch_paused = "subagents_disabled"
+            self._dispatch_paused = reason
             if not getattr(self, "_dispatch_paused_emitted", False):
                 self._dispatch_paused_emitted = True
                 self._emit_event("task_dispatch_paused", graph,
-                                 reason="subagents_disabled", dispatchPaused="subagents_disabled")
+                                 reason=reason, dispatchPaused=reason)
             self._emit_ready_and_blocked(graph)
             return
         outcome = self.scheduler.apply_result(graph, attempt_id, result)
@@ -194,6 +196,15 @@ class TaskGraphExecutor:
                     if hasattr(self.dispatcher, "dispatch_paused_reason")
                     else self.policy.paused_reason()
                 )
+                if paused_reason is None and self._dispatch_paused == "RunCapacityExceeded":
+                    # A full RunContext capacity is transient admission control:
+                    # wait briefly with no active graph work, then let this loop
+                    # retry the dispatch (the task is still pending).
+                    if not active:
+                        await asyncio.sleep(0.05)
+                    self._dispatch_paused = None
+                    self._dispatch_paused_emitted = False
+                    paused_reason = None
                 if paused_reason is not None:
                     if self._dispatch_paused != paused_reason:
                         self._dispatch_paused = paused_reason

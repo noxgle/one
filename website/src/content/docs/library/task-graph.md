@@ -81,6 +81,29 @@ a crash) is never treated as success and never retried or resumed automatically.
 After a restart, leftover `running` attempts become `interrupted` with
 `external_state=unknown`.
 
+### Retry disposition and attempt counters
+
+Whether a failed attempt may consume the next try is decided by the runtime
+classification `retry_disposition` (stored on every `TaskAttempt`), not by
+inferring it from `external_state`:
+
+| Disposition | Errors | Auto-retry | Counts toward `maxAttempts` |
+| --- | --- | --- | --- |
+| `retryable` | transient provider/API failure (`SubagentTransientError`) or a clean `GoalNotSatisfied` (`external_state=known`) | up to `maxAttempts`, honouring `retryBackoffSec` | yes |
+| `permanent` | `SubagentProviderUnavailable`, `InvalidTaskGraph`, `TaskGraphUnavailable`, `RunAdmissionError` | no — the task fails fast with the remaining budget visible | yes |
+| `unknown_external_state` | timeout, crash, cancellation, missing `finish` (`IncompleteExecution`) | no — requires reconciliation / `resume_task` refusal | yes |
+| `not_applicable` | success, cancellation, or admission refusal (`subagents_disabled`, `RunCapacityExceeded`) | refusal keeps the task `pending`, no logical try | no |
+
+A clean child `finish(goal_success=false)` now maps to `external_state=known`
+(previously `unknown`), so `maxAttempts` retries and `resume_task` work. A
+`RunContext` capacity exhaustion is `RunCapacityExceeded`: the attempt is
+recorded as an interrupted admission refusal, the task stays `pending`, the
+executor pauses briefly and tries again — it is never mistaken for a task
+failure. `task_graph_status` and every task row/summary expose consistent
+`attemptsUsed`, `attemptsRemaining`, `maxAttempts` and `retryDisposition`;
+`graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
+`attemptBudgetExhaustedTasks`.
+
 ### graph lifecycle and the resume contract
 
 Graph runs are owned by a session-scoped execution manager

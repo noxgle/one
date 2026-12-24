@@ -255,3 +255,22 @@ def test_metrics_flag_fanin_report_without_verify_ancestor() -> None:
 
     assert graph_diagnostics(_graph(False))["unverifiedReports"] == ["report"]
     assert graph_diagnostics(_graph(True))["unverifiedReports"] == []
+
+
+def test_result_maps_goal_failure_to_known_and_admission_failure_to_none() -> None:
+    """L3/T094: clean goal-failure is resumable/retryable; admission has no effects."""
+    goal = TaskResult.from_subagent_result({
+        "ok": False, "finished": True, "goalSuccess": False, "sessionId": "s",
+        "error": "Subagent finished but goal was not successful",
+        "errorType": "GoalNotSatisfied", "externalState": "unknown",
+    })
+    assert goal.ok is False and goal.error_type == "GoalNotSatisfied"
+    assert goal.external_state == "known"
+    unavailable = TaskResult.from_subagent_result({
+        "ok": False, "error": "no provider", "errorType": "SubagentProviderUnavailable",
+    })
+    assert unavailable.external_state == "none"
+    transient = TaskResult.from_subagent_result({
+        "ok": False, "error": "503", "errorType": "SubagentTransientError",
+    })
+    assert transient.external_state == "known"

@@ -239,3 +239,76 @@ def test_resume_task_refuses_unknown_state_and_is_idempotent() -> None:
     attempt = scheduler.mark_dispatched(safe, "b", attempt_id="at-b2")
     assert attempt.number == 2
     assert len(safe.attempts_for("b")) == 2
+
+
+def test_retry_disposition_permanent_fails_fast_and_reports_counters() -> None:
+    from one.core.task_graph import classify_retry_disposition
+
+    assert classify_retry_disposition(ok=True) == "not_applicable"
+    assert classify_retry_disposition(ok=False, error_type="subagents_disabled") == "not_applicable"
+    assert classify_retry_disposition(ok=False, timed_out=True) == "unknown_external_state"
+    assert classify_retry_disposition(ok=False, external_state="unknown") == "unknown_external_state"
+    assert classify_retry_disposition(
+        ok=False, error_type="SubagentProviderUnavailable", external_state="none"
+    ) == "permanent"
+    assert classify_retry_disposition(ok=False, error_type="SubagentTransientError") == "retryable"
+    assert classify_retry_disposition(ok=False, error_type="GoalNotSatisfied", external_state="known") == "retryable"
+
+    scheduler = GraphScheduler(clock=lambda: 100.0)
+    graph = TaskGraph("g", "s", tasks=(TaskNode("a", "A", max_attempts=2),))
+    scheduler.mark_dispatched(graph, "a", attempt_id="at-a1")
+    outcome = scheduler.apply_result(graph, "at-a1", TaskResult(
+        ok=False, error_summary="no provider", error_type="SubagentProviderUnavailable",
+        external_state="none",
+    ))
+    assert outcome["applied"] is True
+    assert outcome["status"] == "failed" and outcome["retryEligible"] is False
+    assert outcome["retryDisposition"] == "permanent"
+    assert outcome["attemptsUsed"] == 1 and outcome["attemptsRemaining"] == 1
+    assert outcome["maxAttempts"] == 2
+    assert graph.task("a").status is TaskStatus.FAILED
+    assert graph.attempt("at-a1").retry_disposition == "permanent"
+
+
+def test_retry_disposition_transient_retries_with_backoff() -> None:
+    now = [100.0]
+    scheduler = GraphScheduler(clock=lambda: now[0])
+    graph = TaskGraph("g", "s", tasks=(
+        TaskNode("a", "A", max_attempts=2, retry_backoff_sec=30),
+    ))
+    scheduler.mark_dispatched(graph, "a", attempt_id="at-a1")
+    outcome = scheduler.apply_result(graph, "at-a1", TaskResult(
+        ok=False, error_summary="503", error_type="SubagentTransientError", external_state="known",
+    ))
+    assert outcome["retryDisposition"] == "retryable" and outcome["retryEligible"] is True
+    assert outcome["status"] == "pending"
+    assert outcome["attemptsUsed"] == 1 and outcome["attemptsRemaining"] == 1
+    assert graph.task("a").retry_not_before == 130.0
+    assert graph.attempt("at-a1").retry_disposition == "retryable"
+    # Backoff blocks dispatch until the deadline.
+    now[0] = 120.0
+    assert scheduler.get_ready_tasks(graph) == []
+    now[0] = 130.0
+    assert [t.task_id for t in scheduler.get_ready_tasks(graph)] == ["a"]
+
+
+def test_retry_disposition_unknown_and_refusals_never_consume_budget() -> None:
+    scheduler = GraphScheduler(clock=lambda: 100.0)
+    graph = TaskGraph("g", "s", tasks=(TaskNode("a", "A", max_attempts=2),))
+    # Admission refusal: attempt recorded as interrupted/refused, task pending.
+    scheduler.mark_dispatched(graph, "a", attempt_id="at-a1")
+    refused = scheduler.refuse_attempt(graph, "at-a1", reason="RunCapacityExceeded")
+    assert refused["applied"] is True
+    assert graph.task("a").status is TaskStatus.PENDING
+    assert graph.attempt("at-a1").error_type == "RunCapacityExceeded"
+    assert graph.attempt("at-a1").retry_disposition == "not_applicable"
+    assert scheduler.effective_attempt_count(graph, "a") == 0
+    # The next dispatch is still attempt number 2 but counts as logical try 1.
+    second = scheduler.mark_dispatched(graph, "a", attempt_id="at-a2")
+    assert second.number == 2
+    outcome = scheduler.apply_result(graph, "at-a2", TaskResult(
+        ok=False, error_summary="lost", external_state="unknown",
+    ))
+    assert outcome["status"] == "failed" and outcome["retryDisposition"] == "unknown_external_state"
+    assert outcome["attemptsUsed"] == 1 and outcome["attemptsRemaining"] == 1
+    assert outcome["retryEligible"] is False

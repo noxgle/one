@@ -30,7 +30,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 3
+TASK_GRAPH_SCHEMA_VERSION = 4
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -126,6 +126,10 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
         """ALTER TABLE attempts ADD COLUMN report_json TEXT""",
         """ALTER TABLE attempts ADD COLUMN report_errors_json TEXT""",
         """ALTER TABLE attempts ADD COLUMN report_verified INTEGER""",
+    ),
+    # Fala 2 (T094): runtime retry disposition on each attempt.
+    4: (
+        """ALTER TABLE attempts ADD COLUMN retry_disposition TEXT""",
     ),
 }
 
@@ -311,8 +315,8 @@ class TaskGraphStore:
                     graph_id, attempt_id, task_id, number, status, started_at, ended_at,
                     run_node_id, session_id, summary, error_summary, error_type,
                     external_state, timed_out, report_json, report_errors_json,
-                    report_verified
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    report_verified, retry_disposition
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
@@ -324,6 +328,7 @@ class TaskGraphStore:
                     _json.dumps(list(attempt.report_errors), ensure_ascii=False)
                     if attempt.report_errors else None,
                     None if attempt.report_verified is None else int(attempt.report_verified),
+                    attempt.retry_disposition,
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
@@ -449,6 +454,8 @@ class TaskGraphStore:
                 report_verified=(None if "report_verified" not in item.keys()
                                  or item["report_verified"] is None
                                  else bool(item["report_verified"])),
+                retry_disposition=(item["retry_disposition"]
+                                   if "retry_disposition" in item.keys() else None),
             ))
         return TaskGraph(
             graph_id=graph_id, session_id=row["session_id"], title=row["title"],

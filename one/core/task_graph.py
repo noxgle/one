@@ -89,6 +89,75 @@ def validate_task_id(value: Any, *, field_name: str = "task_id") -> str:
 
 DEPENDENCY_CONDITIONS = frozenset({"success", "completed", "failed"})
 
+# T094: explicit runtime retry classification, independent of external_state.
+# ``retryable`` consumes the maxAttempts budget, ``permanent`` fails fast
+# without another attempt, ``unknown_external_state`` never retries
+# automatically and requires reconciliation, and ``not_applicable`` marks
+# outcomes that are not logical task failures (success, cancellation, an
+# admission refusal such as subagents_disabled or a lost capacity race).
+RETRY_DISPOSITIONS = frozenset({
+    "retryable", "permanent", "unknown_external_state", "not_applicable",
+})
+PERMANENT_RETRY_ERROR_TYPES = frozenset({
+    "SubagentProviderUnavailable", "InvalidTaskGraph", "TaskGraphUnavailable",
+    "RunAdmissionError",
+})
+REFUSAL_RETRY_ERROR_TYPES = frozenset({"subagents_disabled", "RunCapacityExceeded"})
+# A transient provider/API failure that exhausted (or had disabled) in-child
+# retries; the graph-level retry budget applies with retryBackoffSec.
+TRANSIENT_RETRY_ERROR_TYPES = frozenset({"SubagentTransientError"})
+
+
+def attempt_counts_toward_budget(attempt: TaskAttempt) -> bool:
+    """False for admission refusals (they are not a logical task try)."""
+    return not (
+        attempt.status is TaskStatus.INTERRUPTED
+        and attempt.error_type in REFUSAL_RETRY_ERROR_TYPES
+    )
+
+
+def attempt_counters(graph: TaskGraph, task_id: str) -> dict[str, Any]:
+    """Consistent ``attemptsUsed``/``attemptsRemaining``/``maxAttempts`` (T094)."""
+    task = graph.task(task_id)
+    used = sum(1 for attempt in graph.attempts_for(task_id)
+               if attempt_counts_toward_budget(attempt))
+    remaining = max(0, task.max_attempts - used)
+    latest = graph.latest_attempt_for(task_id)
+    return {
+        "attemptsUsed": used,
+        "attemptsRemaining": remaining,
+        "maxAttempts": task.max_attempts,
+        "retryDisposition": latest.retry_disposition if latest is not None else None,
+    }
+
+
+def classify_retry_disposition(
+    *,
+    ok: bool,
+    cancelled: bool = False,
+    timed_out: bool = False,
+    error_type: str | None = None,
+    external_state: str = "none",
+) -> str:
+    """Return the runtime-controlled retry disposition for one outcome (T094).
+
+    Priority: success/refusal/cancellation are not task failures, unknown
+    external state (timeout, crash, missing finish) never auto-retries,
+    configuration/admission failures are permanent, everything else is a
+    transient failure eligible for another attempt up to ``maxAttempts``.
+    """
+    if ok:
+        return "not_applicable"
+    if error_type in REFUSAL_RETRY_ERROR_TYPES:
+        return "not_applicable"
+    if timed_out or cancelled or external_state == "unknown":
+        return "unknown_external_state"
+    if error_type in PERMANENT_RETRY_ERROR_TYPES:
+        return "permanent"
+    # Both transient provider errors and unclassified runtime failures are
+    # retryable up to maxAttempts.
+    return "retryable"
+
 
 def validate_condition(value: Any) -> str:
     if value not in DEPENDENCY_CONDITIONS:
@@ -446,6 +515,7 @@ class TaskAttempt:
     report: dict[str, Any] | None = None
     report_errors: tuple[str, ...] = ()
     report_verified: bool | None = None
+    retry_disposition: str | None = None
 
     @property
     def report_status(self) -> str:
@@ -498,6 +568,9 @@ class TaskAttempt:
             self.report_errors = tuple(errors)[:MAX_REPORT_ERRORS]
         if self.report_verified not in (None, True, False):
             raise ValueError("attempt report_verified must be a bool or None")
+        if self.retry_disposition is not None and self.retry_disposition not in RETRY_DISPOSITIONS:
+            raise ValueError("attempt retry_disposition must be one of: "
+                             + ", ".join(sorted(RETRY_DISPOSITIONS)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -507,6 +580,7 @@ class TaskAttempt:
             "summary": self.summary, "errorSummary": self.error_summary, "errorType": self.error_type,
             "artifacts": [item.to_dict() for item in self.artifacts],
             "externalState": self.external_state, "timedOut": self.timed_out,
+            "retryDisposition": self.retry_disposition,
             "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
         }
 
@@ -535,6 +609,7 @@ class TaskAttempt:
             report=raw.get("report") if isinstance(raw.get("report"), dict) else None,
             report_errors=tuple(raw.get("reportErrors") or ()),
             report_verified=raw.get("reportVerified"),
+            retry_disposition=raw.get("retryDisposition", raw.get("retry_disposition")),
         )
 
 
@@ -633,9 +708,14 @@ class TaskResult:
         if external not in {"none", "known", "unknown"}:
             if raw_ok:
                 external = "none"
+            elif error_type in {"GoalNotSatisfied", "SubagentTransientError"}:
+                # Clean finish without goal success, or a transient provider
+                # error after in-child retries: effects are inspectable and
+                # the graph may retry up to maxAttempts.
+                external = "known"
             elif error_type in {"SubagentProviderUnavailable", "InvalidTaskGraph",
                                "TaskGraphUnavailable", "RunAdmissionError",
-                               "subagents_disabled"}:
+                               "RunCapacityExceeded", "subagents_disabled"}:
                 external = "none"
             else:
                 external = "unknown"
@@ -643,6 +723,12 @@ class TaskResult:
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
         if timed_out:
             external = "unknown"
+        # L3/T094: an older/over-broad "unknown" from the child lifecycle must
+        # not hide a cleanly classified outcome: a finished goal-failure or a
+        # transient provider error is known and inspectable.
+        if (not timed_out and not cancelled and external == "unknown"
+                and error_type in {"GoalNotSatisfied", "SubagentTransientError"}):
+            external = "known"
         raw_report = payload.get("report")
         report: dict[str, Any] | None = None
         if isinstance(raw_report, dict):
@@ -892,6 +978,7 @@ __all__ = [
     "ACTIVE_TASK_STATUSES", "ArtifactRef", "DEPENDENCY_CONDITIONS", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
     "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
     "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
-    "TaskResult", "TaskStatus", "bounded_redacted", "build_graph", "new_task_node",
-    "validate_task_id",
+    "TaskResult", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
+    "attempt_counts_toward_budget", "attempt_counters", "bounded_redacted", "build_graph",
+    "classify_retry_disposition", "new_task_node", "validate_task_id",
 ]

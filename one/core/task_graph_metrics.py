@@ -8,7 +8,7 @@ import time
 from collections import Counter
 from typing import Any
 
-from one.core.task_graph import TaskGraph, TaskStatus
+from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
 from one.core.task_graph_validator import derived_states
 
 
@@ -117,7 +117,20 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         "refusedAttempts": sum(
             1 for attempt in graph.attempts
             if attempt.status is TaskStatus.INTERRUPTED
-            and attempt.error_type == "subagents_disabled"
+            and attempt.error_type in REFUSAL_RETRY_ERROR_TYPES
+        ),
+        "retryDispositionCounts": {
+            disposition: sum(1 for attempt in graph.attempts
+                             if attempt.retry_disposition == disposition)
+            for disposition in sorted({attempt.retry_disposition for attempt in graph.attempts
+                                       if attempt.retry_disposition})
+        },
+        "attemptBudgetExhaustedTasks": sum(
+            1 for task in graph.tasks
+            if task.status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED)
+            and sum(1 for attempt in graph.attempts_for(task.task_id)
+                    if attempt.status is not TaskStatus.INTERRUPTED
+                    or attempt.error_type not in REFUSAL_RETRY_ERROR_TYPES) >= task.max_attempts
         ),
         "tokensAndCost": "owned by RunContext (see run_history_page); not duplicated here",
     }

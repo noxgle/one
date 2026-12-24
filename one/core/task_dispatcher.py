@@ -677,8 +677,13 @@ class TaskDispatcher:
                     self.parent._run_node_id, manager.session_id  # noqa: SLF001
                 ).node_id
             except ValueError as exc:
+                # A full RunContext capacity is a transient admission refusal,
+                # not a task failure: the executor pauses and retries dispatch
+                # when a slot frees (T094). Other admission failures stay typed.
+                capacity = "active subagent limit" in str(exc)
                 failure = TaskResult(
-                    ok=False, error_summary=str(exc), error_type="RunAdmissionError",
+                    ok=False, error_summary=str(exc),
+                    error_type="RunCapacityExceeded" if capacity else "RunAdmissionError",
                     external_state="none", session_id=manager.session_id,
                 )
                 emit_started()

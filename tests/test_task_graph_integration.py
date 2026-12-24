@@ -1091,3 +1091,189 @@ async def test_manifest_captures_files_written_by_child_and_persists_manifest(tm
     assert artifact.task_id == "writer"
     assert artifact.attempt_id == attempt.attempt_id
     assert artifact.size_bytes == len(b"manifest")
+
+
+@pytest.mark.asyncio
+async def test_t094_goal_failure_is_retryable_and_consumes_attempt_budget(tmp_path: Path) -> None:
+    """L3/T094: a clean goal-failure is retryable and external state is known."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "first not done", "goal_success": False}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "second done", "goal_success": True}}),
+    ])}
+    graph = create_task_graph(agent, [
+        {"id": "goal", "title": "Goal", "description": "do goal", "maxAttempts": 2},
+    ])
+    executor = TaskGraphExecutor(agent, store=manager.task_graph_store())
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempts = stored.attempts_for("goal")
+    assert len(attempts) == 2
+    assert attempts[0].error_type == "GoalNotSatisfied"
+    assert attempts[0].external_state == "known"
+    assert attempts[0].retry_disposition == "retryable"
+    assert attempts[1].retry_disposition == "not_applicable"
+    assert stored.task("goal").status is TaskStatus.COMPLETED
+    page = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph.graph_id})
+    row = page["page"]["tasks"][0]
+    assert row["attemptsUsed"] == 2 and row["attemptsRemaining"] == 0
+    assert row["maxAttempts"] == 2
+    assert row["retryDisposition"] == "not_applicable"
+
+
+@pytest.mark.asyncio
+async def test_t094_permanent_admission_failure_fails_fast_with_counters(tmp_path: Path) -> None:
+    """T094: SubagentProviderUnavailable is permanent: 1 attempt, 1 remaining."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    agent.providers = {"openai": _Provider([])}
+    graph = create_task_graph(agent, [
+        {"id": "bad", "title": "Bad", "description": "do bad", "maxAttempts": 2,
+         "model": "missing-provider/model"},
+    ])
+    executor = TaskGraphExecutor(agent, store=manager.task_graph_store())
+    await executor.run_graph(graph)
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempts = stored.attempts_for("bad")
+    assert len(attempts) == 1
+    assert attempts[0].error_type == "SubagentProviderUnavailable"
+    assert attempts[0].external_state == "none"
+    assert attempts[0].retry_disposition == "permanent"
+    assert stored.task("bad").status is TaskStatus.FAILED
+    # The real SQLite snapshot and task_graph_status agree on the counters.
+    row = (await agent._execute_tool_by_name("task_graph_status", {"graphId": graph.graph_id}))["page"]["tasks"][0]
+    assert (row["attemptsUsed"], row["attemptsRemaining"], row["maxAttempts"]) == (1, 1, 2)
+    assert row["retryDisposition"] == "permanent"
+
+
+@pytest.mark.asyncio
+async def test_t094_transient_provider_error_retries_with_backoff(tmp_path: Path) -> None:
+    """T094: a transient provider error is retryable under maxAttempts/backoff."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    agent.providers = {"openai": _Provider([])}
+    graph = create_task_graph(agent, [
+        {"id": "t", "title": "T", "description": "do t", "maxAttempts": 2, "retryBackoffSec": 1},
+    ])
+    store = manager.task_graph_store()
+
+    class _FakeDispatcher:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def dispatch_paused_reason(self):  # noqa: ANN201
+            return None
+
+        def capacity_limit(self) -> int:
+            return 2
+
+        def budget_blocks_dispatch(self) -> bool:
+            return False
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            from one.core.task_graph import TaskResult
+
+            self.calls += 1
+            if self.calls == 1:
+                return TaskResult(ok=False, error_summary="503 down",
+                                  error_type="SubagentTransientError", external_state="known")
+            return TaskResult(ok=True, summary="recovered")
+
+    dispatcher = _FakeDispatcher()
+    executor = TaskGraphExecutor(agent, store=store, dispatcher=dispatcher)
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    assert dispatcher.calls == 2
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempts = stored.attempts_for("t")
+    assert len(attempts) == 2
+    assert attempts[0].retry_disposition == "retryable"
+    assert stored.task("t").status is TaskStatus.COMPLETED
+
+
+@pytest.mark.asyncio
+async def test_t094_capacity_refusal_does_not_consume_attempt_budget() -> None:
+    """T094: a full RunContext capacity pauses dispatch instead of failing a task."""
+    from one.core.subagent_policy import SubagentPolicy
+    from one.core.task_graph import TaskResult, attempt_counters, build_graph
+    from one.core.task_graph_executor import TaskGraphExecutor
+
+    policy = SubagentPolicy(hard_disabled=False, settings_getter=lambda: True,
+                            run_getter=lambda: None)
+
+    class _Agent:
+        _run_context = None
+        _run_node_id = None
+        _emit = None
+
+        @staticmethod
+        def _subagent_depth() -> int:
+            return 0
+
+    agent = _Agent()
+    agent.policy = policy  # pragma: no cover - attached dynamically for the executor
+
+    class _CapacityDispatcher:
+        def __init__(self) -> None:
+            self.first = True
+
+        def dispatch_paused_reason(self):  # noqa: ANN201
+            return None
+
+        def capacity_limit(self) -> int:
+            return 2
+
+        def budget_blocks_dispatch(self) -> bool:
+            return False
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            if self.first:
+                self.first = False
+                return TaskResult(ok=False, error_summary="run active subagent limit exceeded",
+                                  error_type="RunCapacityExceeded", external_state="none")
+            return TaskResult(ok=True, summary="done")
+
+    policy_factory = SubagentPolicy.from_session
+    SubagentPolicy.from_session = staticmethod(lambda _session: policy)  # type: ignore[method-assign]
+    try:
+        executor = TaskGraphExecutor(agent, dispatcher=_CapacityDispatcher())  # type: ignore[arg-type]
+        graph = build_graph("s", [{"id": "a", "title": "A", "description": "a", "maxAttempts": 1}])
+        outcome = await asyncio.wait_for(executor.run_graph(graph), timeout=5)
+        assert outcome["finished"] is True
+        assert graph.task("a").status is TaskStatus.COMPLETED
+        # Refusal is recorded but never counts as a logical attempt.
+        attempts = graph.attempts_for("a")
+        assert len(attempts) == 2
+        assert attempts[0].error_type == "RunCapacityExceeded"
+        assert attempts[0].retry_disposition == "not_applicable"
+        assert attempt_counters(graph, "a")["attemptsUsed"] == 1
+    finally:
+        SubagentPolicy.from_session = policy_factory  # type: ignore[method-assign]

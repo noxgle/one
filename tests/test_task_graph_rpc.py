@@ -388,3 +388,28 @@ async def test_depends_on_list_contract_reaches_rpc_and_tui_snapshots(tmp_path: 
         "epoch": host._epoch, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": None,
     })
     assert sorted(edge["dependsOn"] for edge in reply["dependencies"]) == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_rpc_graph_summary_reports_capacity_and_retry_counters(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T092/T094: get_task_graph exposes capacity diagnostics and attempt counters."""
+    session = _persistent_session(tmp_path)
+    session.settings_manager = session.settings_manager
+    graph = create_task_graph(session, [
+        {"id": "a", "title": "Alpha", "description": "a", "maxAttempts": 2},
+    ])
+    responses = await _run_rpc(monkeypatch, capsys, session, [
+        json.dumps({"type": "get_task_graph", "id": "g", "graphId": graph.graph_id}),
+        json.dumps({"type": "get_task_graph_page", "id": "p", "graphId": graph.graph_id}),
+    ])
+    summary = _resp(responses, "get_task_graph", "g")["data"]
+    capacity = summary.get("capacity")
+    assert capacity is not None
+    assert capacity["effectiveMaxConcurrent"] == min(
+        capacity["configuredMaxConcurrent"],
+        capacity["runMaxActiveSubagents"] or capacity["configuredMaxConcurrent"],
+    )
+    assert capacity["reloadContract"] == "next_session_or_run"
+    page = _resp(responses, "get_task_graph_page", "p")["data"]
+    row = page["tasks"][0]
+    assert row["attemptsUsed"] == 0 and row["attemptsRemaining"] == 2 and row["maxAttempts"] == 2
