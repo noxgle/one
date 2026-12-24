@@ -38,7 +38,33 @@ subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
 `GraphScheduler` is deterministic code (no model calls): ready tasks are
 ordered by priority, creation order and `task_id`, subject to available
 subagent capacity (`subagents.maxConcurrent` and
-`runBudget.maxActiveSubagents`), deadline and budget. `TaskDispatcher` reuses
+`runBudget.maxActiveSubagents`), deadline and budget.
+
+### Concurrency limit contract and diagnostics
+
+`subagents.maxConcurrent` is read from the settings manager loaded when the
+session starts. Writing it from another process (for example `one config`)
+does **not** refresh a live session, and `runBudget.maxActiveSubagents` is
+frozen into `RunContext.limits` when the run starts. Both therefore take effect
+from the **next session or run**, never mid-session or mid-run; lowering a
+limit never cancels children already running — it only restricts new
+dispatches.
+
+`GET /task graph` (`graph_summary` / `get_task_graph`) reports an additive
+`capacity` object, built by `TaskDispatcher.capacity_diagnostics()`:
+
+| Field | Meaning |
+| --- | --- |
+| `configuredMaxConcurrent` / `settingsMaxConcurrent` | `subagents.maxConcurrent` from the loaded settings (minimum 1) |
+| `runMaxActiveSubagents` | frozen `RunLimits.max_active_subagents` (`0` = no additional run ceiling) |
+| `effectiveMaxConcurrent` | `min(configured, run)` when the run limit is positive, otherwise `configured` |
+| `configurationReloadedAt` | UTC time the settings layers were loaded (never updated by another process) |
+| `settingsFileChangedAfterLoad` | `true` when `settings.json` changed on disk since load — restart the session to apply it |
+| `reloadContract` | `next_session_or_run` |
+
+With `settingsMaxConcurrent=4` and `runMaxActiveSubagents=2`, the reported
+`effectiveMaxConcurrent` is `2`; the scheduler admits only new dispatches up to
+that limit and never cancels a running child to enforce a smaller value. `TaskDispatcher` reuses
 the existing subagent lifecycle (presets, models, tools, MCP policies, depth
 and concurrency limits, watchdogs and cleanup) through the same shared
 construction as `spawn_subagent`. `TaskGraphExecutor` reacts to each completed

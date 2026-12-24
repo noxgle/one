@@ -224,6 +224,15 @@ TLS enabled, cookies not forwarded between redirects.
   rule (`process_capability_enabled AND settings_enabled AND run_enabled`) shared
   by `spawn_subagent` and Task DAG dispatch; `--no-subagents` is a hard process
   ceiling that no setting or run override can raise.
+  `subagents.maxConcurrent` is read when the session loads and
+  `runBudget.maxActiveSubagents` is frozen when a run starts, so a change made
+  by another process (`one config`) applies from the **next session or run** —
+  it does not reload an active session or run and never cancels running
+  children. The effective limit is reported as `capacity.effectiveMaxConcurrent`
+  (with `configuredMaxConcurrent`, `runMaxActiveSubagents`,
+  `configurationReloadedAt` and `settingsFileChangedAfterLoad`) in
+  `get_task_graph`; see
+  [Task DAG orchestration](../library/task-graph.md#concurrency-limit-contract-and-diagnostics).
 
 **askUser** — `askUser.timeoutSec` (0).
 

@@ -530,14 +530,43 @@ class TaskDispatcher:
         """Detached source identity for approval/parent-input events."""
         return {"taskId": task_id, "attemptId": attempt_id}
 
+    def capacity_diagnostics(self) -> dict[str, Any]:
+        """Report configured, run-scoped and effective concurrency plus reload facts (T092).
+
+        ``subagents.maxConcurrent`` is read from the settings manager that was
+        loaded when the session started; ``runBudget.maxActiveSubagents`` is
+        frozen in ``RunContext.limits`` at run start. Both apply "from the next
+        session or run" — neither reloads an active session/run. Zero in the run
+        limit means "no additional ceiling".
+        """
+        settings = self.parent.settings_manager
+        configured = max(1, settings.get_subagents_max_concurrent())
+        context = getattr(self.parent, "_run_context", None)  # noqa: SLF001
+        run_limit = int(context.limits.max_active_subagents) if context is not None else 0
+        effective = min(configured, run_limit) if run_limit else configured
+        loaded_at = None
+        loader = getattr(settings, "loaded_at", None)
+        if callable(loader):
+            from datetime import UTC, datetime
+
+            loaded_at = datetime.fromtimestamp(float(loader()), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        changed = False
+        checker = getattr(settings, "global_file_changed_after_load", None)
+        if callable(checker):
+            changed = bool(checker())
+        return {
+            "settingsMaxConcurrent": configured,
+            "configuredMaxConcurrent": configured,
+            "runMaxActiveSubagents": run_limit,
+            "effectiveMaxConcurrent": effective,
+            "configurationReloadedAt": loaded_at,
+            "settingsFileChangedAfterLoad": changed,
+            "reloadContract": "next_session_or_run",
+        }
+
     def capacity_limit(self) -> int:
         """Return the effective child-session concurrency limit for this session."""
-        settings = self.parent.settings_manager
-        limit = max(1, settings.get_subagents_max_concurrent())
-        context = getattr(self.parent, "_run_context", None)  # noqa: SLF001
-        if context is not None and context.limits.max_active_subagents:
-            limit = min(limit, context.limits.max_active_subagents)
-        return limit
+        return int(self.capacity_diagnostics()["effectiveMaxConcurrent"])
 
     def capacity_available(self) -> tuple[int, int]:
         """Return free slots (excluding executor-owned active tasks) and the limit."""
@@ -744,7 +773,15 @@ class TaskDispatcher:
             store.save_graph(graph)
 
 
+def capacity_diagnostics(session: Any) -> dict[str, Any]:
+    """Detached capacity/reload diagnostics for a session (T092)."""
+    if not hasattr(session, "settings_manager"):
+        return {}
+    return TaskDispatcher(session).capacity_diagnostics()
+
+
 __all__ = [
-    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "create_child_session",
-    "fanin_context", "resolve_spawn", "task_spawn_args", "validate_task_spec",
+    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
+    "create_child_session", "fanin_context", "resolve_spawn", "task_spawn_args",
+    "validate_task_spec",
 ]

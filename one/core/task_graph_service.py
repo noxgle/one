@@ -55,9 +55,19 @@ def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
     if graph is None:
         return {"available": False}
     states = derived_states(graph)
-    return {"available": True, **graph.to_summary(),
-            "states": states,
-            "metrics": graph_diagnostics(graph, states=states)}
+    from one.core.task_dispatcher import capacity_diagnostics
+
+    diagnostics: dict[str, Any] = {
+        "available": True, **graph.to_summary(),
+        "states": states,
+        "metrics": graph_diagnostics(graph, states=states),
+    }
+    # T092: report configured/run/effective subagent concurrency and the
+    # reload contract alongside the graph summary (additive field).
+    capacity = capacity_diagnostics(session)
+    if capacity:
+        diagnostics["capacity"] = capacity
+    return diagnostics
 
 
 def graph_page(
