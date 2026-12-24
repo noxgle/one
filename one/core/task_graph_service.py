@@ -129,6 +129,10 @@ def create_task_graph(
         str(getattr(session, "session_id", "") or "session"),
         tasks, title=title, graph_id=graph_id, dependencies=dependencies,
     )
+    from one.core.task_dispatcher import validate_task_spec
+
+    for index, task in enumerate(graph.tasks):
+        validate_task_spec(session, task, index=index)
     store = _store(session, create=True)
     if store is not None:
         store.save_graph(graph)

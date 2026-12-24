@@ -65,8 +65,8 @@ async def test_rpc_run_history_page_reads_specific_run(tmp_path: Path, monkeypat
 async def test_rpc_graph_commands_snapshot_cancel_and_errors(tmp_path: Path, monkeypatch, capsys) -> None:
     session = _persistent_session(tmp_path)
     graph = create_task_graph(session, [
-        {"id": "a", "title": "Alpha"},
-        {"id": "b", "title": "Beta", "dependsOn": ["a"]},
+        {"id": "a", "title": "Alpha", "description": "a"},
+        {"id": "b", "title": "Beta", "description": "b", "dependsOn": ["a"]},
     ], title="Plan")
     commands = [
         {"type": "get_task_graph", "id": "g1"},
@@ -126,7 +126,7 @@ async def test_tui_runtime_host_task_graph_snapshot_dto_and_stale_revision(tmp_p
     from one.core.tui_runtime_host import TuiRuntimeHost
 
     session = _persistent_session(tmp_path)
-    graph = create_task_graph(session, [{"id": "a", "title": "Alpha"}])
+    graph = create_task_graph(session, [{"id": "a", "title": "Alpha", "description": "a"}])
     host = TuiRuntimeHost(SimpleNamespace(session=session), None)
     reply = await host.dispatch("task_graph_snapshot", {
         "epoch": host._epoch, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": None,
@@ -157,7 +157,7 @@ async def test_facade_task_graph_snapshot_is_detached_dto(tmp_path: Path) -> Non
     async def factory(spec: RuntimeBootstrapSpec) -> Any:
         calls.append(spec.cwd)
         session = _persistent_session(tmp_path)
-        create_task_graph(session, [{"id": "a", "title": "Alpha"}])
+        create_task_graph(session, [{"id": "a", "title": "Alpha", "description": "a"}])
         return TuiRuntimeHost(SimpleNamespace(session=session, dispose=session.dispose), None)
 
     facade = AgentRuntimeFacade(
@@ -242,7 +242,7 @@ async def test_rpc_resume_task_refuses_unknown_state_and_is_idempotent(tmp_path:
 
     session = _persistent_session(tmp_path)
     graph = create_task_graph(session, [
-        {"id": "a", "title": "Alpha"}, {"id": "b", "title": "Beta"}, {"id": "c", "title": "Gamma"},
+        {"id": "a", "title": "Alpha", "description": "a"}, {"id": "b", "title": "Beta", "description": "b"}, {"id": "c", "title": "Gamma", "description": "c"},
     ])
     data = graph.to_dict()
     data["tasks"] = [
@@ -313,9 +313,9 @@ async def test_rpc_graph_page_reports_condition_blocked_reason(tmp_path: Path, m
 
     session = _persistent_session(tmp_path)
     graph = create_task_graph(session, [
-        {"id": "main", "title": "Main"},
-        {"id": "cleanup", "title": "Cleanup"},
-        {"id": "after", "title": "After"},
+        {"id": "main", "title": "Main", "description": "main"},
+        {"id": "cleanup", "title": "Cleanup", "description": "cleanup"},
+        {"id": "after", "title": "After", "description": "after"},
     ], dependencies=[
         {"taskId": "cleanup", "dependsOn": "main", "condition": "failed"},
         {"taskId": "after", "dependsOn": "cleanup"},
@@ -347,7 +347,7 @@ async def test_attempt_timestamps_are_runtime_utc_not_child_text(tmp_path: Path,
     from one.core.task_graph_service import save_task_graph
 
     session = _persistent_session(tmp_path)
-    graph = create_task_graph(session, [{"id": "a", "title": "A"}])
+    graph = create_task_graph(session, [{"id": "a", "title": "A", "description": "a"}])
     stored = TaskGraph.from_dict({
         **graph.to_dict(),
         "tasks": [{**graph.task("a").to_dict(), "status": "completed"}],
@@ -363,3 +363,28 @@ async def test_attempt_timestamps_are_runtime_utc_not_child_text(tmp_path: Path,
     assert attempt["startedAtUtc"] == "2023-11-14T22:13:20Z"
     assert attempt["endedAtUtc"] == "2023-11-14T22:13:30Z"
     assert "1999" not in attempt["startedAtUtc"]
+
+
+@pytest.mark.asyncio
+async def test_depends_on_list_contract_reaches_rpc_and_tui_snapshots(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T091: one dependsOn contract is visible identically over RPC and TUI."""
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b"},
+        {"id": "c", "title": "C", "description": "c"},
+    ], dependencies=[{"taskId": "c", "dependsOn": ["a", "b"]}], title="List edges")
+    assert sorted((d.task_id, d.depends_on) for d in graph.dependencies) == [("c", "a"), ("c", "b")]
+    responses = await _run_rpc(monkeypatch, capsys, session, [
+        json.dumps({"type": "get_task_graph_page", "id": "p1", "graphId": graph.graph_id, "limit": 10}),
+    ])
+    page = _resp(responses, "get_task_graph_page", "p1")["data"]
+    assert sorted(edge["dependsOn"] for edge in page["dependencies"]) == ["a", "b"]
+    assert page["states"]["c"]["derived"] == "blocked"
+    from one.core.tui_runtime_host import TuiRuntimeHost
+
+    host = TuiRuntimeHost(SimpleNamespace(session=session), None)
+    reply = await host.dispatch("task_graph_snapshot", {
+        "epoch": host._epoch, "graph_id": graph.graph_id, "offset": 0, "limit": 10, "revision": None,
+    })
+    assert sorted(edge["dependsOn"] for edge in reply["dependencies"]) == ["a", "b"]

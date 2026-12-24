@@ -28,6 +28,7 @@ from one.core.run_context import NodeState
 from one.core.session_manager import SessionManager
 from one.core.subagent_policy import SubagentPolicy, SubagentPolicyError
 from one.core.task_graph import (
+    MAX_TOOLS_PER_TASK,
     TaskNode,
     TaskResult,
     bounded_redacted,
@@ -369,6 +370,107 @@ def task_spawn_args(node: TaskNode, *, graph: Any = None) -> dict[str, Any]:
     return args
 
 
+def validate_task_spec(parent: Any, task: Any, *, index: int | None = None) -> None:
+    """Static preflight of one TaskNode spec before persisting a graph (T090).
+
+    Only *static* problems are rejected here — an unknown tool name, a tool
+    forbidden by the parent capability ceiling or MCP policy, a missing
+    preset, an unsupported sandbox, an unknown MCP server, an empty
+    description/prompt.  Dynamic conditions (provider temporarily unavailable,
+    runtime concurrency limit, transient API errors) stay checks at dispatch
+    time in ``resolve_spawn``.  Raising ``ValueError`` makes
+    ``task_graph_create`` / ``task_graph_replan`` fail before any write.
+    """
+    from one.core.task_graph import TaskNode
+
+    if not isinstance(task, TaskNode):
+        raise ValueError("validate_task_spec requires a TaskNode")
+    label = f"tasks[{index}]" if index is not None else f"task {task.task_id}"
+    # T090/L1: a task without a description has no deterministic prompt; the
+    # child would improvise paths instead of following the graph plan.
+    if not (task.description or "").strip():
+        raise ValueError(
+            f"{label} ({task.task_id}) requires a non-empty description: "
+            "the description is the subagent prompt and must state the goal and target paths"
+        )
+    if len((task.description or "").strip()) > MAX_TASK_PROMPT_CHARS:
+        raise ValueError(f"{label} ({task.task_id}) description exceeds {MAX_TASK_PROMPT_CHARS} chars")
+    active_tools = set(getattr(parent, "_active_tools", ()) or ())
+    active_mcp_tools = {
+        name for name in active_tools
+        if getattr(parent, "_mcp_manager", None) is not None
+        and parent._mcp_manager.has_tool(name)  # noqa: SLF001
+    }
+    policy = getattr(parent, "_tool_policy", None)
+    if task.tools is not None:
+        if len(task.tools) == 0:
+            raise ValueError(
+                f"{label} ({task.task_id}).tools must not be empty — omit it to inherit the parent's tools"
+            )
+        if len(task.tools) > MAX_TOOLS_PER_TASK:
+            raise ValueError(f"{label} ({task.task_id}).tools exceeds {MAX_TOOLS_PER_TASK} entries")
+        bad = [name for name in task.tools if name not in all_tools and name not in active_mcp_tools]
+        if bad:
+            raise ValueError(f"{label} ({task.task_id}): Unknown tools: {', '.join(bad)}")
+        forbidden = [name for name in task.tools if name not in active_tools]
+        if forbidden:
+            raise ValueError(
+                f"{label} ({task.task_id}) requests tools outside the parent tool set: "
+                + ", ".join(forbidden)
+            )
+        if policy is not None:
+            denied = [name for name in task.tools if not policy.permits(name)]
+            if denied:
+                raise ValueError(
+                    f"{label} ({task.task_id}) requests tools forbidden by the parent capability policy: "
+                    + ", ".join(denied)
+                )
+    if task.preset is not None:
+        try:
+            preset = discover_presets(getattr(parent.resource_loader, "agent_dir", None))[task.preset]
+        except KeyError as exc:
+            raise ValueError(f"{label} ({task.task_id}): Invalid preset {task.preset}") from exc
+        if preset.sandboxes:
+            raise ValueError(f"{label} ({task.task_id}): Preset requests unsupported sandboxes")
+        if policy is not None:
+            allowed, _ = parent._resolve_preset_tools(  # noqa: SLF001
+                preset, list(active_tools), policy
+            )
+            if not allowed:
+                raise ValueError(
+                    f"{label} ({task.task_id}): preset {task.preset} has no tools permitted by the parent policy"
+                )
+    if task.mcp_servers is not None:
+        manager = getattr(parent, "_mcp_manager", None)
+        known_servers: set[str] = set()
+        if manager is not None:
+            status = getattr(manager, "server_status", None)
+            if callable(status):
+                known_servers.update(row["name"] for row in status())
+            known_servers.update(t.server for t in manager.tools())
+        unknown = set(task.mcp_servers) - known_servers
+        if unknown:
+            raise ValueError(f"{label} ({task.task_id}): Unknown MCP servers: " + ", ".join(sorted(unknown)))
+        ceiling = getattr(parent, "_mcp_enabled_ceiling", None)
+        if isinstance(ceiling, (set, frozenset, list, tuple)) and ceiling:
+            outside = set(task.mcp_servers) - set(ceiling)
+            if outside:
+                raise ValueError(
+                    f"{label} ({task.task_id}) requests MCP servers outside the parent ceiling: "
+                    + ", ".join(sorted(outside))
+                )
+    if task.model is not None:
+        if not isinstance(task.model, str) or not task.model.strip():
+            raise ValueError(f"{label} ({task.task_id}): model must be a non-empty provider/model string")
+        if task.model.strip():
+            parser = getattr(parent, "_parse_subagent_model", None)
+            if callable(parser):
+                try:
+                    parser(task.model)
+                except (KeyError, TypeError, ValueError) as exc:
+                    raise ValueError(f"{label} ({task.task_id}): Model is invalid: {task.model}: {exc}") from exc
+
+
 class TaskDispatcher:
     """Execute DAG tasks through the existing subagent lifecycle."""
 
@@ -644,5 +746,5 @@ class TaskDispatcher:
 
 __all__ = [
     "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "create_child_session",
-    "fanin_context", "resolve_spawn", "task_spawn_args",
+    "fanin_context", "resolve_spawn", "task_spawn_args", "validate_task_spec",
 ]

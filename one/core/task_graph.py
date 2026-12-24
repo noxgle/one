@@ -115,11 +115,43 @@ class TaskDependency:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> TaskDependency:
+        depends = raw.get("dependsOn")
+        if isinstance(depends, list):
+            raise ValueError(
+                "dependsOn must be a single task id string; use dependency_edges() to expand a list"
+            )
         return cls(
             task_id=str(raw.get("taskId", "")),
-            depends_on=str(raw.get("dependsOn", "")),
+            depends_on=str(depends if depends is not None else ""),
             condition=str(raw.get("condition", "success")),
         )
+
+
+def dependency_edges(raw: dict[str, Any], *, index: int | None = None) -> list[TaskDependency]:
+    """Normalize one dependency spec into TaskDependency rows (T091).
+
+    ``dependencies[].dependsOn`` accepts a single task id (string) or a list
+    of ids — a list expands into one edge per id, matching ``tasks[].dependsOn``.
+    The error for a malformed value is explicit instead of the raw
+    ``invalid characters`` validation from casting a list to a string.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("dependencies entries must be objects")
+    task_id = raw.get("taskId", raw.get("task_id"))
+    depends = raw.get("dependsOn", raw.get("depends_on"))
+    condition = raw.get("condition", "success")
+    where = f"dependencies[{index}]" if index is not None else f"dependency for {task_id}"
+    if isinstance(depends, str):
+        ids: list[Any] = [depends]
+    elif isinstance(depends, list):
+        if not depends:
+            raise ValueError(f"{where}.dependsOn must not be an empty list")
+        if not all(isinstance(item, str) for item in depends):
+            raise ValueError(f"{where}.dependsOn must be a string or a list of task id strings")
+        ids = list(depends)
+    else:
+        raise ValueError(f"{where}.dependsOn must be a task id string or a list of task id strings")
+    return [TaskDependency(str(task_id or ""), dep, condition) for dep in ids]
 
 
 @dataclass(slots=True)
@@ -833,14 +865,12 @@ def build_graph(
     deps: list[TaskDependency] = []
     seen_edges: set[tuple[str, str]] = set()
     for index, raw in enumerate(raw_deps):
-        if not isinstance(raw, dict):
-            raise ValueError(f"dependencies[{index}] must be an object")
-        dep = TaskDependency.from_dict(raw)
-        edge = (dep.task_id, dep.depends_on)
-        if edge in seen_edges:
-            raise ValueError(f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}")
-        seen_edges.add(edge)
-        deps.append(dep)
+        for dep in dependency_edges(raw, index=index):
+            edge = (dep.task_id, dep.depends_on)
+            if edge in seen_edges:
+                raise ValueError(f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}")
+            seen_edges.add(edge)
+            deps.append(dep)
     graph = TaskGraph(
         graph_id=graph_id or f"graph-{uuid4().hex[:16]}",
         session_id=session_id,

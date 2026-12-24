@@ -279,11 +279,11 @@ Prompt syntax: `{evidenceId, offset?, maxChars?}  # retrieve a bounded chunk of 
 
 ## finish
 
-End the task with a terminal summary and success flag. When ask_user is available and agent autonomy is off, do not use finish to ask for missing information or escalate a question.
+End the task with a terminal summary and success flag. When ask_user is available and agent autonomy is off, do not use finish to ask for missing information or escalate a question. Optional report is a structured JSON object (e.g. {findings:[...], findingsCount:N}); counters must match list lengths.
 
 Default list: yes.
 
-Prompt syntax: `{summary, goal_success}  # terminal task result with full summary or answer; do not use summary to ask for missing information when ask_user is available`
+Prompt syntax: `{summary, goal_success, report?}  # terminal task result with full summary or answer; report is an optional structured JSON object validated by the runtime (counters must match list lengths); do not use summary to ask for missing information when ask_user is available`
 
 ```json
 {
@@ -294,6 +294,9 @@ Prompt syntax: `{summary, goal_success}  # terminal task result with full summar
     },
     "goal_success": {
       "type": "boolean"
+    },
+    "report": {
+      "type": "object"
     }
   },
   "required": [
@@ -618,11 +621,11 @@ Prompt syntax: `{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text`
 
 ## task_graph_create
 
-Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional execute (default true). Returns bounded task results and the persisted graphId/revision.
+Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true). Returns bounded task results and the persisted graphId/revision.
 
 Default list: yes.
 
-Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # dependency condition is success|completed|failed (closed set; failed enables cleanup/compensation tasks) # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
+Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn (id or [ids]), condition?}]} # dependency condition is success|completed|failed (closed set; failed enables cleanup/compensation tasks) # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only). execute defaults to true; execute=false only persists the plan. Use for multi-step work with explicit task-to-task dependencies; dependencies are unrelated to the session parent/child tree`
 
 ```json
 {
@@ -650,14 +653,24 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, 
             "minLength": 1
           },
           "description": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           },
           "dependsOn": {
-            "type": "array",
-            "items": {
-              "type": "string",
-              "minLength": 1
-            }
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ]
           },
           "priority": {
             "type": "integer"
@@ -675,6 +688,7 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, 
           },
           "tools": {
             "type": "array",
+            "minItems": 1,
             "items": {
               "type": "string"
             }
@@ -698,7 +712,49 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description?, dependsOn?, 
         },
         "required": [
           "id",
-          "title"
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "dependencies": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dependsOn": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ]
+          },
+          "condition": {
+            "type": "string",
+            "enum": [
+              "success",
+              "completed",
+              "failed"
+            ]
+          }
+        },
+        "required": [
+          "taskId",
+          "dependsOn"
         ],
         "additionalProperties": false
       }
@@ -743,7 +799,7 @@ Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: d
 
 ## task_graph_replan
 
-Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies?.
+Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
 
 Default list: yes.
 
@@ -760,13 +816,158 @@ Prompt syntax: `{graphId, addTasks?, updateTasks?, removeTasks?, dependencies?} 
     "addTasks": {
       "type": "array",
       "items": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dependsOn": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ]
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "preset": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "mcpServers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeoutSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "retryBackoffSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3600
+          }
+        },
+        "required": [
+          "id",
+          "title",
+          "description"
+        ],
+        "additionalProperties": false
       }
     },
     "updateTasks": {
       "type": "array",
       "items": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dependsOn": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ]
+          },
+          "priority": {
+            "type": "integer"
+          },
+          "maxAttempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 5
+          },
+          "preset": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string"
+            }
+          },
+          "mcpServers": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "timeoutSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 86400
+          },
+          "retryBackoffSec": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3600
+          }
+        },
+        "additionalProperties": false
       }
     },
     "removeTasks": {
@@ -779,7 +980,42 @@ Prompt syntax: `{graphId, addTasks?, updateTasks?, removeTasks?, dependencies?} 
     "dependencies": {
       "type": "array",
       "items": {
-        "type": "object"
+        "type": "object",
+        "properties": {
+          "taskId": {
+            "type": "string",
+            "minLength": 1
+          },
+          "dependsOn": {
+            "oneOf": [
+              {
+                "type": "string",
+                "minLength": 1
+              },
+              {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              }
+            ]
+          },
+          "condition": {
+            "type": "string",
+            "enum": [
+              "success",
+              "completed",
+              "failed"
+            ]
+          }
+        },
+        "required": [
+          "taskId",
+          "dependsOn"
+        ],
+        "additionalProperties": false
       }
     }
   },

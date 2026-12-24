@@ -194,21 +194,29 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_create": ToolDef(
         "task_graph_create",
-        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional execute (default true). Returns bounded task results and the persisted graphId/revision.",
+        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true). Returns bounded task results and the persisted graphId/revision.",
         task_graph_create_tool,
         {"type":"object","properties":{
             "title":{"type":"string"},
             "execute":{"type":"boolean"},
             "tasks":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{
                 "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
-                "description":{"type":"string"},"dependsOn":{"type":"array","items":{"type":"string","minLength":1}},
+                "description":{"type":"string","minLength":1},
+                "dependsOn":{"oneOf":[{"type":"string","minLength":1},
+                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
                 "priority":{"type":"integer"},"maxAttempts":{"type":"integer","minimum":1,"maximum":5},
                 "preset":{"type":"string"},"model":{"type":"string"},
-                "tools":{"type":"array","items":{"type":"string"}},
+                "tools":{"type":"array","minItems":1,"items":{"type":"string"}},
                 "mcpServers":{"type":"array","items":{"type":"string"}},
                 "timeoutSec":{"type":"integer","minimum":0,"maximum":86400},
                 "retryBackoffSec":{"type":"integer","minimum":0,"maximum":3600}
-            },"required":["id","title"],"additionalProperties":False}}
+            },"required":["id","title","description"],"additionalProperties":False}},
+            "dependencies":{"type":"array","items":{"type":"object","properties":{
+                "taskId":{"type":"string","minLength":1},
+                "dependsOn":{"oneOf":[{"type":"string","minLength":1},
+                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+                "condition":{"type":"string","enum":["success","completed","failed"]}
+            },"required":["taskId","dependsOn"],"additionalProperties":False}}
         },"required":["tasks"],"additionalProperties":False},
     ),
     "task_graph_status": ToolDef(
@@ -223,14 +231,42 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_replan": ToolDef(
         "task_graph_replan",
-        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies?.",
+        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
         task_graph_replan_tool,
         {"type":"object","properties":{
             "graphId":{"type":"string","minLength":1},
-            "addTasks":{"type":"array","items":{"type":"object"}},
-            "updateTasks":{"type":"array","items":{"type":"object"}},
+            "addTasks":{"type":"array","items":{"type":"object","properties":{
+                "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
+                "description":{"type":"string","minLength":1},
+                "dependsOn":{"oneOf":[{"type":"string","minLength":1},
+                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+                "priority":{"type":"integer"},"maxAttempts":{"type":"integer","minimum":1,"maximum":5},
+                "preset":{"type":"string"},"model":{"type":"string"},
+                "tools":{"type":"array","minItems":1,"items":{"type":"string"}},
+                "mcpServers":{"type":"array","items":{"type":"string"}},
+                "timeoutSec":{"type":"integer","minimum":0,"maximum":86400},
+                "retryBackoffSec":{"type":"integer","minimum":0,"maximum":3600}
+            },"required":["id","title","description"],"additionalProperties":False}},
+            "updateTasks":{"type":"array","items":{"type":"object","properties":{
+                "id":{"type":"string","minLength":1},"taskId":{"type":"string","minLength":1},
+                "title":{"type":"string","minLength":1},
+                "description":{"type":"string","minLength":1},
+                "dependsOn":{"oneOf":[{"type":"string","minLength":1},
+                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+                "priority":{"type":"integer"},"maxAttempts":{"type":"integer","minimum":1,"maximum":5},
+                "preset":{"type":"string"},"model":{"type":"string"},
+                "tools":{"type":"array","minItems":1,"items":{"type":"string"}},
+                "mcpServers":{"type":"array","items":{"type":"string"}},
+                "timeoutSec":{"type":"integer","minimum":0,"maximum":86400},
+                "retryBackoffSec":{"type":"integer","minimum":0,"maximum":3600}
+            },"additionalProperties":False}},
             "removeTasks":{"type":"array","items":{"type":"string","minLength":1}},
-            "dependencies":{"type":"array","items":{"type":"object"}}
+            "dependencies":{"type":"array","items":{"type":"object","properties":{
+                "taskId":{"type":"string","minLength":1},
+                "dependsOn":{"oneOf":[{"type":"string","minLength":1},
+                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+                "condition":{"type":"string","enum":["success","completed","failed"]}
+            },"required":["taskId","dependsOn"],"additionalProperties":False}}
         },"required":["graphId"],"additionalProperties":False},
     ),
 }

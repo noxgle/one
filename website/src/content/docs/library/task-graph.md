@@ -122,6 +122,29 @@ Only the top-level Main Agent may create or replan a graph. The tools are
 (read-only) and `task_graph_replan` (controlled changes to pending parts).
 Subagents do not see the mutation tools and execution checks reject them too.
 
+### Task specification contract
+
+`task_graph_create` and `task_graph_replan` run the same static preflight
+(`validate_task_spec`) before anything is written to the `TaskGraphStore`, so a
+bad plan never leaves a persisted revision that can only fail at dispatch:
+
+- `description` is required and must be non-empty — it becomes the child prompt,
+  so it has to name the goal and the target paths. A title alone is rejected.
+- `tools` must be non-empty when present and every name must be active in the
+  parent session and permitted by the parent capability policy; `preset` must
+  exist and not request sandboxes; `mcpServers` must be known servers inside the
+  parent MCP ceiling; `model` must be a valid `provider/model` pair.
+- Only *static* errors fail preflight. Provider availability, runtime
+  concurrency and transient API failures remain dispatch-time checks in
+  `resolve_spawn`, and the runtime re-checks the tool set at dispatch, so a
+  change between create and execution is still enforced.
+
+`dependsOn` has a single contract everywhere: a task id or a list of ids, both
+in `tasks[].dependsOn` and in `dependencies[].dependsOn`. A list is normalized
+by one shared helper (`dependency_edges`) into one `TaskDependency` per id for
+create, replan, RPC and TUI consumers; a malformed value produces an explicit
+message instead of an ID-validation error caused by casting a list to a string.
+
 RPC commands added in ONE:
 
 | Command | Purpose |

@@ -75,7 +75,7 @@ async def test_task_graph_status_and_replan_roundtrip(tmp_path: Path) -> None:
     created = await agent._execute_tool_by_name("task_graph_create", {
         "execute": False,
         "title": "Plan",
-        "tasks": [{"id": "t1", "title": "First"}, {"id": "t2", "title": "Second", "dependsOn": ["t1"]}],
+        "tasks": [{"id": "t1", "title": "First", "description": "t1"}, {"id": "t2", "title": "Second", "description": "t2", "dependsOn": ["t1"]}],
     })
     assert created["ok"] is True and created["executed"] is False
     graph_id = created["graphId"]
@@ -87,7 +87,7 @@ async def test_task_graph_status_and_replan_roundtrip(tmp_path: Path) -> None:
     replanned = await agent._execute_tool_by_name("task_graph_replan", {
         "graphId": graph_id,
         "execute": False,
-        "addTasks": [{"id": "t3", "title": "Third", "dependsOn": ["t2"]}],
+        "addTasks": [{"id": "t3", "title": "Third", "description": "t3", "dependsOn": ["t2"]}],
     })
     assert replanned["ok"] is True and replanned["revision"] == 2
     graph = load_task_graph(agent, graph_id)
@@ -95,7 +95,7 @@ async def test_task_graph_status_and_replan_roundtrip(tmp_path: Path) -> None:
     # Cycle or unknown dependency rejected without partial write.
     bad = await agent._execute_tool_by_name("task_graph_replan", {
         "graphId": graph_id,
-        "addTasks": [{"id": "t4", "title": "Fourth", "dependsOn": ["missing"]}],
+        "addTasks": [{"id": "t4", "title": "Fourth", "description": "t4", "dependsOn": ["missing"]}],
     })
     assert bad["ok"] is False
     assert load_task_graph(agent, graph_id).revision == 2
@@ -106,7 +106,7 @@ async def test_subagent_cannot_create_or_replan_graph(tmp_path: Path) -> None:
     agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
     agent._subagent_depth = lambda: 1  # type: ignore[method-assign]
     denied = await agent._execute_tool_by_name("task_graph_create", {
-        "execute": False, "tasks": [{"id": "t1", "title": "T"}],
+        "execute": False, "tasks": [{"id": "t1", "title": "T", "description": "t1"}],
     })
     assert denied["ok"] is False
     assert denied["errorType"] == "TaskGraphPermissionDenied"
@@ -124,12 +124,12 @@ async def test_task_graph_create_rejects_cycle_and_disabled_subagents(tmp_path: 
     agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
     bad = await agent._execute_tool_by_name("task_graph_create", {
         "execute": False,
-        "tasks": [{"id": "a", "title": "A", "dependsOn": ["b"]}, {"id": "b", "title": "B", "dependsOn": ["a"]}],
+        "tasks": [{"id": "a", "title": "A", "description": "a", "dependsOn": ["b"]}, {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]}],
     })
     assert bad["ok"] is False and bad["errorType"] == "InvalidTaskGraph"
     agent._subagents_hard_disabled = True
     disabled = await agent._execute_tool_by_name("task_graph_create", {
-        "execute": False, "tasks": [{"id": "a", "title": "A"}],
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
     })
     assert disabled["ok"] is False and disabled["errorType"] == "TaskGraphUnavailable"
 
@@ -148,7 +148,7 @@ async def test_task_graph_create_is_not_wrapped_by_normal_tool_timeout(tmp_path:
 
     agent._task_graph_create = slow_graph  # type: ignore[method-assign]
     result = await agent._execute_tool_by_name(
-        "task_graph_create", {"tasks": [{"id": "a", "title": "A"}]}, timeout_sec=0.05,
+        "task_graph_create", {"tasks": [{"id": "a", "title": "A", "description": "a"}]}, timeout_sec=0.05,
     )
     assert result["ok"] is True
     assert result["graphId"] == "g1"
@@ -162,7 +162,7 @@ async def test_task_graph_status_invalid_page_returns_structured_error(tmp_path:
     agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
     agent.session_manager.append_message({"role": "user", "content": "seed"})
     created = await agent._execute_tool_by_name("task_graph_create", {
-        "execute": False, "tasks": [{"id": "a", "title": "A"}],
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
     })
     bad = await agent._execute_tool_by_name(
         "task_graph_status", {"graphId": created["graphId"], "limit": 999},
@@ -217,7 +217,7 @@ async def test_graph_owned_run_finalizes_failed_state_and_clears_executor(tmp_pa
     try:
         from one.core.task_graph import build_graph
 
-        summary = await agent._run_task_graph(build_graph("s", [{"id": "a", "title": "A"}]))
+        summary = await agent._run_task_graph(build_graph("s", [{"id": "a", "title": "A", "description": "a"}]))
     finally:
         executor_module.TaskGraphExecutor = original
     assert summary["ok"] is True
@@ -245,3 +245,109 @@ def test_fanin_context_labels_prose_unverified_and_lists_artifacts() -> None:
     assert "UNVERIFIED" in context
     assert "out/x.py" in context and "sha256=" + "d" * 16 in context
     assert "task impl" in context and "task tests" in context
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_preflight_rejects_unknown_tools_before_write(tmp_path: Path) -> None:
+    """T090: static spec errors fail before any graph is persisted."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a", "tools": ["writer-not-installed"]}],
+    })
+    assert created["ok"] is False and created["errorType"] == "InvalidTaskGraph"
+    assert "Unknown tools: writer-not-installed" in created["error"]
+    assert load_task_graph(agent) is None
+    assert agent.session_manager.task_graph_store().list_graphs() == []
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_preflight_rejects_missing_description_and_policy_tools(tmp_path: Path) -> None:
+    """T090/L1: empty description and tools outside the parent set are rejected."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    no_desc = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A"}],
+    })
+    assert no_desc["ok"] is False and "non-empty description" in no_desc["error"]
+    # `read` is a known built-in but not part of this session's active tools.
+    outside = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a", "tools": ["read"]}],
+    })
+    assert outside["ok"] is False and "outside the parent tool set" in outside["error"]
+    bad_preset = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a", "preset": "missing-preset"}],
+    })
+    assert bad_preset["ok"] is False and "Invalid preset" in bad_preset["error"]
+    bad_model = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a", "model": "missing-slash"}],
+    })
+    assert bad_model["ok"] is False and "Model is invalid" in bad_model["error"]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_replan_preflight_rejects_unknown_tools_before_write(tmp_path: Path) -> None:
+    """T090: replan addition is preflighted and the old revision stays intact."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    assert created["ok"] is True
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": created["graphId"], "execute": False,
+        "addTasks": [{"id": "b", "title": "B", "description": "do b", "tools": ["nope"]}],
+    })
+    assert outcome["ok"] is False and outcome["errorType"] == "InvalidTaskGraphReplan"
+    assert "Unknown tools: nope" in outcome["error"]
+    stored = load_task_graph(agent, created["graphId"])
+    assert stored is not None and stored.revision == created["revision"]
+    assert [t.task_id for t in stored.tasks] == ["a"]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_dependencies_depends_on_list_expands_to_edges(tmp_path: Path) -> None:
+    """T091: dependencies[].dependsOn accepts a list and expands to one edge per id."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b"},
+            {"id": "c", "title": "C", "description": "do c"},
+        ],
+        "dependencies": [{"taskId": "c", "dependsOn": ["a", "b"]}],
+    })
+    assert created["ok"] is True
+    stored = load_task_graph(agent, created["graphId"])
+    assert stored is not None
+    assert sorted((d.task_id, d.depends_on) for d in stored.dependencies) == [("c", "a"), ("c", "b")]
+    # A malformed list value gives a clear message, never "invalid characters".
+    bad = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+        "dependencies": [{"taskId": "a", "dependsOn": [123]}],
+    })
+    assert bad["ok"] is False and "must be a string or a list of task id strings" in bad["error"]

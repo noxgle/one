@@ -24,6 +24,7 @@ from one.core.task_graph import (
     TaskNode,
     TaskResult,
     TaskStatus,
+    dependency_edges,
 )
 from one.core.task_graph_scheduler import GraphScheduler
 from one.core.task_graph_store import TaskGraphStore
@@ -544,15 +545,17 @@ def apply_replan(
         deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items()
                         if edge[0] != task_id and edge[1] != task_id}
     # Existing dependency edges on removed/updated nodes are validated below.
-    for raw in dependencies or []:
-        if not isinstance(raw, dict):
-            raise GraphValidationError("dependencies entries must be objects")
-        dep = TaskDependency.from_dict(raw)
-        if dep.task_id not in tasks or dep.depends_on not in tasks:
-            raise GraphValidationError(
-                f"unknown dependency reference: {dep.task_id} -> {dep.depends_on}"
-            )
-        deps_by_edge[(dep.task_id, dep.depends_on)] = dep
+    for index, raw in enumerate(dependencies or []):
+        try:
+            edges = dependency_edges(raw, index=index)
+        except ValueError as exc:
+            raise GraphValidationError(str(exc)) from exc
+        for dep in edges:
+            if dep.task_id not in tasks or dep.depends_on not in tasks:
+                raise GraphValidationError(
+                    f"unknown dependency reference: {dep.task_id} -> {dep.depends_on}"
+                )
+            deps_by_edge[(dep.task_id, dep.depends_on)] = dep
     for edge in list(deps_by_edge):
         if edge[0] not in tasks or edge[1] not in tasks:
             raise GraphValidationError(f"unknown dependency reference: {edge[0]} -> {edge[1]}")

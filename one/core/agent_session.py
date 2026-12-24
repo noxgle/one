@@ -3960,6 +3960,7 @@ class AgentSession:
         graph_id = args.get("graphId")
         if not isinstance(graph_id, str) or not graph_id:
             return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
+        from one.core.task_graph import TaskStatus
         from one.core.task_graph_executor import apply_replan
         from one.core.task_graph_service import (
             load_task_graph,
@@ -3978,6 +3979,19 @@ class AgentSession:
                 remove_tasks=args.get("removeTasks") if isinstance(args.get("removeTasks"), list) else None,
                 dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
             )
+            # T090: static preflight for every task introduced or altered by
+            # the replan, before the new revision is written.
+            from one.core.task_dispatcher import validate_task_spec
+
+            previous_nodes = graph.task_map
+            for index, task in enumerate(replanned.tasks):
+                before = previous_nodes.get(task.task_id)
+                if before is None or before.to_dict() != task.to_dict():
+                    if before is not None and before.status is not TaskStatus.PENDING:
+                        # Completed/running tasks keep their historical
+                        # specification; a replan cannot rewrite them.
+                        continue
+                    validate_task_spec(self, task, index=index)
             save_task_graph(self, replanned)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}
