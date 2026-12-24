@@ -221,7 +221,7 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_status": ToolDef(
         "task_graph_status",
-        "Read the persisted Task DAG status (tasks, derived ready/blocked/blocked_by_failure states, attempts, dependencies). Args: optional graphId, offset, limit.",
+        "Read the persisted Task DAG status (tasks with attemptsUsed/attemptsRemaining/maxAttempts/retryDisposition and derived ready/blocked_flags states, attempts, dependencies). Paged: the response carries hasMore/truncated/nextOffset and a pageInstruction when another page exists. Args: optional graphId, offset, limit.",
         task_graph_status_tool,
         {"type":"object","properties":{
             "graphId":{"type":"string","minLength":1},

@@ -351,3 +351,59 @@ async def test_task_graph_dependencies_depends_on_list_expands_to_edges(tmp_path
         "dependencies": [{"taskId": "a", "dependsOn": [123]}],
     })
     assert bad["ok"] is False and "must be a string or a list of task id strings" in bad["error"]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_exposes_truncated_and_next_page_instruction(tmp_path: Path) -> None:
+    """T096: a page smaller than the graph carries hasMore/nextOffset and guidance."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": f"t{i}", "title": f"T{i}", "description": f"do {i}"} for i in range(5)],
+    })
+    assert created["ok"] is True
+    first = await agent._execute_tool_by_name("task_graph_status", {
+        "graphId": created["graphId"], "offset": 0, "limit": 2,
+    })
+    assert first["ok"] is True
+    assert first["truncated"] is True and first["hasMore"] is True
+    assert first["nextOffset"] == 2
+    assert first["page"]["hasMore"] is True and first["page"]["nextOffset"] == 2
+    assert len(first["page"]["tasks"]) == 2
+    assert "offset=2" in first["pageInstruction"]
+    assert "offset=2" in first["content"][0]["text"]
+    # Last page: no truncation and no instruction.
+    last = await agent._execute_tool_by_name("task_graph_status", {
+        "graphId": created["graphId"], "offset": 4, "limit": 2,
+    })
+    assert last["truncated"] is False and last["hasMore"] is False
+    assert last["nextOffset"] is None and last["pageInstruction"] is None
+    assert len(last["page"]["tasks"]) == 1
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_dependencies_not_silently_emptied(tmp_path: Path) -> None:
+    """T096: dependency paging flags are explicit, never an accidental empty list."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "a"},
+            {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        ],
+    })
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"]})
+    page = status["page"]
+    assert page["dependenciesTruncated"] is False
+    assert page["totalDependencies"] == 1
+    assert page["dependencies"][0]["taskId"] == "b"

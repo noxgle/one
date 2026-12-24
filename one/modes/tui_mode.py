@@ -1797,10 +1797,12 @@ if TEXTUAL_AVAILABLE:
                 f" · dispatch paused: {sanitize_display_text(str(dispatch_paused))[:60]}"
                 if dispatch_paused else ""
             )
+            next_offset = self.page.get("nextOffset")
+            more_note = f" · more pages (next offset {next_offset})" if next_offset is not None else ""
             summary = (
                 f"Graph {self.page.get('graphId')} · rev {self.page.get('revision')}"
                 f" · tasks {self.page_offset + 1}–{self.page_offset + len(tasks)}"
-                f" / {self.page.get('totalTasks', len(tasks))}"
+                f" / {self.page.get('totalTasks', len(tasks))}{more_note}"
                 f" · counts {counts}{waiting_note}{pause_note}\n"
                 "Edges are logical task→task dependencies (distinct from the run tree's parent→child hierarchy)."
             )

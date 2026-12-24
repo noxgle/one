@@ -19,7 +19,7 @@ from one.core.task_graph import (
     attempt_counts_toward_budget,
     classify_retry_disposition,
 )
-from one.core.task_graph_validator import derived_states
+from one.core.task_graph_validator import derived_states, graph_is_finished
 
 
 class GraphScheduler:
@@ -466,10 +466,4 @@ class GraphScheduler:
         ``pending`` (derived states are never persisted), but the graph run
         itself is finished: there is no runnable task left.
         """
-        states = derived_states(graph)
-        return all(
-            task.status in (TaskStatus.COMPLETED, TaskStatus.FAILED,
-                            TaskStatus.CANCELLED, TaskStatus.INTERRUPTED)
-            or states[task.task_id]["derived"] in ("blocked_by_failure", "blocked_by_condition")
-            for task in graph.tasks
-        )
+        return graph_is_finished(graph)

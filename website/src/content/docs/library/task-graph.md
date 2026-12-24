@@ -148,6 +148,41 @@ persists the plan without starting any work. The store refuses to write a
 snapshot older than the stored revision, so an in-flight executor cannot erase
 a replan.
 
+### Page indicators and status ergonomics
+
+`graph_page()` / `task_graph_status` / `get_task_graph_page` return explicit
+page indicators instead of relying on a bare `nextOffset`: `truncated`,
+`hasMore`, `nextOffset`, `totalTasks`, `totalDependencies` and
+`dependenciesTruncated`. The `task_graph_status` tool payload also carries
+`truncated`, `hasMore`, `nextOffset` and `pageInstruction`; when more tasks
+remain, the plain-text content starts with an instruction naming the exact
+`offset` to request next, so an agent cannot silently act on a partial page.
+Dependencies stay bounded by `MAX_GRAPH_DEPENDENCY_PAGE` with an explicit
+truncation flag.
+
+### Shared `finished` and block diagnostics
+
+`graph_is_finished()` is the single definition of "no further work can run
+without a replan", shared by `GraphScheduler.is_finished()`, `graph_metrics`,
+RPC and TUI. It treats both `blocked_by_failure` and `blocked_by_condition`
+(plus terminal statuses) as finished, so the metric and the scheduler can
+never disagree.
+
+`graph_diagnostics()` reports both block classes separately, preserving the
+semantic difference: `blockedByFailure`/`blockedByCondition` remain counts and
+`blockedByFailureTasks`/`blockedByConditionTasks` are detail lists with
+`taskId`, `derived`, `reason`, `predecessorTaskId` and `condition`. Neither
+kind is presented as a failed task; the legacy `blocked` list is kept for
+existing consumers (failed class only).
+
+### Lead time versus ready wait
+
+`graph_metrics().taskLeadTimeSeconds` measures the interval from task creation
+(plan time) to the first attempt start. It is **not** the time spent in
+`derived=ready`, and retries do not add to it. The previous key
+`readyWaitSeconds` is kept as a deprecated additive alias with the identical
+value; it will be removed in a future breaking release.
+
 ### Explicit resume
 
 `resume_task` (RPC, and `POST /v1/runs/{run_id}/tasks/{task_id}/resume` in FONE)

@@ -413,3 +413,40 @@ async def test_rpc_graph_summary_reports_capacity_and_retry_counters(tmp_path: P
     page = _resp(responses, "get_task_graph_page", "p")["data"]
     row = page["tasks"][0]
     assert row["attemptsUsed"] == 0 and row["attemptsRemaining"] == 2 and row["maxAttempts"] == 2
+
+
+@pytest.mark.asyncio
+async def test_rpc_graph_diagnostics_expose_both_block_classes(tmp_path: Path, monkeypatch, capsys) -> None:
+    """T095: get_task_graph reports failure and condition blocks separately."""
+    from one.core.task_graph import TaskGraph
+
+    session = _persistent_session(tmp_path)
+    graph = create_task_graph(session, [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "ok", "title": "Ok", "description": "ok"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        {"id": "cleanup", "title": "Cleanup", "description": "c", "dependsOn": [{"dependsOn": "ok", "condition": "failed"}]},
+    ])
+    store = session.session_manager.task_graph_store()
+    stored = load_task_graph(session, graph.graph_id)
+    assert stored is not None
+    store.save_graph(TaskGraph.from_dict({
+        **stored.to_dict(),
+        "tasks": [
+            {**stored.task("a").to_dict(), "status": "failed"},
+            {**stored.task("ok").to_dict(), "status": "completed"},
+            stored.task("b").to_dict(),
+            stored.task("cleanup").to_dict(),
+        ],
+    }))
+    responses = await _run_rpc(monkeypatch, capsys, session, [
+        json.dumps({"type": "get_task_graph", "id": "g", "graphId": graph.graph_id}),
+    ])
+    summary = _resp(responses, "get_task_graph", "g")["data"]
+    diagnostics = summary["metrics"]
+    assert diagnostics["finished"] is True
+    assert diagnostics["blockedByFailure"] == 1
+    assert diagnostics["blockedByCondition"] == 1
+    assert [row["taskId"] for row in diagnostics["blockedByFailureTasks"]] == ["b"]
+    assert [row["taskId"] for row in diagnostics["blockedByConditionTasks"]] == ["cleanup"]
+    assert diagnostics["taskLeadTimeSeconds"] == summary["metrics"]["taskLeadTimeSeconds"]

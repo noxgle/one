@@ -9,7 +9,7 @@ from collections import Counter
 from typing import Any
 
 from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
-from one.core.task_graph_validator import derived_states
+from one.core.task_graph_validator import derived_states, graph_is_finished
 
 
 def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -53,13 +53,8 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         if states[task.task_id]["derived"] == "ready"
         and (task.retry_not_before is None or task.retry_not_before <= now_ts)
     )
-    finished = all(
-        task.status in (
-            TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED,
-            TaskStatus.INTERRUPTED,
-        ) or states[task.task_id]["derived"] == "blocked_by_failure"
-        for task in graph.tasks
-    )
+    # T095: one shared definition, shared with GraphScheduler.is_finished().
+    finished = graph_is_finished(graph, states=states)
     overlap_events: list[tuple[float, int]] = []
     known_intervals = 0
     for attempt in graph.attempts:
@@ -98,6 +93,14 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
             "total": round(sum(attempt_durations), 6) if attempt_durations else 0.0,
             "max": round(max(attempt_durations), 6) if attempt_durations else 0.0,
         },
+        # T097: the measured interval is task creation -> first attempt start,
+        # i.e. lead time from planning, not time spent in derived=ready.
+        "taskLeadTimeSeconds": {
+            "count": len(ready_wait),
+            "total": round(sum(ready_wait), 6) if ready_wait else 0.0,
+            "max": round(max(ready_wait), 6) if ready_wait else 0.0,
+        },
+        # Deprecated alias kept for additive compatibility; identical value.
         "readyWaitSeconds": {
             "count": len(ready_wait),
             "total": round(sum(ready_wait), 6) if ready_wait else 0.0,
@@ -136,12 +139,62 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
     }
 
 
+def _blocked_entries(graph: TaskGraph, states: dict[str, dict[str, Any]],
+                     derived: str) -> list[dict[str, Any]]:
+    """One diagnostic row per task blocked for the given derived class (T095).
+
+    Rows keep the semantic difference: ``blocked_by_failure`` names the failed
+    predecessor chain, ``blocked_by_condition`` names the unsatisfied condition
+    and its predecessor. Neither is ever reported as a failed task.
+    """
+    incoming: dict[str, list[tuple[str, str]]] = {}
+    for dep in graph.dependencies:
+        incoming.setdefault(dep.task_id, []).append((dep.depends_on, dep.condition))
+    rows: list[dict[str, Any]] = []
+    for task in graph.tasks:
+        item = states.get(task.task_id)
+        if item is None or item["derived"] != derived:
+            continue
+        reason = str(item.get("reason") or derived)
+        predecessor = None
+        if ":" in reason:
+            parts = reason.split(":")
+            # condition_not_met:<dep>:<condition> or waiting_for:<ids>
+            if len(parts) >= 3 and parts[0] == "condition_not_met":
+                predecessor = parts[1]
+                condition = parts[2]
+            else:
+                predecessor = parts[1]
+                condition = None
+        else:
+            condition = None
+        if predecessor is None:
+            # Resolve the concrete predecessor from the dependency edges.
+            deps = incoming.get(task.task_id, [])
+            if derived == "blocked_by_failure":
+                failed = [dep for dep, _ in deps if states.get(dep, {}).get("derived") in (
+                    "failed", "interrupted", "cancelled", "blocked_by_failure")]
+                predecessor = failed[0] if failed else (deps[0][0] if deps else None)
+            elif derived == "blocked_by_condition":
+                predecessor = deps[0][0] if deps else None
+        rows.append({
+            "taskId": task.task_id,
+            "derived": derived,
+            "reason": reason,
+            "predecessorTaskId": predecessor,
+            "condition": condition,
+        })
+    return rows
+
+
 def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Small actionable diagnostics payload for TUI/tools/status."""
     states = states if states is not None else derived_states(graph)
-    blocked = [
-        {"taskId": task_id, "reason": item["reason"]}
-        for task_id, item in states.items() if item["derived"] == "blocked_by_failure"
+    blocked_by_failure = _blocked_entries(graph, states, "blocked_by_failure")
+    blocked_by_condition = _blocked_entries(graph, states, "blocked_by_condition")
+    blocked_with_failure = [
+        {"taskId": item["taskId"], "reason": item["reason"]}
+        for item in blocked_by_failure
     ]
     unknown = [task.task_id for task in graph.tasks if task.external_state == "unknown"]
     # T089: a fan-in report task is verified only when an upstream task in its
@@ -167,7 +220,13 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
     return {
         **graph_metrics(graph, states=states),
         "unverifiedReports": unverified_reports,
-        "blocked": blocked,
+        # Additive: both block classes are visible, with reason and predecessor.
+        # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
+        # integer counts; these keys are the matching detail lists.
+        "blockedByFailureTasks": blocked_by_failure,
+        "blockedByConditionTasks": blocked_by_condition,
+        # Legacy list kept for existing consumers (failed-class only).
+        "blocked": blocked_with_failure,
         "unknownExternalStateTasks": unknown,
         "hint": (
             "Unknown external state is never auto-retried; reconcile explicitly with a new attempt."

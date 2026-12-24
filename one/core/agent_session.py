@@ -475,7 +475,9 @@ def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
         if len(text) <= limit:
             return text
         compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
-                        "statusCounts", "error", "errorType", "stale", "totalTasks", "nextOffset")
+                        "statusCounts", "error", "errorType", "stale", "totalTasks",
+                        "nextOffset", "hasMore", "hasMoreTasks", "offset", "limit",
+                        "pageInstruction")
         compact = {key: value[key] for key in compact_keys if key in value}
         compact["truncated"] = True
         return json.dumps(compact, ensure_ascii=False)[:limit]
@@ -3950,8 +3952,27 @@ class AgentSession:
             page = graph_page(self, graph_id, offset, limit)
         except (ValueError, TypeError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphPage"}
-        return {"ok": True, "available": True, "summary": summary, "page": page,
-                "content": [{"type": "text", "text": _bounded_graph_summary_text(page)}]}
+        # T096: surface pagination in the top-level payload and a plain-text
+        # instruction so the agent cannot miss the next page.
+        next_offset = page.get("nextOffset")
+        has_more = bool(page.get("hasMore"))
+        instruction = None
+        if has_more and next_offset is not None:
+            instruction = (
+                f"Page starts at offset={page.get('offset', 0)} limit={page.get('limit', 0)}; "
+                f"tasks shown {len(page.get('tasks', []))} of {page.get('totalTasks', 0)}. "
+                f"More tasks remain: call task_graph_status again with graphId="
+                f"{page.get('graphId')!r} offset={next_offset} (and the same or larger limit)."
+            )
+        result = {"ok": True, "available": True, "summary": summary, "page": page,
+                  "truncated": has_more, "hasMore": has_more, "nextOffset": next_offset,
+                  "pageInstruction": instruction,
+                  "content": [{"type": "text", "text": _bounded_graph_summary_text(page)}]}
+        if instruction:
+            result["content"][0]["text"] = (
+                instruction + "\n" + result["content"][0]["text"]
+            )[:8000]
+        return result
 
     async def _task_graph_replan(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self._task_graph_caller_is_main_agent():

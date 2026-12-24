@@ -769,11 +769,11 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, m
 
 ## task_graph_status
 
-Read the persisted Task DAG status (tasks, derived ready/blocked/blocked_by_failure states, attempts, dependencies). Args: optional graphId, offset, limit.
+Read the persisted Task DAG status (tasks with attemptsUsed/attemptsRemaining/maxAttempts/retryDisposition and derived ready/blocked_flags states, attempts, dependencies). Paged: the response carries hasMore/truncated/nextOffset and a pageInstruction when another page exists. Args: optional graphId, offset, limit.
 
 Default list: yes.
 
-Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived ready/blocked/blocked_by_failure states, attempts, dependencies`
+Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived ready/blocked_flags states, attempts with retryDisposition and attempt counters, dependencies; paged response includes hasMore/truncated/nextOffset`
 
 ```json
 {

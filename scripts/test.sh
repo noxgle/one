@@ -194,7 +194,7 @@ case "$suite" in
             tests/test_run_usage.py tests/test_task_graph.py tests/test_task_graph_validator.py \
             tests/test_task_graph_scheduler.py tests/test_task_graph_store.py \
             tests/test_task_graph_integration.py tests/test_task_graph_baseline.py \
-            tests/test_task_dispatcher.py \
+            tests/test_task_dispatcher.py tests/test_task_graph_metrics.py \
             tests/test_subagent_policy.py tests/test_parent_input.py "$@"
         ;;
     doctor)

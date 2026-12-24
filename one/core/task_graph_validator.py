@@ -150,6 +150,23 @@ def validate_replan(
                 )
 
 
+def graph_is_finished(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> bool:
+    """Single definition of "no further work can run without a replan" (T095).
+
+    Shared by ``GraphScheduler.is_finished()``, metrics, RPC and TUI so both
+    block kinds (``blocked_by_failure`` and ``blocked_by_condition``) count as
+    finished.  A task that is still pending and neither terminal nor blocked is
+    not finished; the executor's deadlock guard stays a readable error.
+    """
+    states = states if states is not None else derived_states(graph)
+    terminal = {TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.CANCELLED, TaskStatus.INTERRUPTED}
+    return all(
+        task.status in terminal
+        or states[task.task_id]["derived"] in ("blocked_by_failure", "blocked_by_condition")
+        for task in graph.tasks
+    )
+
+
 def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:
     """Compute derived states (ready/blocked/blocked_by_failure/blocked_by_condition).
 

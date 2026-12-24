@@ -95,7 +95,8 @@ def graph_page(
             "available": True, **metadata, "stale": True,
             "requestedRevision": revision, "tasks": [], "dependencies": [],
             "attempts": [], "offset": offset, "totalTasks": len(graph.tasks),
-            "nextOffset": None,
+            "nextOffset": None, "truncated": False, "hasMore": False,
+            "dependenciesTruncated": False, "totalDependencies": len(graph.dependencies),
         }
     states = derived_states(graph)
     attempts_by_task: dict[str, list[dict[str, Any]]] = {}
@@ -118,11 +119,18 @@ def graph_page(
         # refusals never consume the retry budget.
         row.update(attempt_counters(graph, task.task_id))
         task_rows.append(row)
-    dependencies = [dep.to_dict() for dep in graph.dependencies][:MAX_GRAPH_DEPENDENCY_PAGE]
+    all_dependencies = [dep.to_dict() for dep in graph.dependencies]
+    dependencies = all_dependencies[:MAX_GRAPH_DEPENDENCY_PAGE]
+    next_offset = offset + limit if offset + limit < len(graph.tasks) else None
     return {
         "available": True, **metadata, "stale": False,
         "offset": offset, "limit": limit, "totalTasks": len(graph.tasks),
-        "nextOffset": offset + limit if offset + limit < len(graph.tasks) else None,
+        # T096: explicit page indicators, not only nextOffset.
+        "nextOffset": next_offset,
+        "truncated": next_offset is not None,
+        "hasMore": next_offset is not None,
+        "dependenciesTruncated": len(all_dependencies) > MAX_GRAPH_DEPENDENCY_PAGE,
+        "totalDependencies": len(all_dependencies),
         "tasks": task_rows, "dependencies": dependencies,
         "states": states,
     }
