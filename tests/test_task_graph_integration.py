@@ -1618,3 +1618,91 @@ async def test_t105_artifact_without_finish_is_partial_not_confirmed_success(tmp
     status = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
     text = status["content"][0]["text"]
     assert "sideEffects" in text or "sideEffects" in json.dumps(status["page"])
+
+
+@pytest.mark.asyncio
+async def test_t124_gate2_controlled_end_to_end_contracts(tmp_path: Path) -> None:
+    """T124 gate 2: resolve -> resume -> event order, outcome, execute=false,
+    side effects, model provenance, status/SQLite/event agreement (fake provider)."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskAttempt, TaskGraph, TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    # (1) resolve -> resume -> task_resumed before task_dispatch_attempt_started
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "task_graph_replan",
+                                       "task_graph_resolve", "task_graph_resume", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "a done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    gid = created["graphId"]
+    store = agent.session_manager.task_graph_store()
+    graph = store.load_graph(gid)
+    graph = TaskGraph.from_dict({
+        **graph.to_dict(),
+        "tasks": [TaskNode.from_dict({**graph.task("a").to_dict(), "status": "failed",
+                                      "externalState": "unknown"}).to_dict()],
+        "attempts": [TaskAttempt("at-u", "a", 1, status=TaskStatus.FAILED,
+                                 external_state="unknown", retry_disposition="unknown_external_state").to_dict()],
+    })
+    store.save_graph(graph)
+    # Resolve does not dispatch and does not consume attempts.
+    resolved = await agent._execute_tool_by_name("task_graph_resolve", {
+        "graphId": gid, "taskId": "a", "attemptId": "at-u",
+        "decision": "confirmed_no_effects", "evidence": "no writes observed",
+    })
+    assert resolved["ok"] is True and resolved["applied"] is True
+    assert load_task_graph(agent, gid).latest_attempt_for("a").attempt_id == "at-u"
+    assert [a.attempt_id for a in load_task_graph(agent, gid).attempts] == ["at-u"]
+    events: list[dict] = []
+    agent.subscribe(events.append)
+    outcome = await agent._execute_tool_by_name("task_graph_resume", {
+        "graphId": gid, "taskId": "a", "resumeId": "gate2-r1",
+    })
+    assert outcome["ok"] is True and outcome["accepted"] is True
+    types = [event.get("type") for event in events]
+    assert "task_resumed" in types and "task_dispatch_attempt_started" in types
+    assert types.index("task_resumed") < types.index("task_dispatch_attempt_started")
+    started = [e for e in events if e.get("type") == "task_dispatch_attempt_started"][0]
+    assert started["graphId"] == gid and started["taskId"] == "a" and started["resumeId"] == "gate2-r1"
+
+    # (2) status / SQLite / events agree; model provenance; outcome.
+    for _ in range(150):
+        stored = load_task_graph(agent, gid)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, gid)
+    assert stored is not None and stored.task("a").status is TaskStatus.COMPLETED
+    attempt = stored.latest_attempt_for("a")
+    assert attempt is not None and attempt.model_source == "session_default"
+    assert attempt.effective_model == f"{agent.model.provider}/{agent.model.id}"
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": gid})
+    assert status["ok"] is True
+    assert status["summary"]["outcome"] == "success"
+    assert status["summary"]["finished"] is True
+    page_row = status["page"]["tasks"][0]
+    assert page_row["status"] == "completed"
+    assert page_row["attempts"][-1]["attemptId"] == attempt.attempt_id
+    assert page_row["attempts"][-1]["modelSource"] == "session_default"
+
+    # (3) replan of an execute=false graph with addTasks never dispatches silently.
+    inert = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "x", "title": "X", "description": "x"}],
+    })
+    replanned = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": inert["graphId"],
+        "addTasks": [{"id": "y", "title": "Y", "description": "y"}],
+    })
+    assert replanned["ok"] is True
+    assert replanned["scheduled"] is False and replanned["dispatched"] is False
+    assert replanned["executionState"] != "running"
+    assert replanned["reason"] == "execute_false"
