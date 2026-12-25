@@ -164,3 +164,24 @@ def test_terminal_statuses_count_as_finished(task_status: TaskStatus) -> None:
     graph = TaskGraph("g", "s", tasks=(TaskNode("a", "A", status=task_status),))
     assert graph_is_finished(graph) is True
     assert graph_metrics(graph)["finished"] is True
+
+
+def test_diagnostics_root_cause_follows_blocked_chain() -> None:
+    """A chain report -> bench(failed) names bench as the root cause, not report."""
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(
+            TaskNode("bench", "Bench", status=TaskStatus.FAILED),
+            TaskNode("report", "Report"),
+            TaskNode("verify", "Verify"),
+        ),
+        dependencies=(
+            TaskDependency("report", "bench", "success"),
+            TaskDependency("verify", "report", "success"),
+        ),
+    )
+    rows = {row["taskId"]: row for row in graph_diagnostics(graph)["blockedByFailureTasks"]}
+    assert rows["report"]["predecessorTaskId"] == "bench"
+    assert rows["report"]["rootCauseTaskId"] == "bench"
+    assert rows["verify"]["predecessorTaskId"] == "report"
+    assert rows["verify"]["rootCauseTaskId"] == "bench"

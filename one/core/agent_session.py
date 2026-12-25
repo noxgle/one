@@ -468,21 +468,121 @@ class _CheckpointLifecycle(Protocol):
     def close(self) -> None: ...
 
 
+_GRAPH_COMPACT_TASK_KEYS = (
+    "taskId", "title", "status", "derived", "derivedReason", "priority",
+    "maxAttempts", "attemptsUsed", "attemptsRemaining", "retryDisposition",
+    "preset", "model", "externalState", "dependencies", "dependents",
+    "resultSummary", "errorSummary", "tools", "mcpServers",
+)
+
+
+def _graph_task_row_text(row: Any) -> dict[str, Any]:
+    """One bounded task row for a model-visible status text.
+
+    Attempts stay out of the compact text: their full history is in the
+    structured page (and durable evidence), and repeating them per row is what
+    pushed a normal graph over the context budget.  A short attempt digest
+    keeps the count and the last failure reason visible.
+    """
+    if not isinstance(row, dict):
+        return {"taskId": str(row)[:120]}
+    out = {key: row[key] for key in _GRAPH_COMPACT_TASK_KEYS if row.get(key) not in (None, "", [])}
+    attempts = row.get("attempts")
+    if isinstance(attempts, list) and attempts:
+        latest = attempts[-1] if isinstance(attempts[-1], dict) else {}
+        out["attempts"] = len(attempts)
+        digest = {key: latest[key] for key in ("number", "status", "errorType", "retryDisposition")
+                  if latest.get(key) not in (None, "")}
+        if digest:
+            out["lastAttempt"] = digest
+    for key in ("resultSummary", "errorSummary"):
+        if isinstance(out.get(key), str) and len(out[key]) > 240:
+            out[key] = out[key][:239] + "…"
+    return out
+
+
+def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
+    """Bounded, model-visible text for ``task_graph_status`` (never drops the page)."""
+    meta = {key: page[key] for key in (
+        "available", "graphId", "revision", "stale", "totalTasks", "offset", "limit",
+        "nextOffset", "hasMore", "totalDependencies", "dependenciesTruncated",
+        "pageInstruction",
+    ) if key in page}
+    # ``truncated`` is overloaded by the generic payload cap; the page meaning
+    # is ``hasMore``.  Keep it explicit so "more tasks" is never confused with
+    # "this text was cut".
+    meta["truncated"] = bool(page.get("hasMore"))
+    document: dict[str, Any] = {
+        "ok": True, **meta,
+        "statusCounts": page.get("statusCounts") or {},
+        "tasks": [],
+    }
+    states = page.get("states")
+    if isinstance(states, dict):
+        document["states"] = {
+            task_id: {key: item.get(key) for key in ("derived", "reason", "status") if item.get(key) is not None}
+            for task_id, item in states.items() if isinstance(item, dict)
+        }
+    rows = page.get("tasks") or []
+    for row in rows:
+        document["tasks"].append(_graph_task_row_text(row))
+    deps = page.get("dependencies")
+    if isinstance(deps, list):
+        document["dependencies"] = [
+            {"taskId": item.get("taskId"), "dependsOn": item.get("dependsOn"),
+             "condition": item.get("condition")}
+            for item in deps if isinstance(item, dict)
+        ]
+    text = json.dumps(document, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    # Drop derived-state detail first, then shrink task rows, then cut the tail
+    # of the task list while still reporting how many were omitted.
+    document.pop("states", None)
+    document.pop("dependencies", None)
+    document["omittedDetail"] = "states/dependencies omitted for size; read the structured page or evidence"
+    text = json.dumps(document, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    for key in ("resultSummary", "errorSummary"):
+        for row in document["tasks"]:
+            if key in row:
+                row[key] = row[key][:80] + "…"
+    text = json.dumps(document, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    while len(document["tasks"]) > 1 and len(json.dumps(document, ensure_ascii=False)) > limit:
+        dropped = document["tasks"].pop()
+        first_omitted = dropped.get("taskId")
+        document["tasksOmitted"] = document.get("tasksOmitted", 0) + 1
+        document["firstOmittedTaskId"] = first_omitted
+        document["note"] = "Task list shortened for size; use offset/limit or evidence_read for the rest."
+    text = json.dumps(document, ensure_ascii=False)
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
 def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
-    """Serialize a Task DAG tool payload as valid bounded JSON text."""
+    """Serialize a Task DAG tool payload as valid bounded JSON text.
+
+    The compact fallback keeps the fields the agent must act on (graph id,
+    revision, execution result, counts, pagination).  ``textTruncated`` marks
+    the size cap so it is never confused with the page's ``truncated``/``hasMore``.
+    """
     if isinstance(value, dict):
         text = json.dumps(value, ensure_ascii=False)
         if len(text) <= limit:
             return text
         compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
                         "statusCounts", "error", "errorType", "stale", "totalTasks",
-                        "nextOffset", "hasMore", "hasMoreTasks", "offset", "limit",
-                        "pageInstruction")
+                        "nextOffset", "hasMore", "offset", "limit", "pageInstruction",
+                        "scheduled", "dispatched", "readyCount", "executionState", "reason")
         compact = {key: value[key] for key in compact_keys if key in value}
-        compact["truncated"] = True
+        compact["textTruncated"] = True
         return json.dumps(compact, ensure_ascii=False)[:limit]
     text = json.dumps(value, ensure_ascii=False)
-    return text if len(text) <= limit else json.dumps({"truncated": True, "text": text[: limit - 64]}, ensure_ascii=False)
+    return text if len(text) <= limit else json.dumps(
+        {"textTruncated": True, "text": text[: limit - 64]}, ensure_ascii=False
+    )
 
 
 def _task_graph_node_state(summary: Any) -> NodeState:
@@ -3964,15 +4064,12 @@ class AgentSession:
                 f"More tasks remain: call task_graph_status again with graphId="
                 f"{page.get('graphId')!r} offset={next_offset} (and the same or larger limit)."
             )
-        result = {"ok": True, "available": True, "summary": summary, "page": page,
-                  "truncated": has_more, "hasMore": has_more, "nextOffset": next_offset,
-                  "pageInstruction": instruction,
-                  "content": [{"type": "text", "text": _bounded_graph_summary_text(page)}]}
-        if instruction:
-            result["content"][0]["text"] = (
-                instruction + "\n" + result["content"][0]["text"]
-            )[:8000]
-        return result
+        page.setdefault("pageInstruction", instruction)
+        text = _bounded_graph_status_text(page)
+        return {"ok": True, "available": True, "summary": summary, "page": page,
+                "truncated": has_more, "hasMore": has_more, "nextOffset": next_offset,
+                "pageInstruction": instruction,
+                "content": [{"type": "text", "text": text}]}
 
     async def _task_graph_replan(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self._task_graph_caller_is_main_agent():
@@ -4029,15 +4126,18 @@ class AgentSession:
             execution = {"scheduled": False, "dispatched": False,
                          "reason": f"execution_manager_unavailable:{exc.__class__.__name__}"}
         summary = replanned.to_summary()
-        return {"ok": True, "graphId": replanned.graph_id, "revision": replanned.revision,
-                "statusCounts": summary["statusCounts"],
-                "readyCount": execution.get("readyCount"),
-                "finished": execution.get("finished"),
-                "executionState": execution.get("executionState"),
-                "scheduled": bool(execution.get("scheduled")),
-                "dispatched": bool(execution.get("dispatched")),
-                "reason": execution.get("reason"),
-                "content": [{"type": "text", "text": _bounded_graph_summary_text(summary)}]}
+        payload = {"ok": True, "graphId": replanned.graph_id, "revision": replanned.revision,
+                   "statusCounts": summary["statusCounts"],
+                   "readyCount": execution.get("readyCount"),
+                   "finished": execution.get("finished"),
+                   "executionState": execution.get("executionState"),
+                   "scheduled": bool(execution.get("scheduled")),
+                   "dispatched": bool(execution.get("dispatched")),
+                   "reason": execution.get("reason")}
+        # The model reads the text content; it must carry the same execution
+        # contract as the structured fields (scheduled/dispatched/readyCount/…).
+        payload["content"] = [{"type": "text", "text": _bounded_graph_summary_text(payload)}]
+        return payload
 
     async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         from one.core.task_dispatcher import resolve_spawn
