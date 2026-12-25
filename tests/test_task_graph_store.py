@@ -33,7 +33,7 @@ def _graph(revision: int = 1) -> TaskGraph:
 
 def test_schema_version_and_round_trip(tmp_path: Path) -> None:
     store = TaskGraphStore(tmp_path / "s.jsonl.tasks")
-    assert store.schema_version() == 10
+    assert store.schema_version() == 11
     graph = TaskGraph(
         "g1", "s1", title="Plan", revision=4,
         tasks=(TaskNode("a", "A", description="alpha", status=TaskStatus.RUNNING), TaskNode("b", "B")),
@@ -243,7 +243,7 @@ def test_phase9_migration_adds_backoff_columns_and_resume_ledger(tmp_path: Path)
         conn.close()
     os.chmod(path, 0o600)
     store = TaskGraphStore(path)
-    assert store.schema_version() == 10
+    assert store.schema_version() == 11
     loaded = store.load_graph("g1")
     assert loaded is not None and loaded.task("a").title == "A"
     assert loaded.task("a").retry_backoff_sec == 0 and loaded.task("a").retry_not_before is None

@@ -4,6 +4,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import uuid
 from datetime import UTC
 from typing import Any
 
@@ -167,13 +168,33 @@ def create_task_graph(
     dependencies: list[dict[str, Any]] | None = None,
     execute: bool = True,
     max_concurrent: int | None = None,
+    worktree: bool = False,
 ) -> TaskGraph:
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list")
+    worktree_fields: dict[str, Any] = {}
+    if worktree:
+        from one.core.task_graph_worktree import WorktreeError, create_graph_worktree
+
+        cwd = str(getattr(getattr(session, "session_manager", None), "cwd", "") or "")
+        if not cwd:
+            raise ValueError("worktree isolation requires a session working directory")
+        probe = graph_id or f"graph-{uuid.uuid4().hex[:12]}"
+        try:
+            info = create_graph_worktree(cwd, probe)
+        except WorktreeError as exc:
+            raise ValueError(str(exc)) from exc
+        worktree_fields = {
+            "base_commit": info["baseCommit"],
+            "worktree_path": info["worktreePath"],
+            "worktree_id": info["worktreeId"],
+            "start_dirty": tuple(info["startDirty"]),
+        }
     graph = build_graph(
         str(getattr(session, "session_id", "") or "session"), tasks,
         title=title, graph_id=graph_id, dependencies=dependencies,
         auto_execute=execute, max_concurrent=max_concurrent,
+        **worktree_fields,
     )
     from one.core.task_dispatcher import validate_task_spec
 

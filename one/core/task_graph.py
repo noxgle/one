@@ -888,6 +888,13 @@ class TaskGraph:
     auto_execute: bool | None = None
     # T121/D-010: optional lower per-graph concurrency limit (OQ-06).
     max_concurrent: int | None = None
+    # T119/D-008 (OQ-03): opt-in git worktree isolation.  When worktree_path
+    # is set, children of this graph execute with that directory as their cwd;
+    # base_commit/start_dirty record how the isolated start state was made.
+    base_commit: str | None = None
+    worktree_path: str | None = None
+    worktree_id: str | None = None
+    start_dirty: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.graph_id, str) or not self.graph_id.strip() or len(self.graph_id) > MAX_ID_CHARS:
@@ -927,6 +934,15 @@ class TaskGraph:
             type(self.max_concurrent) is not int or self.max_concurrent < 1
         ):
             raise ValueError("graph maxConcurrent must be a positive integer or None")
+        for field in ("base_commit", "worktree_path", "worktree_id"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or len(value) > 4096):
+                raise ValueError(f"graph {field} must be a string of at most 4096 chars or None")
+        if not isinstance(self.start_dirty, (list, tuple)) or not all(
+            isinstance(item, str) for item in self.start_dirty
+        ):
+            raise ValueError("graph start_dirty must be a list of strings")
+        self.start_dirty = tuple(self.start_dirty)[:64]
 
     @property
     def task_map(self) -> dict[str, TaskNode]:
@@ -990,6 +1006,10 @@ class TaskGraph:
             "resolutions": [item.to_dict() for item in self.resolutions],
             "autoExecute": self.auto_execute,
             "maxConcurrent": self.max_concurrent,
+            "baseCommit": self.base_commit,
+            "worktreePath": self.worktree_path,
+            "worktreeId": self.worktree_id,
+            "startDirty": list(self.start_dirty),
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -1002,6 +1022,11 @@ class TaskGraph:
             "taskCount": len(self.tasks), "dependencyCount": len(self.dependencies),
             "statusCounts": counts,
             "maxConcurrent": self.max_concurrent,
+            "baseCommit": self.base_commit,
+            "worktreePath": self.worktree_path,
+            "worktreeId": self.worktree_id,
+            "startDirty": list(self.start_dirty),
+            "startDirtyCount": len(self.start_dirty),
         }
 
     @classmethod
@@ -1030,6 +1055,10 @@ class TaskGraph:
             tasks=tasks, dependencies=dependencies, attempts=attempts, resolutions=resolutions,
             auto_execute=raw.get("autoExecute", raw.get("auto_execute")),
             max_concurrent=raw.get("maxConcurrent", raw.get("max_concurrent")),
+            base_commit=raw.get("baseCommit", raw.get("base_commit")),
+            worktree_path=raw.get("worktreePath", raw.get("worktree_path")),
+            worktree_id=raw.get("worktreeId", raw.get("worktree_id")),
+            start_dirty=tuple(raw.get("startDirty", raw.get("start_dirty")) or ()),
         )
 
 
@@ -1047,6 +1076,10 @@ def build_graph(
     dependencies: list[dict[str, Any]] | None = None,
     auto_execute: bool | None = None,
     max_concurrent: int | None = None,
+    base_commit: str | None = None,
+    worktree_path: str | None = None,
+    worktree_id: str | None = None,
+    start_dirty: tuple[str, ...] = (),
 ) -> TaskGraph:
     """Build a validated graph from the compact tool/RPC specification."""
     from uuid import uuid4
@@ -1111,6 +1144,10 @@ def build_graph(
         dependencies=tuple(deps),
         auto_execute=auto_execute,
         max_concurrent=max_concurrent,
+        base_commit=base_commit,
+        worktree_path=worktree_path,
+        worktree_id=worktree_id,
+        start_dirty=start_dirty,
     )
     from one.core.task_graph_validator import validate_graph
 

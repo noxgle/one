@@ -1438,3 +1438,118 @@ async def test_t120_task_without_model_reports_session_default_provenance(tmp_pa
     latest = row["attempts"][-1]
     assert latest["modelSource"] == "session_default"
     assert latest["effectiveModel"] == attempt.effective_model
+
+
+def _init_git_repo(path: Path) -> str:
+    import subprocess
+
+    def run(*args: str) -> str:
+        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    run("init", "-q")
+    run("config", "user.email", "test@example.invalid")
+    run("config", "user.name", "ONE Test")
+    (path / "README.txt").write_text("base\n", encoding="utf-8")
+    run("add", "README.txt")
+    run("commit", "-q", "-m", "base")
+    return run("rev-parse", "HEAD")
+
+
+@pytest.mark.asyncio
+async def test_t119_worktree_isolation_is_optin_and_records_base_commit(tmp_path: Path) -> None:
+    """T119/D-008 (OQ-03): worktree=true isolates a graph and reports start state."""
+    import subprocess
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from one.core.task_graph_worktree import WorktreeError, create_graph_worktree, resolve_base_commit
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    head = _init_git_repo(repo)
+    # Dirty start state must be reported, not silently ignored.
+    (repo / "dirty.txt").write_text("leftover\n", encoding="utf-8")
+    agent = _mk_agent(repo, tools=["task_graph_create", "finish"])
+    agent.session_manager = SessionManager.create(str(repo), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+
+    # Default: no worktree is created (opt-in).
+    plain = create_task_graph(agent, [
+        {"id": "a", "title": "A", "description": "a"}], execute=False, graph_id="graph-plain")
+    assert plain.worktree_path is None and plain.base_commit is None
+
+    graph = create_task_graph(agent, [
+        {"id": "a", "title": "A", "description": "a"}], execute=False, graph_id="graph-wt", worktree=True)
+    assert graph.base_commit == head
+    assert graph.worktree_id == "wt-graph-wt"
+    assert graph.worktree_path and Path(graph.worktree_path).is_dir()
+    assert graph.worktree_path != str(repo)
+    # The dirty main tree is reported on the graph and persisted.
+    assert any("dirty.txt" in entry for entry in graph.start_dirty)
+    stored = load_task_graph(agent, "graph-wt")
+    assert stored is not None
+    assert stored.base_commit == head
+    assert stored.worktree_path == graph.worktree_path
+    assert stored.worktree_id == "wt-graph-wt"
+    assert list(stored.start_dirty) == list(graph.start_dirty)
+    # The new worktree starts clean from the base commit without dirty leftover.
+    assert not (Path(graph.worktree_path) / "dirty.txt").exists()
+    status = subprocess.run(
+        ["git", "-C", graph.worktree_path, "status", "--porcelain"],
+        capture_output=True, text=True,
+    )
+    assert status.returncode == 0 and status.stdout.strip() == ""
+    # Two graphs get separate directories: one cannot see the other's artifacts.
+    other = create_graph_worktree(str(repo), "graph-other")
+    (Path(graph.worktree_path) / "artifact.txt").write_text("x", encoding="utf-8")
+    assert not (Path(other["worktreePath"]) / "artifact.txt").exists()
+    # Non-repository directories fail explicitly instead of silently sharing cwd.
+    not_repo = tmp_path / "plain-dir"
+    not_repo.mkdir()
+    with pytest.raises(WorktreeError):
+        resolve_base_commit(str(not_repo))
+
+
+@pytest.mark.asyncio
+async def test_t119_children_execute_in_graph_worktree(tmp_path: Path) -> None:
+    """T119: child sessions of a worktree graph resolve cwd to the worktree path."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _Provider
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    head = _init_git_repo(repo)
+    agent = _mk_agent(repo, tools=["task_graph_create", "write", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(repo), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "write", "args": {"path": "out/a.txt", "content": "hello"}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "worktree": True, "graphId": "graph-cwd",
+        "tasks": [{"id": "a", "title": "A", "description": "write out/a.txt",
+                   "tools": ["write", "bash"]}],
+    })
+    assert created["ok"] is True, created
+    graph_id = created["graphId"]
+    for _ in range(150):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None and stored.task("a").status is TaskStatus.COMPLETED
+    assert stored.base_commit == head
+    assert stored.worktree_path is not None
+    # Artifact is inside the graph worktree, never in the caller's main tree.
+    assert (Path(stored.worktree_path) / "out" / "a.txt").read_text(encoding="utf-8") == "hello"
+    assert not (repo / "out" / "a.txt").exists()

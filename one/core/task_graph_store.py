@@ -31,7 +31,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 10
+TASK_GRAPH_SCHEMA_VERSION = 11
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -135,6 +135,12 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    11: (
+        """ALTER TABLE graph_runs ADD COLUMN base_commit TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN worktree_path TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN worktree_id TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN start_dirty_json TEXT""",
+    ),
     10: (
         """ALTER TABLE graph_runs ADD COLUMN max_concurrent INTEGER""",
     ),
@@ -323,17 +329,23 @@ class TaskGraphStore:
         import json as _json
 
         conn.execute(
-            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute, max_concurrent)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute, max_concurrent, base_commit, worktree_path, worktree_id, start_dirty_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(graph_id) DO UPDATE SET
                    session_id = excluded.session_id, title = excluded.title,
                    revision = excluded.revision, updated_at = excluded.updated_at,
                    auto_execute = excluded.auto_execute,
-                   max_concurrent = excluded.max_concurrent""",
+                   max_concurrent = excluded.max_concurrent,
+                   base_commit = excluded.base_commit,
+                   worktree_path = excluded.worktree_path,
+                   worktree_id = excluded.worktree_id,
+                   start_dirty_json = excluded.start_dirty_json""",
             (graph.graph_id, graph.session_id, graph.title, graph.revision,
              graph.created_at, graph.updated_at,
              None if graph.auto_execute is None else int(graph.auto_execute),
-             graph.max_concurrent),
+             graph.max_concurrent,
+             graph.base_commit, graph.worktree_path, graph.worktree_id,
+             _json.dumps(list(graph.start_dirty), ensure_ascii=False) if graph.start_dirty else None),
         )
         for table in ("artifacts", "attempts", "dependencies", "tasks", "task_resolutions"):
             conn.execute(f"DELETE FROM {table} WHERE graph_id = ?", (graph.graph_id,))
@@ -626,6 +638,16 @@ class TaskGraphStore:
             max_concurrent=(row["max_concurrent"]
                             if "max_concurrent" in row.keys() and row["max_concurrent"] is not None
                             else None),
+            base_commit=(row["base_commit"]
+                         if "base_commit" in row.keys() else None),
+            worktree_path=(row["worktree_path"]
+                           if "worktree_path" in row.keys() else None),
+            worktree_id=(row["worktree_id"]
+                         if "worktree_id" in row.keys() else None),
+            start_dirty=tuple(
+                json.loads(row["start_dirty_json"])
+                if "start_dirty_json" in row.keys() and row["start_dirty_json"] else ()
+            ),
         )
 
     def get_resume(self, graph_id: str, resume_id: str) -> dict[str, Any] | None:

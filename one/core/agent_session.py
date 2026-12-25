@@ -4053,10 +4053,14 @@ class AgentSession:
             if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
                 return {"ok": False, "error": "'maxConcurrent' must be a positive integer or omitted",
                         "errorType": "InvalidTaskGraph"}
+            worktree_value = args.get("worktree", False)
+            if not isinstance(worktree_value, bool):
+                return {"ok": False, "error": "'worktree' must be a boolean",
+                        "errorType": "InvalidTaskGraph"}
             graph = create_task_graph(
                 self, tasks, title=str(args.get("title") or ""),
                 dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
-                execute=execute_value, max_concurrent=max_concurrent,
+                execute=execute_value, max_concurrent=max_concurrent, worktree=worktree_value,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}

@@ -670,6 +670,7 @@ class TaskDispatcher:
         graph: Any = None,
         cancel_registry: dict[str, asyncio.Task[Any]] | None = None,
         emit_events: bool = True,
+        cwd: str | None = None,
     ) -> TaskResult:
         """Dispatch one already-marked-running attempt through _run_subagent.
 
@@ -678,7 +679,7 @@ class TaskDispatcher:
         """
         attempt_id = attempt_id or uuid.uuid4().hex
         manager = SessionManager(
-            self.parent.session_manager.cwd,
+            cwd or self.parent.session_manager.cwd,
             self.parent.session_manager.session_dir,
             None,
             self.parent.session_manager.session_file is not None,

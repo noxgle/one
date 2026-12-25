@@ -298,6 +298,10 @@ class TaskGraphExecutor:
                             self.on_dispatch(graph.graph_id, node.task_id, attempt_id)
                         except Exception:
                             pass
+                    dispatch_kwargs: dict[str, Any] = {}
+                    worktree_cwd = getattr(graph, "worktree_path", None)
+                    if worktree_cwd:
+                        dispatch_kwargs["cwd"] = worktree_cwd
                     handle = asyncio.create_task(self.dispatcher.execute_task(
                         graph.task(node.task_id),
                         graph_id=graph.graph_id,
@@ -307,6 +311,7 @@ class TaskGraphExecutor:
                         graph=graph,
                         cancel_registry=cancel_registry,
                         emit_events=False,
+                        **dispatch_kwargs,
                     ))
                     active[node.task_id] = handle
                 if not active:
