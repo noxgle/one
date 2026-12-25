@@ -886,6 +886,8 @@ class TaskGraph:
     # T115/D-003: execute mode of the graph (None = unknown/legacy; False =
     # created with execute=false and never dispatched; True = may execute).
     auto_execute: bool | None = None
+    # T121/D-010: optional lower per-graph concurrency limit (OQ-06).
+    max_concurrent: int | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.graph_id, str) or not self.graph_id.strip() or len(self.graph_id) > MAX_ID_CHARS:
@@ -921,6 +923,10 @@ class TaskGraph:
         self.resolutions = tuple(self.resolutions)
         if len({item.resolution_id for item in self.resolutions}) != len(self.resolutions):
             raise ValueError("resolution_id values must be unique within a graph")
+        if self.max_concurrent is not None and (
+            type(self.max_concurrent) is not int or self.max_concurrent < 1
+        ):
+            raise ValueError("graph maxConcurrent must be a positive integer or None")
 
     @property
     def task_map(self) -> dict[str, TaskNode]:
@@ -983,6 +989,7 @@ class TaskGraph:
             "attempts": [attempt.to_dict() for attempt in self.attempts],
             "resolutions": [item.to_dict() for item in self.resolutions],
             "autoExecute": self.auto_execute,
+            "maxConcurrent": self.max_concurrent,
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -994,6 +1001,7 @@ class TaskGraph:
             "revision": self.revision, "createdAt": self.created_at, "updatedAt": self.updated_at,
             "taskCount": len(self.tasks), "dependencyCount": len(self.dependencies),
             "statusCounts": counts,
+            "maxConcurrent": self.max_concurrent,
         }
 
     @classmethod
@@ -1021,6 +1029,7 @@ class TaskGraph:
             updated_at=float(raw.get("updatedAt", raw.get("updated_at", 0.0)) or 0.0),
             tasks=tasks, dependencies=dependencies, attempts=attempts, resolutions=resolutions,
             auto_execute=raw.get("autoExecute", raw.get("auto_execute")),
+            max_concurrent=raw.get("maxConcurrent", raw.get("max_concurrent")),
         )
 
 
@@ -1037,6 +1046,7 @@ def build_graph(
     graph_id: str | None = None,
     dependencies: list[dict[str, Any]] | None = None,
     auto_execute: bool | None = None,
+    max_concurrent: int | None = None,
 ) -> TaskGraph:
     """Build a validated graph from the compact tool/RPC specification."""
     from uuid import uuid4
@@ -1100,6 +1110,7 @@ def build_graph(
         tasks=tuple(nodes),
         dependencies=tuple(deps),
         auto_execute=auto_execute,
+        max_concurrent=max_concurrent,
     )
     from one.core.task_graph_validator import validate_graph
 

@@ -169,3 +169,119 @@ async def test_t112_gate_max_tasks_status_is_valid_json(tmp_path: Path) -> None:
     assert doc["totalTasks"] == 64
     assert doc["hasMore"] is True and doc["truncated"] is True
     assert doc["nextOffset"] == 50
+
+
+class _LimitedDispatcher:
+    """Controlled dispatcher recording observed concurrency against a shared clock."""
+
+    def __init__(self, limit: int, session_peak: list[int], gate: object) -> None:
+        self.limit = limit
+        self.session_peak = session_peak
+        self.gate = gate
+        self.active: set[str] = set()
+        self.started: list[str] = []
+
+    def dispatch_paused_reason(self):  # noqa: ANN201
+        return None
+
+    def capacity_limit(self) -> int:
+        return self.limit
+
+    def budget_blocks_dispatch(self) -> bool:
+        return False
+
+    async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+        self.started.append(task.task_id)
+        self.active.add(task.task_id)
+        # Peak is tracked by the test driver that owns both executors.
+        import asyncio as _asyncio
+
+        await _asyncio.sleep(0.01)
+        self.active.discard(task.task_id)
+        return TaskResult(ok=True, summary=f"{task.task_id} done")
+
+
+@pytest.mark.asyncio
+async def test_t121_session_wide_concurrency_limit_shared_by_two_graphs(tmp_path: Path) -> None:
+    """T121/D-010: session maxConcurrent=4, graphA=2, graphB=3 -> never >4 active."""
+    import asyncio as _asyncio
+
+    from one.core.task_dispatcher import session_admission
+    from tests.test_subagents import _mk_agent
+
+    agent = _mk_agent(tmp_path, settings_override={
+        "tools": {"maxSteps": 4, "timeoutSec": 5},
+        "subagents": {"maxConcurrent": 4},
+    }, tools=["finish"])
+    store_a = TaskGraphStore(tmp_path / "a.tasks")
+    store_b = TaskGraphStore(tmp_path / "b.tasks")
+
+    peak = {"value": 0}
+
+    class _TrackingDispatcher(_LimitedDispatcher):
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            self.started.append(task.task_id)
+            peak["value"] = max(peak["value"], session_admission(agent).active_count())
+            await _asyncio.sleep(0.05)
+            return TaskResult(ok=True, summary=f"{task.task_id} done")
+
+    dispatcher_a = _TrackingDispatcher(4, [], _asyncio.Event())
+    dispatcher_b = _TrackingDispatcher(4, [], _asyncio.Event())
+    graph_a = build_graph("s", [
+        {"id": f"a{i}", "title": f"A{i}", "description": "x", "maxAttempts": 1} for i in range(3)
+    ], graph_id="graph-a", max_concurrent=2)
+    graph_b = build_graph("s", [
+        {"id": f"b{i}", "title": f"B{i}", "description": "x", "maxAttempts": 1} for i in range(4)
+    ], graph_id="graph-b", max_concurrent=3)
+
+    executor_a = TaskGraphExecutor(agent, store=store_a, dispatcher=dispatcher_a)
+    executor_b = TaskGraphExecutor(agent, store=store_b, dispatcher=dispatcher_b)
+    gate_a = _asyncio.create_task(executor_a.run_graph(graph_a))
+    gate_b = _asyncio.create_task(executor_b.run_graph(graph_b))
+    await _asyncio.sleep(0.001)
+    assert executor_a._run_limit == 2  # noqa: SLF001 - frozen per-graph ceiling
+    assert executor_b._run_limit == 3  # noqa: SLF001
+    await _asyncio.gather(gate_a, gate_b)
+    assert peak["value"] <= 4, peak
+    assert peak["value"] >= 2, peak
+    assert session_admission(agent).active_count() == 0
+    assert set(dispatcher_a.started) == {"a0", "a1", "a2"}
+    assert set(dispatcher_b.started) == {"b0", "b1", "b2", "b3"}
+
+
+@pytest.mark.asyncio
+async def test_t121_graph_limit_is_lower_only_and_config_frozen_for_run(tmp_path: Path) -> None:
+    """T121/D-010: graph limit never raises session limit; mid-run change ignored."""
+    import asyncio as _asyncio
+
+    from tests.test_subagents import _mk_agent
+
+    agent = _mk_agent(tmp_path, settings_override={
+        "tools": {"maxSteps": 4, "timeoutSec": 5},
+        "subagents": {"maxConcurrent": 2},
+    }, tools=["finish"])
+    store = TaskGraphStore(tmp_path / "cap.tasks")
+    graph = build_graph("s", [
+        {"id": f"t{i}", "title": f"T{i}", "description": "x", "maxAttempts": 1} for i in range(4)
+    ], graph_id="graph-cap", max_concurrent=5)  # raised limit must not exceed session 2
+    seen: list[int] = []
+
+    class _SlowDispatcher(_LimitedDispatcher):
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            from one.core.task_dispatcher import session_admission
+
+            seen.append(session_admission(agent).active_count())
+            await _asyncio.sleep(0.03)
+            return TaskResult(ok=True, summary="ok")
+
+    executor = TaskGraphExecutor(agent, store=store, dispatcher=_SlowDispatcher(2, [], _asyncio.Event()))
+    run = _asyncio.create_task(executor.run_graph(graph))
+    await _asyncio.sleep(0.005)
+    # A configuration change mid-run must not alter the current run's limit.
+    agent.settings_manager = _mk_agent(tmp_path, settings_override={
+        "tools": {"maxSteps": 4, "timeoutSec": 5},
+        "subagents": {"maxConcurrent": 8},
+    }, tools=["finish"]).settings_manager
+    await run
+    assert max(seen) <= 2, seen
+    assert executor._run_limit == 2  # noqa: SLF001

@@ -201,6 +201,7 @@ all_tools: dict[str, ToolDef] = {
         {"type":"object","properties":{
             "title":{"type":"string"},
             "execute":{"type":"boolean"},
+            "maxConcurrent":{"type":"integer","minimum":1},
             "tasks":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{
                 "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
                 "description":{"type":"string","minLength":1},
@@ -256,11 +257,12 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_replan": ToolDef(
         "task_graph_replan",
-        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
+        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
         task_graph_replan_tool,
         {"type":"object","properties":{
             "graphId":{"type":"string","minLength":1},
             "execute":{"type":"boolean"},
+            "maxConcurrent":{"type":"integer","minimum":1},
             "addTasks":{"type":"array","items":{"type":"object","properties":{
                 "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
                 "description":{"type":"string","minLength":1},

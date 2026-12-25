@@ -17,7 +17,7 @@ from collections.abc import Callable
 from typing import Any
 
 from one.core.subagent_policy import SubagentPolicy
-from one.core.task_dispatcher import TaskDispatcher
+from one.core.task_dispatcher import TaskDispatcher, session_admission
 from one.core.task_graph import (
     TaskDependency,
     TaskGraph,
@@ -52,6 +52,8 @@ class TaskGraphExecutor:
     ) -> None:
         self.parent = parent
         self.store = store
+        self._admission = None
+        self._run_limit = 1
         # Optional hooks fired right after a task gets a brand-new attempt and
         # after its attempt is finalized; the session-owned execution manager
         # uses them to report truthful dispatch and to wait for one target task.
@@ -163,6 +165,15 @@ class TaskGraphExecutor:
         """Execute *graph* to completion (or until cancelled/deadline)."""
         if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
             raise ValueError("max_concurrent must be a positive integer or None")
+        # T121/D-010: freeze both limits for this run. Configuration changes
+        # (settings or a replan) apply from the next session/run only.
+        run_limit = self.dispatcher.capacity_limit()
+        if max_concurrent is not None:
+            run_limit = min(run_limit, max_concurrent)
+        if graph.max_concurrent is not None:
+            run_limit = min(run_limit, graph.max_concurrent)
+        self._run_limit = max(1, run_limit)
+        self._admission = session_admission(self.parent)
         self.graph = graph
         self._save(graph)
         self._emit_ready_and_blocked(graph)
@@ -257,10 +268,11 @@ class TaskGraphExecutor:
                     self._emit_event("task_dispatch_resumed", graph,
                                      previousReason=last_reason, revision=graph.revision)
                 self._emit_ready_and_blocked(graph)
-                limit = self.dispatcher.capacity_limit()
-                if max_concurrent is not None:
-                    limit = min(limit, max_concurrent)
-                free = max(0, limit - len(active))
+                # T121/D-010: the session-wide limit is authoritative; a graph
+                # may only lower it, never raise it.
+                limit = self._run_limit
+                session_active = self._admission.active_count()
+                free = max(0, limit - session_active)
                 budget_blocked = self.dispatcher.budget_blocks_dispatch()
                 ready = self.scheduler.get_ready_tasks(
                     graph,
@@ -278,6 +290,7 @@ class TaskGraphExecutor:
                         graph, node.task_id, attempt_id=attempt_id, session_id=None,
                     )
                     attempts_by_task[node.task_id] = attempt_id
+                    self._admission.acquire(attempt_id, graph.graph_id)
                     self._save(graph)
                     self._emit_event("task_started", graph, node.task_id, attempt_id)
                     if self.on_dispatch is not None:
@@ -351,6 +364,8 @@ class TaskGraphExecutor:
                     attempt_id = attempts_by_task.get(task_id)
                     if attempt_id is None:
                         continue
+                    if self._admission is not None:
+                        self._admission.release(attempt_id)
                     try:
                         result = handle.result()
                     except asyncio.CancelledError:
@@ -365,6 +380,8 @@ class TaskGraphExecutor:
             if active:
                 await self._cancel_active(graph, active, cancel_registry)
                 for task_id, attempt_id in list(attempts_by_task.items()):
+                    if self._admission is not None:
+                        self._admission.release(attempt_id)
                     node = graph.task(task_id)
                     if node.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
                         continue

@@ -4049,10 +4049,14 @@ class AgentSession:
             if not isinstance(execute_value, bool):
                 return {"ok": False, "error": "'execute' must be a boolean",
                         "errorType": "InvalidTaskGraph"}
+            max_concurrent = args.get("maxConcurrent")
+            if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
+                return {"ok": False, "error": "'maxConcurrent' must be a positive integer or omitted",
+                        "errorType": "InvalidTaskGraph"}
             graph = create_task_graph(
                 self, tasks, title=str(args.get("title") or ""),
                 dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
-                execute=execute_value,
+                execute=execute_value, max_concurrent=max_concurrent,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}
@@ -4217,6 +4221,12 @@ class AgentSession:
                         # specification; a replan cannot rewrite them.
                         continue
                     validate_task_spec(self, task, index=index)
+            if "maxConcurrent" in args and args.get("maxConcurrent") is not None:
+                limit_value = args.get("maxConcurrent")
+                if type(limit_value) is not int or limit_value < 1:
+                    return {"ok": False, "error": "'maxConcurrent' must be a positive integer or omitted",
+                            "errorType": "InvalidTaskGraphReplan"}
+                replanned.max_concurrent = limit_value
             save_task_graph(self, replanned)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}

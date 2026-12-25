@@ -610,3 +610,121 @@ async def test_t103_max_attempts_boundaries_identical_in_create_and_replan(tmp_p
         assert replan["ok"] is ok, (value, replan)
         if not ok:
             assert "task max_attempts must be an integer between 1 and 5" in replan["error"]
+
+
+@pytest.mark.asyncio
+async def test_t122_replan_addtasks_preflight_matches_create_for_every_static_error(tmp_path: Path) -> None:
+    """T122/D-011: addTasks gets exactly the same preflight as task_graph_create."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a", "tools": ["bash"]}],
+    })
+    assert created["ok"] is True
+    graph_id = created["graphId"]
+
+    cases = [
+        ({"id": "b", "title": "B"}, "non-empty description"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": ["nope"]}, "Unknown tools: nope"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": ["read"]}, "outside the parent tool set"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": []}, "must not be empty"),
+        ({"id": "b", "title": "B", "description": "do b", "preset": "missing-preset"}, "Invalid preset"),
+        ({"id": "b", "title": "B", "description": "do b", "model": "missing-slash"}, "Model is invalid"),
+        ({"id": "b", "title": "B", "description": "do b", "mcpServers": ["ghost"]}, "Unknown MCP servers: ghost"),
+    ]
+    for spec, expected in cases:
+        outcome = await agent._execute_tool_by_name("task_graph_replan", {
+            "graphId": graph_id, "execute": False, "addTasks": [spec],
+        })
+        assert outcome["ok"] is False, (spec, outcome)
+        assert outcome["errorType"] == "InvalidTaskGraphReplan"
+        assert expected in outcome["error"], (spec, outcome["error"])
+        stored = load_task_graph(agent, graph_id)
+        assert stored is not None and stored.revision == created["revision"]
+        assert [t.task_id for t in stored.tasks] == ["a"]
+    # The same specs fail create with the same messages (no weaker path exists).
+    for spec, expected in cases:
+        outcome = await agent._execute_tool_by_name("task_graph_create", {
+            "execute": False, "tasks": [spec],
+        })
+        assert outcome["ok"] is False and outcome["errorType"] == "InvalidTaskGraph"
+        assert expected in outcome["error"], (spec, outcome["error"])
+
+
+@pytest.mark.asyncio
+async def test_t122_replan_update_tasks_is_preflighted_and_history_is_protected(tmp_path: Path) -> None:
+    """T122/D-011: updateTasks validation and the per-task history guard."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b", "dependsOn": ["a"]},
+        ],
+    })
+    graph_id = created["graphId"]
+
+    bad_tools = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "tools": ["nope"]}],
+    })
+    assert bad_tools["ok"] is False and "Unknown tools: nope" in bad_tools["error"]
+    bad_desc = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "description": "   "}],
+    })
+    assert bad_desc["ok"] is False and "non-empty description" in bad_desc["error"]
+
+    # Pending task without attempt history: updating it is allowed.
+    allowed = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "description": "do b revised"}],
+    })
+    assert allowed["ok"] is True, allowed
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None and stored.revision == allowed["revision"]
+    assert stored.task("b").description == "do b revised"
+
+    # Task with attempt history: rewriting its dependsOn is rejected (and a
+    # task without attempts may still change it).
+    import pytest as _pytest
+
+    from one.core.task_graph import TaskAttempt, TaskGraph, TaskNode
+    from one.core.task_graph_validator import GraphValidationError, validate_replan
+
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.FAILED.value,
+                            "externalState": "known"})
+        if task.task_id == "b" else task
+        for task in stored.tasks
+    )
+    stored.attempts = (*stored.attempts, TaskAttempt(
+        "at-b1", "b", 1, status=TaskStatus.FAILED, external_state="known"))
+    agent.session_manager.task_graph_store().save_graph(stored)
+    tracked = TaskGraph.from_dict({
+        **stored.to_dict(),
+        "revision": stored.revision + 1,
+        "dependencies": [],
+    })
+    with _pytest.raises(GraphValidationError, match="attempt history"):
+        validate_replan(stored, tracked)
+    # Same dependency removal on a task without attempt history is accepted.
+    untracked = TaskGraph.from_dict({**stored.to_dict(), "attempts": [],
+                                     "tasks": [
+                                         TaskNode.from_dict({**task.to_dict(),
+                                                             "status": TaskStatus.PENDING.value}).to_dict()
+                                         for task in stored.tasks
+                                     ]})
+    validate_replan(untracked, tracked)

@@ -491,6 +491,42 @@ def validate_task_spec(parent: Any, task: Any, *, index: int | None = None) -> N
                     raise ValueError(f"{label} ({task.task_id}): Model is invalid: {task.model}: {exc}") from exc
 
 
+class SessionGraphAdmission:
+    """T121/D-010: session-wide count of active Task DAG children.
+
+    Shared by every ``TaskGraphExecutor`` of the same session so two graphs
+    running side by side can never exceed ``subagents.maxConcurrent``.  Each
+    active attempt holds one slot from dispatch until its result is applied.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[str, str] = {}
+
+    def acquire(self, attempt_id: str, graph_id: str) -> None:
+        self._active[attempt_id] = graph_id
+
+    def release(self, attempt_id: str) -> None:
+        self._active.pop(attempt_id, None)
+
+    def active_count(self, graph_id: str | None = None) -> int:
+        if graph_id is None:
+            return len(self._active)
+        return sum(1 for owner in self._active.values() if owner == graph_id)
+
+
+def session_admission(session: Any) -> SessionGraphAdmission:
+    """Return the session-wide Task DAG admission counter (lazily created)."""
+    existing = getattr(session, "_task_graph_admission", None)
+    if isinstance(existing, SessionGraphAdmission):
+        return existing
+    admission = SessionGraphAdmission()
+    try:
+        session._task_graph_admission = admission  # noqa: SLF001
+    except (AttributeError, TypeError):
+        pass
+    return admission
+
+
 class TaskDispatcher:
     """Execute DAG tasks through the existing subagent lifecycle."""
 
@@ -819,7 +855,7 @@ def capacity_diagnostics(session: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
-    "create_child_session", "fanin_context", "resolve_spawn", "task_spawn_args",
-    "validate_task_spec",
+    "MAX_TASK_PROMPT_CHARS", "SessionGraphAdmission", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
+    "create_child_session", "fanin_context", "resolve_spawn", "session_admission",
+    "task_spawn_args", "validate_task_spec",
 ]

@@ -69,6 +69,22 @@ def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
     # reload contract alongside the graph summary (additive field).
     capacity = capacity_diagnostics(session)
     if capacity:
+        capacity = dict(capacity)
+        from one.core.task_dispatcher import session_admission
+
+        admission = session_admission(session)
+        active_children = admission.active_count()
+        graph_limit = graph.max_concurrent
+        effective_graph = capacity.get("effectiveMaxConcurrent")
+        if graph_limit is not None and isinstance(effective_graph, int):
+            effective_graph = min(effective_graph, graph_limit)
+        capacity.update({
+            "graphMaxConcurrent": graph_limit,
+            "activeChildren": active_children,
+            "sessionActiveChildren": active_children,
+            "graphActiveChildren": admission.active_count(graph.graph_id),
+            "effectiveGraphMaxConcurrent": effective_graph,
+        })
         diagnostics["capacity"] = capacity
     return diagnostics
 
@@ -150,13 +166,14 @@ def create_task_graph(
     graph_id: str | None = None,
     dependencies: list[dict[str, Any]] | None = None,
     execute: bool = True,
+    max_concurrent: int | None = None,
 ) -> TaskGraph:
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list")
     graph = build_graph(
         str(getattr(session, "session_id", "") or "session"), tasks,
         title=title, graph_id=graph_id, dependencies=dependencies,
-        auto_execute=execute,
+        auto_execute=execute, max_concurrent=max_concurrent,
     )
     from one.core.task_dispatcher import validate_task_spec
 

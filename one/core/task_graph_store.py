@@ -31,7 +31,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 9
+TASK_GRAPH_SCHEMA_VERSION = 10
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -135,6 +135,9 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    10: (
+        """ALTER TABLE graph_runs ADD COLUMN max_concurrent INTEGER""",
+    ),
     9: (
         """ALTER TABLE attempts ADD COLUMN requested_model TEXT""",
         """ALTER TABLE attempts ADD COLUMN effective_model TEXT""",
@@ -320,15 +323,17 @@ class TaskGraphStore:
         import json as _json
 
         conn.execute(
-            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute)
-               VALUES (?, ?, ?, ?, ?, ?, ?)
+            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute, max_concurrent)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(graph_id) DO UPDATE SET
                    session_id = excluded.session_id, title = excluded.title,
                    revision = excluded.revision, updated_at = excluded.updated_at,
-                   auto_execute = excluded.auto_execute""",
+                   auto_execute = excluded.auto_execute,
+                   max_concurrent = excluded.max_concurrent""",
             (graph.graph_id, graph.session_id, graph.title, graph.revision,
              graph.created_at, graph.updated_at,
-             None if graph.auto_execute is None else int(graph.auto_execute)),
+             None if graph.auto_execute is None else int(graph.auto_execute),
+             graph.max_concurrent),
         )
         for table in ("artifacts", "attempts", "dependencies", "tasks", "task_resolutions"):
             conn.execute(f"DELETE FROM {table} WHERE graph_id = ?", (graph.graph_id,))
@@ -618,6 +623,9 @@ class TaskGraphStore:
             resolutions=resolutions,
             auto_execute=(None if "auto_execute" not in row.keys() or row["auto_execute"] is None
                           else bool(row["auto_execute"])),
+            max_concurrent=(row["max_concurrent"]
+                            if "max_concurrent" in row.keys() and row["max_concurrent"] is not None
+                            else None),
         )
 
     def get_resume(self, graph_id: str, resume_id: str) -> dict[str, Any] | None:
