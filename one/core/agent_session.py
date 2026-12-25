@@ -506,7 +506,7 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     meta = {key: page[key] for key in (
         "available", "graphId", "revision", "stale", "totalTasks", "offset", "limit",
         "nextOffset", "hasMore", "totalDependencies", "dependenciesTruncated",
-        "pageInstruction",
+        "pageInstruction", "finished", "outcome", "resolutions",
     ) if key in page}
     # ``truncated`` is overloaded by the generic payload cap; the page meaning
     # is ``hasMore``.  Keep it explicit so "more tasks" is never confused with
@@ -621,6 +621,7 @@ def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
         compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
                         "statusCounts", "error", "errorType", "stale", "totalTasks",
                         "nextOffset", "hasMore", "offset", "limit", "pageInstruction",
+                        "finished", "outcome",
                         "scheduled", "dispatched", "readyCount", "executionState", "reason")
         compact = {key: value[key] for key in compact_keys if key in value}
         compact["textTruncated"] = True
@@ -1274,7 +1275,7 @@ class AgentSession:
             visible = [tool for tool in visible if tool != "spawn_subagent"]
         if self._is_subagent():
             visible = [tool for tool in visible
-                       if tool not in {"task_graph_create", "task_graph_replan"}]
+                       if tool not in {"task_graph_create", "task_graph_replan", "task_graph_resolve", "task_graph_resume"}]
             # A subagent never asks the human directly; it has a parent chain
             # (depth is capped, so request_parent_input is the only channel).
             visible = [tool for tool in visible if tool != "ask_user"]
@@ -1972,7 +1973,9 @@ class AgentSession:
             "spawn_subagent": frozenset({"task", "tasks", "model", "tools", "mcp_servers", "preset", "temperature", "temperatureMode", "timeout"}),
             "task_graph_create": frozenset({"tasks", "title", "execute", "dependencies"}),
             "task_graph_status": frozenset({"graphId", "offset", "limit"}),
-            "task_graph_replan": frozenset({"graphId", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
+            "task_graph_replan": frozenset({"graphId", "execute", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
+            "task_graph_resolve": frozenset({"graphId", "taskId", "attemptId", "decision", "evidence", "resolutionId"}),
+            "task_graph_resume": frozenset({"graphId", "taskId", "resumeId"}),
             "request_parent_input": frozenset({"question", "reason", "blocking", "recommendation", "alternatives"}),
             "finish": frozenset({"summary", "goal_success", "report"}),
         }
@@ -3016,6 +3019,10 @@ class AgentSession:
             result = self._task_graph_status(args)
         elif tool_name == "task_graph_replan":
             result = self._task_graph_replan(args)
+        elif tool_name == "task_graph_resolve":
+            result = self._task_graph_resolve(args)
+        elif tool_name == "task_graph_resume":
+            result = self._task_graph_resume(args)
         elif tool_name == "ask_user":
             # ask_user has its own askUser.timeoutSec semantics; return the
             # coroutine but skip timeout wrapping below.
@@ -4025,9 +4032,14 @@ class AgentSession:
         try:
             from one.core.task_graph_service import create_task_graph
 
+            execute_value = args.get("execute", True)
+            if not isinstance(execute_value, bool):
+                return {"ok": False, "error": "'execute' must be a boolean",
+                        "errorType": "InvalidTaskGraph"}
             graph = create_task_graph(
                 self, tasks, title=str(args.get("title") or ""),
                 dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
+                execute=execute_value,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}
@@ -4105,6 +4117,7 @@ class AgentSession:
                 "revision": persisted.revision if persisted is not None else graph.revision,
                 "executed": True,
                 "finished": bool(outcome.get("finished")),
+                "outcome": outcome.get("outcome"),
                 "statusCounts": outcome.get("statusCounts", {}),
                 "tasks": [
                     {"taskId": task.get("taskId"), "status": task.get("status"),
@@ -4194,10 +4207,23 @@ class AgentSession:
             save_task_graph(self, replanned)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}
-        execute = args.get("execute", True)
-        if not isinstance(execute, bool):
-            return {"ok": False, "error": "'execute' must be a boolean",
-                    "errorType": "InvalidTaskGraphReplan"}
+        # T115/D-003: omitted execute inherits the graph's mode.  A graph
+        # created with execute=false never starts running on replan unless the
+        # caller explicitly passes execute=true.
+        if "execute" in args:
+            execute = args.get("execute")
+            if not isinstance(execute, bool):
+                return {"ok": False, "error": "'execute' must be a boolean",
+                        "errorType": "InvalidTaskGraphReplan"}
+        else:
+            execute = bool(graph.auto_execute) if graph.auto_execute is not None else True
+        if execute and graph.auto_execute is False:
+            # explicit transition to execution mode is persisted
+            replanned.auto_execute = True
+            save_task_graph(self, replanned)
+        elif execute is False and graph.auto_execute is not False:
+            replanned.auto_execute = False
+            save_task_graph(self, replanned)
         # L1/T079: a replan is not execution.  Ask the manager to make the new
         # revision visible to a live run or to start a run for the new ready
         # work, and report truthfully whether any attempt started.
@@ -4219,6 +4245,67 @@ class AgentSession:
         # contract as the structured fields (scheduled/dispatched/readyCount/…).
         payload["content"] = [{"type": "text", "text": _bounded_graph_summary_text(payload)}]
         return payload
+
+    async def _task_graph_resume(self, args: dict[str, Any]) -> dict[str, Any]:
+        """T117/D-005: Main Agent resume through the same service as RPC."""
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may resume a task graph",
+                    "errorType": "TaskGraphPermissionDenied"}
+        graph_id = args.get("graphId")
+        task_id = args.get("taskId")
+        if not isinstance(graph_id, str) or not graph_id:
+            return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
+        if not isinstance(task_id, str) or not task_id:
+            return {"ok": False, "error": "taskId is required", "errorType": "InvalidTaskGraph"}
+        resume_id = args.get("resumeId")
+        if resume_id is not None and (not isinstance(resume_id, str) or not resume_id):
+            return {"ok": False, "error": "'resumeId' must be a non-empty string",
+                    "errorType": "InvalidTaskGraphResume"}
+        if resume_id is None:
+            # Main Agent may omit the key; the runtime generates and records it.
+            resume_id = f"agent-{uuid.uuid4().hex[:24]}"
+        from one.core.task_graph_service import resume_task
+
+        try:
+            outcome = await resume_task(self, graph_id, task_id, resume_id=resume_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphResume"}
+        except KeyError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "UnknownTaskGraphResume"}
+        return {"ok": bool(outcome.get("accepted")), **outcome,
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(outcome)}]}
+
+    async def _task_graph_resolve(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may resolve a task graph attempt",
+                    "errorType": "TaskGraphPermissionDenied"}
+        graph_id = args.get("graphId")
+        task_id = args.get("taskId")
+        attempt_id = args.get("attemptId")
+        decision = args.get("decision")
+        for name, value in (("graphId", graph_id), ("taskId", task_id),
+                            ("attemptId", attempt_id), ("decision", decision)):
+            if not isinstance(value, str) or not value:
+                return {"ok": False, "error": f"{name} is required",
+                        "errorType": "InvalidTaskGraphResolution"}
+        from one.core.task_graph_service import resolve_task
+
+        try:
+            outcome = await resolve_task(
+                self, graph_id, task_id, attempt_id, decision,
+                evidence=str(args.get("evidence") or ""),
+                resolution_id=args.get("resolutionId"),
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphResolution"}
+        except KeyError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "UnknownTaskGraphResolution"}
+        if not outcome.get("applied"):
+            return {"ok": False, "graphId": graph_id,
+                    "error": f"Resolution not applied: {outcome.get('reason')}",
+                    "errorType": "InvalidTaskGraphResolution", **outcome}
+        return {"ok": True, **outcome,
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(outcome)}]}
 
     async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         from one.core.task_dispatcher import resolve_spawn

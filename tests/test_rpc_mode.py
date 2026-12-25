@@ -134,7 +134,7 @@ async def test_rpc_get_state_snapshot(tmp_path: Path, monkeypatch: pytest.Monkey
         "read", "read_image", "bash", "edit", "write", "grep", "find", "ls",
         "evidence_read", "finish", "plan", "ask_user", "spawn_subagent",
         "apply_patch", "web_connect",
-        "task_graph_create", "task_graph_status", "task_graph_replan",
+        "task_graph_create", "task_graph_status", "task_graph_resolve", "task_graph_replan",
     ]
     assert data["autoRetryEnabled"] == session.auto_retry_enabled
     # Task 4 — lastSubagentTimeout diagnostic field is present.

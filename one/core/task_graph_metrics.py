@@ -9,7 +9,7 @@ from collections import Counter
 from typing import Any
 
 from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
-from one.core.task_graph_validator import derived_states, graph_is_finished
+from one.core.task_graph_validator import derived_states, graph_is_finished, graph_outcome
 
 
 def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -55,6 +55,8 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
     )
     # T095: one shared definition, shared with GraphScheduler.is_finished().
     finished = graph_is_finished(graph, states=states)
+    # T114: terminal outcome is separate from finished.
+    outcome = graph_outcome(graph, states=states)
     overlap_events: list[tuple[float, int]] = []
     known_intervals = 0
     for attempt in graph.attempts:
@@ -81,6 +83,7 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         "retryBackoffActive": retry_backoff_active,
         "readyCount": ready_now,
         "finished": finished,
+        "outcome": outcome,
         "statusCounts": {
             status.value: count for status, count in Counter(task.status for task in graph.tasks).items()
         },

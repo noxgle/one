@@ -11,7 +11,7 @@ from one.core.task_graph import TaskGraph, attempt_counters, build_graph
 from one.core.task_graph_metrics import graph_diagnostics
 from one.core.task_graph_scheduler import GraphScheduler
 from one.core.task_graph_store import TaskGraphStore
-from one.core.task_graph_validator import derived_states
+from one.core.task_graph_validator import derived_states, graph_is_finished, graph_outcome
 
 MAX_GRAPH_PAGE_SIZE = 50
 MAX_GRAPH_DEPENDENCY_PAGE = 200
@@ -60,6 +60,9 @@ def graph_summary(session: Any, graph_id: str | None = None) -> dict[str, Any]:
     diagnostics: dict[str, Any] = {
         "available": True, **graph.to_summary(),
         "states": states,
+        "finished": graph_is_finished(graph, states=states),
+        "outcome": graph_outcome(graph, states=states),
+        "resolutions": [item.to_dict() for item in graph.resolutions],
         "metrics": graph_diagnostics(graph, states=states),
     }
     # T092: report configured/run/effective subagent concurrency and the
@@ -124,6 +127,9 @@ def graph_page(
     next_offset = offset + limit if offset + limit < len(graph.tasks) else None
     return {
         "available": True, **metadata, "stale": False,
+        "finished": graph_is_finished(graph, states=states),
+        "outcome": graph_outcome(graph, states=states),
+        "resolutions": [item.to_dict() for item in graph.resolutions],
         "offset": offset, "limit": limit, "totalTasks": len(graph.tasks),
         # T096: explicit page indicators, not only nextOffset.
         "nextOffset": next_offset,
@@ -143,12 +149,14 @@ def create_task_graph(
     title: str = "",
     graph_id: str | None = None,
     dependencies: list[dict[str, Any]] | None = None,
+    execute: bool = True,
 ) -> TaskGraph:
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list")
     graph = build_graph(
-        str(getattr(session, "session_id", "") or "session"),
-        tasks, title=title, graph_id=graph_id, dependencies=dependencies,
+        str(getattr(session, "session_id", "") or "session"), tasks,
+        title=title, graph_id=graph_id, dependencies=dependencies,
+        auto_execute=execute,
     )
     from one.core.task_dispatcher import validate_task_spec
 
@@ -419,5 +427,63 @@ async def resume_task(
 
 __all__ = [
     "MAX_GRAPH_PAGE_SIZE", "cancel_task", "create_task_graph", "graph_page",
-    "graph_summary", "load_task_graph", "resume_task", "save_task_graph",
+    "graph_summary", "load_task_graph", "resolve_task", "resume_task", "save_task_graph",
 ]
+
+
+async def resolve_task(
+    session: Any,
+    graph_id: str,
+    task_id: str,
+    attempt_id: str,
+    decision: str,
+    *,
+    evidence: str = "",
+    author: str = "main",
+    resolution_id: str | None = None,
+) -> dict[str, Any]:
+    """T113/D-001: durably resolve an attempt with unknown external state.
+
+    Records the decision (closed set) with graphId/taskId/attemptId/author/
+    evidence in the graph snapshot, so the pending question is auditable.
+    Never dispatches a new attempt and never consumes ``maxAttempts``;
+    resuming or retrying is a separate operation.
+    """
+    if not isinstance(graph_id, str) or not graph_id:
+        raise ValueError("graph_id must be a non-empty string")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("task_id must be a non-empty string")
+    if not isinstance(attempt_id, str) or not attempt_id:
+        raise ValueError("attempt_id must be a non-empty string")
+    from one.core.task_graph import RESOLUTION_DECISIONS
+
+    if decision not in RESOLUTION_DECISIONS:
+        allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
+        raise ValueError(f"decision must be one of: {allowed}")
+    store = _store(session)
+    if store is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    graph = store.load_graph(graph_id)
+    if graph is None:
+        raise KeyError(f"Unknown graph_id: {graph_id}")
+    if task_id not in graph.task_map:
+        raise KeyError(f"Unknown task_id: {task_id}")
+    outcome = GraphScheduler().resolve_task(
+        graph, task_id, attempt_id, decision,
+        author=author, evidence=evidence, resolution_id=resolution_id,
+    )
+    if outcome.get("applied"):
+        store.save_graph(graph)
+        emit = getattr(session, "_emit", None)
+        if callable(emit):
+            try:
+                emit({
+                    "type": "task_resolved", "graphId": graph_id,
+                    "revision": graph.revision, "taskId": task_id,
+                    "attemptId": attempt_id, "resolutionId": outcome["resolutionId"],
+                    "decision": decision, "unblocks": outcome["unblocks"],
+                    "author": author,
+                })
+            except Exception:
+                pass
+    return {"graphId": graph_id, **outcome}

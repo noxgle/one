@@ -128,6 +128,17 @@ def validate_replan(
                     raise GraphValidationError(
                         f"cannot change {field} of active or completed task {task_id}"
                     )
+    # D-002: dependsOn may change only for a task without attempt history; a
+    # task that already started keeps its recorded dependency edges.
+    attempted = {attempt.task_id for attempt in before.attempts}
+    for task_id in attempted:
+        old_dep = {pair for pair in old_deps if pair[0] == task_id}
+        new_dep = {pair for pair in new_deps if pair[0] == task_id}
+        if old_dep != new_dep:
+            raise GraphValidationError(
+                f"cannot change dependencies of task {task_id} with attempt history; "
+                "add a new task instead"
+            )
     for old_attempt in before.attempts:
         match = next((a for a in after.attempts if a.attempt_id == old_attempt.attempt_id), None)
         if match is None:
@@ -165,6 +176,36 @@ def graph_is_finished(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         or states[task.task_id]["derived"] in ("blocked_by_failure", "blocked_by_condition")
         for task in graph.tasks
     )
+
+
+def graph_outcome(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> str:
+    """Terminal outcome of a graph, separate from ``finished`` (T114, D-002).
+
+    ``finished`` only means "no further work can run without a replan"; it
+    must never be read as success.  The closed set is:
+
+    * ``in_progress`` — not finished (pending work, active attempt or a wait);
+    * ``success`` — finished and every task completed;
+    * ``blocked`` — finished with at least one blocked task (terminal block,
+      not a policy pause);
+    * ``partial`` — finished with completed work and a failed/cancelled task;
+    * ``failed`` — finished and nothing completed (or only cancellations).
+    """
+    states = states if states is not None else derived_states(graph)
+    if not graph_is_finished(graph, states=states):
+        return "in_progress"
+    statuses = [task.status for task in graph.tasks]
+    derived = [states[task.task_id]["derived"] for task in graph.tasks]
+    if all(status is TaskStatus.COMPLETED for status in statuses):
+        return "success"
+    if any(item in ("blocked_by_failure", "blocked_by_condition") for item in derived):
+        return "blocked"
+    has_failed = any(status in (TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED)
+                     for status in statuses)
+    has_completed = any(status is TaskStatus.COMPLETED for status in statuses)
+    if has_failed and has_completed:
+        return "partial"
+    return "failed"
 
 
 def derived_states(graph: TaskGraph) -> dict[str, dict[str, Any]]:

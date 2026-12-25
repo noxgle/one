@@ -95,6 +95,7 @@ RPC_COMMANDS: frozenset[str] = frozenset(
         "get_state",
         "get_task_graph",
         "get_task_graph_page",
+        "resolve_task",
         "get_theme",
         "get_themes",
         "get_tool_approval",
@@ -513,6 +514,22 @@ async def run_rpc_mode(runtime_host: Any, initial_images: list[dict[str, Any]] |
                 output(success(cid, ctype, graph_page(
                     session, cmd.get("graphId"), cmd.get("offset", 0), cmd.get("limit", 20),
                     revision=cmd.get("revision"),
+                )))
+            elif ctype == "resolve_task":
+                from one.core.task_graph_service import resolve_task as resolve_task_service
+
+                graph_id = cmd.get("graphId")
+                task_id = cmd.get("taskId")
+                attempt_id = cmd.get("attemptId")
+                decision = cmd.get("decision")
+                for name, value in (("graphId", graph_id), ("taskId", task_id),
+                                    ("attemptId", attempt_id), ("decision", decision)):
+                    if not isinstance(value, str) or not value:
+                        raise ValueError(f"{name} is required")
+                output(success(cid, ctype, await resolve_task_service(
+                    session, graph_id, task_id, attempt_id, decision,
+                    evidence=str(cmd.get("evidence") or ""),
+                    resolution_id=cmd.get("resolutionId"),
                 )))
             elif ctype == "cancel_task":
                 from one.core.task_graph_service import cancel_task as cancel_task_service

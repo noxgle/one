@@ -27,10 +27,11 @@ from one.core.task_graph import (
     TaskDependency,
     TaskGraph,
     TaskNode,
+    TaskResolution,
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 5
+TASK_GRAPH_SCHEMA_VERSION = 7
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -134,6 +135,22 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    7: (
+        """ALTER TABLE graph_runs ADD COLUMN auto_execute INTEGER""",
+    ),
+    6: (
+        """CREATE TABLE IF NOT EXISTS task_resolutions (
+            graph_id TEXT NOT NULL,
+            resolution_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            author TEXT NOT NULL,
+            evidence TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (graph_id, resolution_id)
+        )""",
+    ),
     5: (
         """CREATE TABLE IF NOT EXISTS parent_input_requests (
             graph_id TEXT NOT NULL,
@@ -295,16 +312,28 @@ class TaskGraphStore:
         import json as _json
 
         conn.execute(
-            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute)
+               VALUES (?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(graph_id) DO UPDATE SET
                    session_id = excluded.session_id, title = excluded.title,
-                   revision = excluded.revision, updated_at = excluded.updated_at""",
+                   revision = excluded.revision, updated_at = excluded.updated_at,
+                   auto_execute = excluded.auto_execute""",
             (graph.graph_id, graph.session_id, graph.title, graph.revision,
-             graph.created_at, graph.updated_at),
+             graph.created_at, graph.updated_at,
+             None if graph.auto_execute is None else int(graph.auto_execute)),
         )
-        for table in ("artifacts", "attempts", "dependencies", "tasks"):
+        for table in ("artifacts", "attempts", "dependencies", "tasks", "task_resolutions"):
             conn.execute(f"DELETE FROM {table} WHERE graph_id = ?", (graph.graph_id,))
+        for resolution in graph.resolutions:
+            conn.execute(
+                """INSERT INTO task_resolutions(
+                    graph_id, resolution_id, task_id, attempt_id, decision, author,
+                    evidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (graph.graph_id, resolution.resolution_id, resolution.task_id,
+                 resolution.attempt_id, resolution.decision, resolution.author,
+                 resolution.evidence, resolution.created_at),
+            )
         for task in graph.tasks:
             conn.execute(
                 """INSERT INTO tasks(
@@ -542,11 +571,29 @@ class TaskGraphStore:
                 retry_disposition=(item["retry_disposition"]
                                    if "retry_disposition" in item.keys() else None),
             ))
+        resolution_rows = conn.execute(
+            "SELECT * FROM task_resolutions WHERE graph_id = ? ORDER BY created_at, resolution_id",
+            (graph_id,),
+        ).fetchall() if conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='task_resolutions'"
+        ).fetchone() else []
+        resolutions = tuple(
+            TaskResolution(
+                resolution_id=item["resolution_id"], graph_id=graph_id,
+                task_id=item["task_id"], attempt_id=item["attempt_id"],
+                decision=item["decision"], author=item["author"],
+                evidence=item["evidence"], created_at=item["created_at"],
+            )
+            for item in resolution_rows
+        )
         return TaskGraph(
             graph_id=graph_id, session_id=row["session_id"], title=row["title"],
             revision=int(row["revision"]), created_at=row["created_at"],
             updated_at=row["updated_at"], tasks=tuple(tasks),
             dependencies=tuple(deps), attempts=tuple(attempts),
+            resolutions=resolutions,
+            auto_execute=(None if "auto_execute" not in row.keys() or row["auto_execute"] is None
+                          else bool(row["auto_execute"])),
         )
 
     def get_resume(self, graph_id: str, resume_id: str) -> dict[str, Any] | None:

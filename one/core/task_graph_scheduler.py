@@ -10,9 +10,11 @@ from typing import Any
 
 from one.core.subagent_policy import SubagentPolicy
 from one.core.task_graph import (
+    RESOLUTION_DECISIONS,
     TaskAttempt,
     TaskGraph,
     TaskNode,
+    TaskResolution,
     TaskResult,
     TaskStatus,
     attempt_counters,
@@ -365,6 +367,69 @@ class GraphScheduler:
         graph.touch(timestamp)
         return {"applied": True, "idempotent": False, "attemptId": attempt_id,
                 "taskId": attempt.task_id, "status": updated.status.value}
+
+    def resolve_task(
+        self,
+        graph: TaskGraph,
+        task_id: str,
+        attempt_id: str,
+        decision: str,
+        *,
+        author: str = "main",
+        evidence: str = "",
+        resolution_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly resolve an attempt with unknown external state (T113/D-001).
+
+        The decision is recorded in ``graph.resolutions`` with author/evidence.
+        ``confirmed_no_effects`` / ``effects_verified`` / ``compensated`` mark
+        the task external state as known so a later explicit ``resume_task``
+        may proceed; ``still_unknown`` leaves the task blocked.  This never
+        dispatches a new attempt and never consumes ``maxAttempts``.
+        """
+        if decision not in RESOLUTION_DECISIONS:
+            allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
+            raise ValueError(f"decision must be one of: {allowed}")
+        node = graph.task(task_id)
+        attempt = next((item for item in graph.attempts if item.attempt_id == attempt_id), None)
+        if attempt is None:
+            return {"applied": False, "reason": "unknown_attempt", "taskId": task_id,
+                    "attemptId": attempt_id}
+        if attempt.task_id != task_id:
+            return {"applied": False, "reason": "attempt_task_mismatch", "taskId": task_id,
+                    "attemptId": attempt_id}
+        if attempt.external_state != "unknown" and node.external_state != "unknown":
+            return {"applied": False, "reason": "not_unknown_state", "taskId": task_id,
+                    "attemptId": attempt_id}
+        timestamp = self._now(now)
+        if resolution_id is None:
+            resolution_id = f"{graph.graph_id}-{task_id}-{attempt_id}-{decision}"[:128]
+        if any(item.resolution_id == resolution_id for item in graph.resolutions):
+            return {"applied": False, "idempotent": True, "reason": "already_recorded",
+                    "taskId": task_id, "attemptId": attempt_id,
+                    "resolutionId": resolution_id}
+        resolution = TaskResolution(
+            resolution_id=resolution_id, graph_id=graph.graph_id, task_id=task_id,
+            attempt_id=attempt_id, decision=decision, author=author,
+            evidence=evidence, created_at=timestamp,
+        )
+        graph.resolutions = (*graph.resolutions, resolution)
+        if resolution.unblocks:
+            updated = TaskNode.from_dict({
+                **node.to_dict(), "externalState": "known", "updatedAt": timestamp,
+            })
+            graph.tasks = tuple(updated if item.task_id == task_id else item
+                                for item in graph.tasks)
+            finalized = TaskAttempt.from_dict({
+                **attempt.to_dict(), "externalState": "known",
+            })
+            graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item
+                                   for item in graph.attempts)
+        graph.touch(timestamp)
+        return {"applied": True, "idempotent": False, "taskId": task_id,
+                "attemptId": attempt_id, "resolutionId": resolution_id,
+                "decision": decision, "unblocks": resolution.unblocks}
 
     def resume_task(
         self,

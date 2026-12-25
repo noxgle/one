@@ -31,6 +31,7 @@ from one.core.task_graph_store import TaskGraphStore
 from one.core.task_graph_validator import (
     GraphValidationError,
     derived_states,
+    graph_outcome,
     validate_replan,
 )
 
@@ -383,6 +384,7 @@ class TaskGraphExecutor:
         return {
             **graph.to_summary(),
             "finished": self.scheduler.is_finished(graph),
+            "outcome": graph_outcome(graph, states=states),
             "dispatchPaused": self._dispatch_paused,
             "policy": self.policy.snapshot().to_dict(),
             "states": states,

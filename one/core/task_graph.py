@@ -758,6 +758,67 @@ class TaskResult:
         )
 
 
+# T113 (D-001): closed set of explicit resolutions for external_state=unknown.
+RESOLUTION_DECISIONS = frozenset({
+    "confirmed_no_effects", "effects_verified", "compensated", "still_unknown",
+})
+RESOLUTION_UNBLOCKING = frozenset({
+    "confirmed_no_effects", "effects_verified", "compensated",
+})
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResolution:
+    """One auditable resolution of an attempt with unknown external state."""
+
+    resolution_id: str
+    graph_id: str
+    task_id: str
+    attempt_id: str
+    decision: str
+    author: str = "main"
+    evidence: str = ""
+    created_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.graph_id or len(self.graph_id) > MAX_ID_CHARS:
+            raise ValueError("resolution graph_id must be a non-empty string")
+        object.__setattr__(self, "task_id",
+                           validate_task_id(self.task_id, field_name="resolution task_id"))
+        if not isinstance(self.attempt_id, str) or not self.attempt_id:
+            raise ValueError("resolution attempt_id must be a non-empty string")
+        if self.decision not in RESOLUTION_DECISIONS:
+            allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
+            raise ValueError(f"resolution decision must be one of: {allowed}")
+        object.__setattr__(self, "author", bounded_redacted(self.author, 128) or "main")
+        object.__setattr__(self, "evidence", bounded_redacted(self.evidence, MAX_TEXT_CHARS))
+
+    @property
+    def unblocks(self) -> bool:
+        return self.decision in RESOLUTION_UNBLOCKING
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolutionId": self.resolution_id, "graphId": self.graph_id,
+            "taskId": self.task_id, "attemptId": self.attempt_id,
+            "decision": self.decision, "author": self.author,
+            "evidence": self.evidence, "createdAt": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskResolution:
+        return cls(
+            resolution_id=str(raw.get("resolutionId", raw.get("resolution_id", ""))),
+            graph_id=str(raw.get("graphId", raw.get("graph_id", ""))),
+            task_id=str(raw.get("taskId", raw.get("task_id", ""))),
+            attempt_id=str(raw.get("attemptId", raw.get("attempt_id", ""))),
+            decision=str(raw.get("decision", "")),
+            author=str(raw.get("author", "main") or "main"),
+            evidence=str(raw.get("evidence", "") or ""),
+            created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
+        )
+
+
 @dataclass(slots=True)
 class TaskGraph:
     graph_id: str
@@ -769,6 +830,11 @@ class TaskGraph:
     tasks: tuple[TaskNode, ...] = ()
     dependencies: tuple[TaskDependency, ...] = ()
     attempts: tuple[TaskAttempt, ...] = ()
+    # T113: auditable resolutions of external_state=unknown attempts.
+    resolutions: tuple[TaskResolution, ...] = ()
+    # T115/D-003: execute mode of the graph (None = unknown/legacy; False =
+    # created with execute=false and never dispatched; True = may execute).
+    auto_execute: bool | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.graph_id, str) or not self.graph_id.strip() or len(self.graph_id) > MAX_ID_CHARS:
@@ -797,6 +863,13 @@ class TaskGraph:
         self.attempts = tuple(self.attempts)
         if len({item.attempt_id for item in self.attempts}) != len(self.attempts):
             raise ValueError("attempt_id values must be unique within a graph")
+        if not isinstance(self.resolutions, (list, tuple)):
+            raise ValueError("graph resolutions must be a list")
+        if not all(isinstance(item, TaskResolution) for item in self.resolutions):
+            raise ValueError("graph resolutions must be TaskResolution instances")
+        self.resolutions = tuple(self.resolutions)
+        if len({item.resolution_id for item in self.resolutions}) != len(self.resolutions):
+            raise ValueError("resolution_id values must be unique within a graph")
 
     @property
     def task_map(self) -> dict[str, TaskNode]:
@@ -857,6 +930,8 @@ class TaskGraph:
             "tasks": [task.to_dict() for task in self.tasks],
             "dependencies": [dep.to_dict() for dep in self.dependencies],
             "attempts": [attempt.to_dict() for attempt in self.attempts],
+            "resolutions": [item.to_dict() for item in self.resolutions],
+            "autoExecute": self.auto_execute,
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -885,6 +960,7 @@ class TaskGraph:
         tasks = tuple(TaskNode.from_dict(item) for item in _entries("tasks"))
         dependencies = tuple(TaskDependency.from_dict(item) for item in _entries("dependencies"))
         attempts = tuple(TaskAttempt.from_dict(item) for item in _entries("attempts"))
+        resolutions = tuple(TaskResolution.from_dict(item) for item in _entries("resolutions"))
         return cls(
             graph_id=str(raw.get("graphId", raw.get("graph_id", ""))),
             session_id=str(raw.get("sessionId", raw.get("session_id", ""))),
@@ -892,7 +968,8 @@ class TaskGraph:
             revision=raw.get("revision", 0),
             created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
             updated_at=float(raw.get("updatedAt", raw.get("updated_at", 0.0)) or 0.0),
-            tasks=tasks, dependencies=dependencies, attempts=attempts,
+            tasks=tasks, dependencies=dependencies, attempts=attempts, resolutions=resolutions,
+            auto_execute=raw.get("autoExecute", raw.get("auto_execute")),
         )
 
 
@@ -908,6 +985,7 @@ def build_graph(
     title: str = "",
     graph_id: str | None = None,
     dependencies: list[dict[str, Any]] | None = None,
+    auto_execute: bool | None = None,
 ) -> TaskGraph:
     """Build a validated graph from the compact tool/RPC specification."""
     from uuid import uuid4
@@ -970,6 +1048,7 @@ def build_graph(
         updated_at=now,
         tasks=tuple(nodes),
         dependencies=tuple(deps),
+        auto_execute=auto_execute,
     )
     from one.core.task_graph_validator import validate_graph
 
@@ -982,7 +1061,8 @@ __all__ = [
     "ACTIVE_TASK_STATUSES", "ArtifactRef", "DEPENDENCY_CONDITIONS", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
     "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
     "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
-    "TaskResult", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
+    "RESOLUTION_DECISIONS", "RESOLUTION_UNBLOCKING",
+    "TaskResult", "TaskResolution", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
     "attempt_counts_toward_budget", "attempt_counters", "bounded_redacted", "build_graph",
     "classify_retry_disposition", "new_task_node", "validate_task_id",
 ]
