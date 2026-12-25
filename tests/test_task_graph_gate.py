@@ -285,3 +285,132 @@ async def test_t121_graph_limit_is_lower_only_and_config_frozen_for_run(tmp_path
     await run
     assert max(seen) <= 2, seen
     assert executor._run_limit == 2  # noqa: SLF001
+
+
+@pytest.mark.asyncio
+async def test_t106_rate_limit_records_shared_cooldown_and_respects_retry_after(tmp_path: Path) -> None:
+    """T106: a 429-type transient failure cools down only that provider/model."""
+    from one.core.provider_rate_limit import (
+        ProviderRateLimiter,
+        parse_retry_after,
+        provider_rate_limiter,
+        rate_limit_hit,
+    )
+    from tests.test_subagents import _mk_agent
+
+    assert rate_limit_hit("Rate limit exceeded: free-models-per-m...") is True
+    assert rate_limit_hit("HTTP 429 Too Many Requests") is True
+    assert rate_limit_hit("Provider/model unavailable: 404") is False
+    assert parse_retry_after("429 Too Many Requests; Retry-After: 12") == 12.0
+    assert parse_retry_after("rate limit, retry in 500ms") == 0.5
+    assert parse_retry_after("rate limit without delay") is None
+
+    agent = _mk_agent(tmp_path, tools=["finish"])
+    limiter = provider_rate_limiter(agent)
+    assert isinstance(limiter, ProviderRateLimiter)
+    assert provider_rate_limiter(agent) is limiter
+    limiter.note_rate_limit("openai", "gpt-4.1", retry_after=5, now=100.0)
+    assert limiter.cooldown_remaining("openai", "gpt-4.1", now=102.0) == 3.0
+    assert limiter.cooldown_remaining("anthropic", "claude", now=102.0) == 0.0
+
+    # Executor records a cooldown on a rate-limited transient failure and
+    # skips that model's tasks while another provider still runs.
+    store = TaskGraphStore(tmp_path / "rl.tasks")
+    graph = build_graph("s", [
+        {"id": "a", "title": "A", "description": "a", "maxAttempts": 2, "retryBackoffSec": 0},
+        {"id": "b", "title": "B", "description": "b", "maxAttempts": 1, "model": "anthropic/claude-x"},
+    ], graph_id="graph-rl", max_concurrent=2)
+
+    class _RateDispatcher(_LimitedDispatcher):
+        def __init__(self) -> None:
+            super().__init__(1, [], None)
+            self.calls: list[str] = []
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            self.calls.append(task.task_id)
+            if task.task_id == "a":
+                return TaskResult(
+                    ok=False, error_summary="HTTP 429 rate limit exceeded", error_type="SubagentTransientError",
+                    external_state="known", retry_after=0.05,
+                )
+            return TaskResult(ok=True, summary="b done")
+
+    dispatcher = _RateDispatcher()
+    executor = TaskGraphExecutor(agent, store=store, dispatcher=dispatcher)
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    # B on another provider was never blocked by A's cooldown.
+    assert "b" in dispatcher.calls
+    # A retried after the cooldown (maxAttempts=2) and its attempt carries retryAfterSec.
+    stored = store.load_graph("graph-rl")
+    assert stored is not None
+    attempts_a = stored.attempts_for("a")
+    assert len(attempts_a) == 2
+    assert attempts_a[0].retry_after == 0.05
+    assert attempts_a[0].retry_disposition == "retryable"
+    # A permanent provider error must never create a cooldown.
+    provider_rate_limiter(agent).clear()
+    permanent = TaskResult(ok=False, error_summary="model not found 404",
+                           error_type="SubagentProviderUnavailable", external_state="none")
+    graph2 = build_graph("s", [{"id": "p", "title": "P", "description": "p"}], graph_id="graph-perm")
+    sched = GraphScheduler()
+    sched.mark_dispatched(graph2, "p", attempt_id="at-p")
+    sched.apply_result(graph2, "at-p", permanent)
+    assert provider_rate_limiter(agent).cooldown_remaining("openai", "gpt-4.1") == 0.0
+
+
+@pytest.mark.asyncio
+async def test_t111_failed_attempt_side_effects_are_visible_and_not_success(tmp_path: Path) -> None:
+    """T111: failed attempt artifacts/effects are reported, counters unchanged."""
+    from one.core.task_graph import ArtifactRef, TaskAttempt
+    from one.core.task_graph_metrics import graph_diagnostics
+    from one.core.task_graph_scheduler import GraphScheduler
+
+    scheduler = GraphScheduler()
+    graph = build_graph("s", [{"id": "c1", "title": "C1", "description": "c1", "maxAttempts": 2}],
+                        graph_id="graph-t111")
+    scheduler.mark_dispatched(graph, "c1", attempt_id="at-c1", now=100.0)
+    artifact = ArtifactRef(kind="file", ref="out/2x-c1.md", task_id="c1", attempt_id="at-c1",
+                           sha256="a" * 64, size_bytes=10, observed_at=101.0)
+    result = TaskResult(ok=False, error_summary="Provider/model unavailable: 404",
+                        error_type="SubagentProviderUnavailable", external_state="none",
+                        artifacts=(artifact,),
+                        external_effects=({"tool": "write", "status": "started"},))
+    outcome = scheduler.apply_result(graph, "at-c1", result, now=102.0)
+    assert outcome["retryDisposition"] == "permanent"
+    assert outcome["attemptsUsed"] == 1 and outcome["attemptsRemaining"] == 1
+    attempt = graph.attempt("at-c1")
+    assert attempt.status is TaskStatus.FAILED
+    assert [item.ref for item in attempt.artifacts] == ["out/2x-c1.md"]
+    assert attempt.artifacts[0].attempt_id == "at-c1"
+    assert attempt.external_effects == ({"tool": "write", "status": "started"},)
+    metrics = graph_diagnostics(graph)
+    assert metrics["failedAttemptsWithSideEffects"] == ["at-c1"]
+    entry = metrics["attemptsWithSideEffects"][0]
+    assert entry["attemptId"] == "at-c1" and entry["hasSideEffects"] and entry["unclosed"]
+    assert entry["artifactCount"] == 1 and entry["artifacts"][0]["ref"] == "out/2x-c1.md"
+    assert metrics["sideEffectsHint"]
+    assert graph.task("c1").status is TaskStatus.FAILED
+    # Round-trip keeps side effects bound to the attempt.
+    restored = TaskAttempt.from_dict(attempt.to_dict())
+    assert restored.attempt_id == "at-c1"
+    assert [item.ref for item in restored.artifacts] == ["out/2x-c1.md"]
+    assert restored.external_effects == attempt.external_effects
+
+
+def test_t107_runtime_timestamps_are_iso_utc_and_authoritative(tmp_path: Path) -> None:
+    """T107: attempt/artifact timestamps are ISO 8601 UTC from runtime."""
+    import re as _re
+
+    from one.core.task_graph import ArtifactRef, TaskGraph, build_graph
+    from one.core.task_graph_service import _utc_iso
+
+    iso = _re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+    # 2023-11-14T22:13:20Z (UTC), regardless of the local timezone.
+    assert _utc_iso(1700000000.0) == "2023-11-14T22:13:20Z"
+    assert iso.match(_utc_iso(1700000010.5))
+    graph = build_graph("s", [{"id": "a", "title": "A", "description": "a"}])
+    assert iso.match(_utc_iso(graph.created_at))
+    artifact = ArtifactRef(kind="file", ref="out/a.md", observed_at=1700000000.0)
+    assert iso.match(_utc_iso(artifact.observed_at))
+    assert TaskGraph.from_dict(graph.to_dict()).graph_id == graph.graph_id

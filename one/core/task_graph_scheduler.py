@@ -351,6 +351,7 @@ class GraphScheduler:
             "externalState": result.external_state if not result.ok else "none",
             "timedOut": result.timed_out,
             "retryDisposition": disposition,
+            "retryAfterSec": result.retry_after,
             "externalEffects": [dict(item) for item in result.external_effects],
             "report": result.report,
             "reportErrors": list(result.report_errors),
@@ -363,8 +364,11 @@ class GraphScheduler:
             "errorSummary": "" if result.ok else (result.error_summary or node.error_summary),
             "externalState": result.external_state if not result.ok else "none",
             "retryNotBefore": (
-                timestamp + node.retry_backoff_sec
-                if (retry_available and node.retry_backoff_sec)
+                timestamp + max(
+                    float(node.retry_backoff_sec or 0),
+                    float(result.retry_after or 0),
+                )
+                if retry_available and (node.retry_backoff_sec or result.retry_after)
                 else None
             ),
         })

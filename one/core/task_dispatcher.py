@@ -491,6 +491,41 @@ def validate_task_spec(parent: Any, task: Any, *, index: int | None = None) -> N
                     raise ValueError(f"{label} ({task.task_id}): Model is invalid: {task.model}: {exc}") from exc
 
 
+def resolve_model_key(parent: Any, graph: Any, node: Any) -> tuple[str, str]:
+    """T106: (provider, model) a task will use, for shared rate-limit keys.
+
+    Mirrors ``resolve_spawn`` model selection without allocating a child or
+    touching a provider: explicit task model, else preset model, else the
+    parent session's default model.  Unparseable selections fall back to the
+    raw requested string so a cooldown still applies to the same request.
+    """
+    requested = getattr(node, "model", None)
+    preset_id = getattr(node, "preset", None)
+    if preset_id:
+        try:
+            from one.core.presets import apply_preset_overrides, discover_presets
+
+            preset = apply_preset_overrides(
+                discover_presets(getattr(parent.resource_loader, "agent_dir", None))[preset_id],
+                parent.settings_manager,
+            )
+            if not requested and preset.model:
+                requested = preset.model
+        except Exception:
+            pass
+    if not requested:
+        default = getattr(parent, "model", None)
+        return (str(getattr(default, "provider", "unknown") or "unknown"),
+                str(getattr(default, "id", "unknown") or "unknown"))
+    text = str(requested)
+    if "/" not in text:
+        default = getattr(parent, "model", None)
+        provider = str(getattr(default, "provider", "unknown") or "unknown")
+        return provider, text
+    provider, _, model_id = text.partition("/")
+    return provider or "unknown", model_id or "unknown"
+
+
 class SessionGraphAdmission:
     """T121/D-010: session-wide count of active Task DAG children.
 
@@ -857,6 +892,6 @@ def capacity_diagnostics(session: Any) -> dict[str, Any]:
 
 __all__ = [
     "MAX_TASK_PROMPT_CHARS", "SessionGraphAdmission", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
-    "create_child_session", "fanin_context", "resolve_spawn", "session_admission",
+    "create_child_session", "fanin_context", "resolve_model_key", "resolve_spawn", "session_admission",
     "task_spawn_args", "validate_task_spec",
 ]

@@ -75,6 +75,44 @@ class TaskGraphExecutor:
         self._dispatch_paused: str | None = None
         self._dispatch_paused_emitted = False
 
+    # ── T106 provider rate-limit admission ──────────────────────────────
+    def _rate_limit_key(self, graph: TaskGraph, node: Any) -> tuple[str, str]:
+        """Resolve (provider, model) for a task's model selection."""
+        from one.core.task_dispatcher import resolve_model_key
+
+        return resolve_model_key(self.parent, graph, node)
+
+    def _cooldown_until(self, graph: TaskGraph, node: Any, now: float) -> float:
+        from one.core.provider_rate_limit import provider_rate_limiter
+
+        limiter = provider_rate_limiter(self.parent)
+        provider, model = self._rate_limit_key(graph, node)
+        remaining = limiter.cooldown_remaining(provider, model, now=now)
+        return now + remaining if remaining > 0 else 0.0
+
+    def _note_rate_limit(self, graph: TaskGraph, task_id: str, result: TaskResult) -> None:
+        """T106: a transient provider rate-limit records a session-wide cooldown."""
+        if result.ok or result.error_type != "SubagentTransientError":
+            return
+        from one.core.provider_rate_limit import (
+            parse_retry_after,
+            provider_rate_limiter,
+            rate_limit_hit,
+        )
+
+        text = result.error_summary or ""
+        if not rate_limit_hit(text) and result.retry_after is None:
+            return
+        try:
+            node = graph.task(task_id)
+        except KeyError:
+            return
+        provider, model = self._rate_limit_key(graph, node)
+        retry_after = result.retry_after or parse_retry_after(text)
+        provider_rate_limiter(self.parent).note_rate_limit(
+            provider, model, retry_after=retry_after, now=time.time(),
+        )
+
     # ── Persistence / events ────────────────────────────────────────────
     def _save(self, graph: TaskGraph) -> None:
         if self.store is not None:
@@ -129,6 +167,7 @@ class TaskGraphExecutor:
                                  reason=reason, dispatchPaused=reason)
             self._emit_ready_and_blocked(graph)
             return
+        self._note_rate_limit(graph, task_id, result)
         outcome = self.scheduler.apply_result(graph, attempt_id, result)
         if outcome.get("retryEligible") and attempts_by_task is not None and attempts_by_task.get(task_id) == attempt_id:
             # A retry uses a brand-new attempt_id; never reuse the old one.
@@ -281,6 +320,13 @@ class TaskGraphExecutor:
                     active_count=0,
                     budget_exhausted=budget_blocked,
                 ) if not budget_blocked and free > 0 else []
+                # T106: skip tasks whose provider/model is in a rate-limit
+                # cooldown; a different provider is unaffected.
+                now_ts = time.time()
+                if ready:
+                    cooldown_until = {node.task_id: self._cooldown_until(graph, node, now_ts)
+                                      for node in ready}
+                    ready = [node for node in ready if cooldown_until.get(node.task_id, 0.0) <= now_ts]
                 # Never start more tasks than the configured runtime capacity.
                 for node in ready:
                     if node.task_id in active or node.task_id in attempts_by_task:
@@ -335,6 +381,22 @@ class TaskGraphExecutor:
                     ]
                     if backoff_until:
                         sleep_for = max(0.0, min(backoff_until) - time.time())
+                        if timeout is not None:
+                            sleep_for = min(sleep_for, max(0.0, timeout - (time.monotonic() - started_at)))
+                        if sleep_for > 0:
+                            await asyncio.sleep(sleep_for)
+                        continue
+                    # T106: tasks blocked only by a provider rate-limit cooldown
+                    # wait for the earliest deadline instead of deadlocking.
+                    cooldown_until = [
+                        self._cooldown_until(graph, task, time.time())
+                        for task in graph.tasks
+                        if task.status is TaskStatus.PENDING
+                        and states[task.task_id]["derived"] == "ready"
+                    ]
+                    cooldown_until = [moment for moment in cooldown_until if moment > 0]
+                    if cooldown_until:
+                        sleep_for = max(0.0, min(cooldown_until) - time.time())
                         if timeout is not None:
                             sleep_for = min(sleep_for, max(0.0, timeout - (time.monotonic() - started_at)))
                         if sleep_for > 0:

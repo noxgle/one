@@ -494,7 +494,17 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
         digest = {key: latest[key] for key in (
             "number", "status", "errorType", "retryDisposition",
             "modelSource", "effectiveModel", "requestedModel",
+            "retryAfterSec", "externalState",
         ) if latest.get(key) not in (None, "")}
+        artifacts = latest.get("artifacts")
+        effects = latest.get("externalEffects")
+        if isinstance(artifacts, list) and artifacts:
+            digest["artifactCount"] = len(artifacts)
+        if isinstance(effects, list) and effects:
+            digest["effectCount"] = len(effects)
+        if (artifacts or effects) and latest.get("status") != "completed":
+            digest["sideEffects"] = True
+            digest["unclosed"] = True
         for key in ("requestedModel", "effectiveModel"):
             if isinstance(digest.get(key), str) and len(digest[key]) > 120:
                 digest[key] = digest[key][:119] + "…"
@@ -1142,7 +1152,14 @@ class AgentSession:
             prompt += (
                 "\n\n# Subagent Mediation\n"
                 "You are a subagent: ask_user is unavailable. For missing context or a task decision call "
-                "request_parent_input (not tool approval; gated calls still use the approval gate)."
+                "request_parent_input (not tool approval; gated calls still use the approval gate).\n"
+                "T105: finish (or request_parent_input when blocked) is the required end of a task attempt; "
+                "a written file is not a substitute for finish. Call finish with goal_success and, when a "
+                "structured result is expected, a report. Artifacts left by an attempt are recorded by the "
+                "runtime even when the attempt is incomplete and never count as a confirmed success.\n"
+                "T107: write timestamps in reports and generated files as ISO 8601 UTC (for example "
+                "2026-12-24T13:53:31Z). Authoritative attempt times come from the runtime "
+                "(startedAtUtc / endedAtUtc), not from model-authored text."
             )
         else:
             prompt += (
@@ -4802,6 +4819,24 @@ class AgentSession:
                 # T116: runtime evidence of effecting tools started by the child.
                 "externalEffects": getattr(sub, "_external_effects", []),
             }
+            # T106: a transient provider failure that looks like a rate limit
+            # records a session-wide cooldown so parallel tasks do not retry
+            # into the same wall; Retry-After / "retry after Ns" is honoured.
+            if error_type == "SubagentTransientError" and error_text:
+                from one.core.provider_rate_limit import (
+                    parse_retry_after,
+                    provider_rate_limiter,
+                    rate_limit_hit,
+                )
+
+                if rate_limit_hit(error_text):
+                    retry_after = parse_retry_after(error_text)
+                    key = self.model_key_for_rate_limit(sub)
+                    provider_rate_limiter(self).note_rate_limit(
+                        *key, retry_after=retry_after, now=time.time(),
+                    )
+                    if retry_after is not None:
+                        payload_out["retryAfterSec"] = retry_after
             if isinstance(result.get("report"), dict):
                 payload_out["report"] = result["report"]
             return payload_out
@@ -9272,6 +9307,13 @@ class AgentSession:
             if text.strip():
                 return text.strip()
         return None
+
+    def model_key_for_rate_limit(self, child: Any = None) -> tuple[str, str]:
+        """T106: (provider, model) identity used for shared rate-limit cooldowns."""
+        model = getattr(child, "model", None) or getattr(self, "model", None)
+        provider = str(getattr(model, "provider", "") or "unknown")
+        model_id = str(getattr(model, "id", "") or "unknown")
+        return provider, model_id
 
     EFFECTING_TOOLS = frozenset({"write", "edit", "apply_patch", "bash"})
 

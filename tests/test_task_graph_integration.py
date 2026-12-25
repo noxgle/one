@@ -1553,3 +1553,68 @@ async def test_t119_children_execute_in_graph_worktree(tmp_path: Path) -> None:
     # Artifact is inside the graph worktree, never in the caller's main tree.
     assert (Path(stored.worktree_path) / "out" / "a.txt").read_text(encoding="utf-8") == "hello"
     assert not (repo / "out" / "a.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_t105_artifact_without_finish_is_partial_not_confirmed_success(tmp_path: Path) -> None:
+    """T105: a file written without finish() stays an incomplete attempt (not success)."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_metrics import graph_diagnostics
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "write", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    # The child writes a file but never calls finish -> IncompleteExecution.
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "write", "args": {"path": "out/06-audit.md", "content": "partial audit"}}),
+        "I am done now.",
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "maxConcurrent": 1,
+        "tasks": [{"id": "audit", "title": "Audit", "description": "write out/06-audit.md",
+                   "tools": ["write"], "maxAttempts": 2}],
+    })
+    assert created["graphId"], created
+    graph_id = created["graphId"]
+    prior = 0
+    for _ in range(200):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and len(stored.attempts_for("audit")) > prior:
+            # Wait for the second attempt to finish as well (maxAttempts=2).
+            if stored.task("audit").status in (
+                TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED
+            ):
+                break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    attempts = stored.attempts_for("audit")
+    assert attempts, "attempt history must exist"
+    # Artifact exists on disk and is recorded in the attempt manifest.
+    artifact_file = tmp_path / "out" / "06-audit.md"
+    assert artifact_file.exists()
+    first = attempts[0]
+    assert any(item.ref.endswith("out/06-audit.md") for item in first.artifacts)
+    assert first.artifacts[0].attempt_id == first.attempt_id
+    # The task did not become a confirmed success because finish() never ran.
+    assert stored.task("audit").status is not TaskStatus.COMPLETED
+    assert first.status is not TaskStatus.COMPLETED
+    # T116: a started write is unknown external state (never auto-retried).
+    assert first.external_state == "unknown"
+    assert first.retry_disposition == "unknown_external_state"
+    assert first.external_effects
+    # Diagnostics report the partial artifacts and never hide them.
+    metrics = graph_diagnostics(stored)
+    partial_ids = {item["attemptId"] for item in metrics["attemptsWithSideEffects"]}
+    assert first.attempt_id in partial_ids
+    assert metrics["partialArtifactCount"] >= 1
+    # Status text marks the incomplete attempt with side effects.
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
+    text = status["content"][0]["text"]
+    assert "sideEffects" in text or "sideEffects" in json.dumps(status["page"])

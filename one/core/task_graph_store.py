@@ -31,7 +31,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 11
+TASK_GRAPH_SCHEMA_VERSION = 12
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -135,6 +135,9 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    12: (
+        """ALTER TABLE attempts ADD COLUMN retry_after REAL""",
+    ),
     11: (
         """ALTER TABLE graph_runs ADD COLUMN base_commit TEXT""",
         """ALTER TABLE graph_runs ADD COLUMN worktree_path TEXT""",
@@ -390,8 +393,8 @@ class TaskGraphStore:
                     run_node_id, session_id, summary, error_summary, error_type,
                     external_state, timed_out, report_json, report_errors_json,
                     report_verified, retry_disposition, external_effects_json,
-                    requested_model, effective_model, model_source
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    requested_model, effective_model, model_source, retry_after
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
@@ -407,6 +410,7 @@ class TaskGraphStore:
                     _json.dumps([dict(item) for item in attempt.external_effects], ensure_ascii=False)
                     if attempt.external_effects else None,
                     attempt.requested_model, attempt.effective_model, attempt.model_source,
+                    attempt.retry_after,
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
@@ -611,6 +615,8 @@ class TaskGraphStore:
                 model_source=(item["model_source"]
                               if "model_source" in item.keys() and item["model_source"]
                               else "session_default"),
+                retry_after=(item["retry_after"]
+                             if "retry_after" in item.keys() else None),
             ))
         resolution_rows = conn.execute(
             "SELECT * FROM task_resolutions WHERE graph_id = ? ORDER BY created_at, resolution_id",

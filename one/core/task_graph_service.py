@@ -124,6 +124,11 @@ def graph_page(
         row = attempt.to_dict()
         row["startedAtUtc"] = _utc_iso(attempt.started_at)
         row["endedAtUtc"] = _utc_iso(attempt.ended_at)
+        # T107: artifact observation time is exposed as ISO 8601 UTC alongside
+        # the runtime attempt timestamps (the authoritative time source).
+        for artifact in row.get("artifacts") or []:
+            if isinstance(artifact, dict):
+                artifact["observedAtUtc"] = _utc_iso(artifact.get("observedAt"))
         attempts_by_task.setdefault(attempt.task_id, []).append(row)
     tasks = graph.tasks[offset:offset + limit]
     task_rows: list[dict[str, Any]] = []

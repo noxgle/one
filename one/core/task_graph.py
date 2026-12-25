@@ -522,6 +522,8 @@ class TaskAttempt:
     report_verified: bool | None = None
     retry_disposition: str | None = None
     external_effects: tuple[dict[str, Any], ...] = ()
+    # T106: provider-requested delay (seconds) before the next attempt.
+    retry_after: float | None = None
     # T120/D-009 model provenance (derived, never mandatory)
     requested_model: str | None = None
     effective_model: str | None = None
@@ -578,6 +580,10 @@ class TaskAttempt:
             self.report_errors = tuple(errors)[:MAX_REPORT_ERRORS]
         if self.report_verified not in (None, True, False):
             raise ValueError("attempt report_verified must be a bool or None")
+        if self.retry_after is not None:
+            if isinstance(self.retry_after, bool) or not isinstance(self.retry_after, (int, float)) or self.retry_after < 0:
+                raise ValueError("attempt retry_after must be a non-negative number or None")
+            self.retry_after = float(self.retry_after)
         if self.retry_disposition is not None and self.retry_disposition not in RETRY_DISPOSITIONS:
             raise ValueError("attempt retry_disposition must be one of: "
                              + ", ".join(sorted(RETRY_DISPOSITIONS)))
@@ -603,6 +609,7 @@ class TaskAttempt:
             "externalState": self.external_state, "timedOut": self.timed_out,
             "retryDisposition": self.retry_disposition,
             "externalEffects": [dict(item) for item in self.external_effects],
+            "retryAfterSec": self.retry_after,
             "requestedModel": self.requested_model,
             "effectiveModel": self.effective_model,
             "modelSource": self.model_source,
@@ -642,6 +649,7 @@ class TaskAttempt:
             external_effects=tuple(
                 item for item in (raw.get("externalEffects") or []) if isinstance(item, dict)
             ),
+            retry_after=raw.get("retryAfterSec", raw.get("retry_after")),
             requested_model=raw.get("requestedModel", raw.get("requested_model")),
             effective_model=raw.get("effectiveModel", raw.get("effective_model")),
             model_source=str(raw.get("modelSource", raw.get("model_source", "session_default"))
@@ -668,6 +676,8 @@ class TaskResult:
     report_verified: bool | None = None
     # T116: runtime record of external-side-effect tool calls in this attempt.
     external_effects: tuple[dict[str, Any], ...] = ()
+    # T106: provider-requested delay (seconds) before the next attempt.
+    retry_after: float | None = None
 
     @property
     def report_status(self) -> str:
@@ -686,6 +696,11 @@ class TaskResult:
             for item in (self.external_effects or ()) if isinstance(item, dict)
         )[:64]
         object.__setattr__(self, "external_effects", effects)
+        if self.retry_after is not None:
+            if (isinstance(self.retry_after, bool) or not isinstance(self.retry_after, (int, float))
+                    or self.retry_after < 0):
+                raise ValueError("TaskResult.retry_after must be a non-negative number or None")
+            object.__setattr__(self, "retry_after", float(self.retry_after))
         if self.report is not None:
             if not isinstance(self.report, dict):
                 raise ValueError("TaskResult.report must be a dict or None")
@@ -721,6 +736,7 @@ class TaskResult:
             "sessionId": self.session_id, "runNodeId": self.run_node_id,
             "externalState": self.external_state, "timedOut": self.timed_out,
             "cancelled": self.cancelled,
+            "retryAfterSec": self.retry_after,
             "reportStatus": self.report_status,
             "reportErrors": list(self.report_errors),
             "externalEffects": [dict(item) for item in self.external_effects],
@@ -765,6 +781,11 @@ class TaskResult:
                 external = "unknown"
         timed_out = bool(payload.get("timedOut")) or error_type in {"SubagentIdleTimeout", "SubagentMaxDuration", "SubagentTimeout"}
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
+        raw_retry_after = payload.get("retryAfterSec")
+        retry_after: float | None = None
+        if (isinstance(raw_retry_after, (int, float)) and not isinstance(raw_retry_after, bool)
+                and raw_retry_after > 0):
+            retry_after = float(raw_retry_after)
         raw_effects = payload.get("externalEffects")
         effects = tuple(item for item in raw_effects if isinstance(item, dict)) \
             if isinstance(raw_effects, list) else ()
@@ -806,6 +827,7 @@ class TaskResult:
             report_verified=payload.get("reportVerified")
             if payload.get("reportVerified") in (None, True, False) else None,
             external_effects=effects,
+            retry_after=retry_after,
         )
 
 
