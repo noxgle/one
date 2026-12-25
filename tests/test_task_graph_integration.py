@@ -1360,3 +1360,43 @@ async def test_t102_no_node_starts_before_predecessors_finish(tmp_path: Path) ->
     assert index["bench"] > index["tests"]
     assert index["report"] > max(index["tests"], index["bench"], index["audit"])
     assert len(started) == 7
+
+
+@pytest.mark.asyncio
+async def test_t108_task_timeout_sec_is_a_hard_deadline(tmp_path: Path) -> None:
+    """T108: a task's timeoutSec bounds the whole attempt even with steady activity."""
+    import time as _time
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _StreamingSubagentProvider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"], settings_override={
+        "tools": {"maxSteps": 4, "timeoutSec": 5},
+        "subagents": {"idleTimeoutSec": 30, "maxDurationSec": 0},
+    })
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    # Steady streaming activity would never idle-timeout; only the hard
+    # per-task timeoutSec can stop it.
+    agent.providers = {"openai": _StreamingSubagentProvider(chunks=400, delay=0.05)}
+    graph = create_task_graph(agent, [
+        {"id": "stream", "title": "Stream", "description": "stream", "timeoutSec": 1, "maxAttempts": 2},
+    ])
+    started = _time.monotonic()
+    await TaskGraphExecutor(agent, store=manager.task_graph_store()).run_graph(graph)
+    elapsed = _time.monotonic() - started
+    assert elapsed < 15, f"attempt outlived timeoutSec: {elapsed:.1f}s"
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("stream")
+    assert attempt is not None
+    assert attempt.timed_out is True
+    assert attempt.error_type in {"SubagentMaxDuration", "SubagentTimeout", "SubagentIdleTimeout"}
+    assert attempt.status is TaskStatus.INTERRUPTED
+    assert attempt.retry_disposition == "unknown_external_state"
+    # Timeout has unknown external state: no automatic retry (documented rule).
+    assert len(stored.attempts_for("stream")) == 1
+    assert stored.task("stream").status is TaskStatus.INTERRUPTED

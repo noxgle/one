@@ -3643,10 +3643,21 @@ class AgentSession:
         return request.public_dict() if request is not None else None
 
     def _persist_parent_input(self, request: ParentInputRequest) -> None:
+        record = request.to_record()
         try:
-            self.session_manager.append_parent_input(request.to_record())
+            self.session_manager.append_parent_input(record)
         except Exception:
             pass
+        # T109: a DAG node waiting for parent input also keeps a durable row in
+        # the graph sidecar, bound to graphId/taskId/attemptId, so the pending
+        # question is auditable and discoverable after a restart.
+        if getattr(request, "graph_id", None):
+            try:
+                store = self.session_manager.task_graph_store()
+                if store is not None:
+                    store.save_parent_input(record)
+            except Exception:
+                pass
 
     def _emit_parent_input_event(self, event_type: str, request: ParentInputRequest, **extra: Any) -> None:
         payload = {"type": event_type, **request.event_fields(), **extra}
@@ -3682,7 +3693,7 @@ class AgentSession:
             resolution = "blocked"
         elif cancelled:
             resolution = "cancelled"
-        elif resolution not in {"answered", "recommended", "blocked"}:
+        elif resolution not in {"answered", "recommended", "blocked", "timeout"}:
             resolution = "answered"
         request.status = "cancelled" if cancelled else "resolved"
         request.cancelled = bool(cancelled)
@@ -3822,10 +3833,34 @@ class AgentSession:
         if created and request.request_id not in root._parent_input_mediated:
             root._parent_input_mediated.add(request.request_id)
             root._start_parent_input_mediation(request, source=self)
+        timeout_sec = 0
+        getter = getattr(self.settings_manager, "get_parent_input_timeout_sec", None)
+        if callable(getter):
+            try:
+                timeout_sec = max(0, int(getter()))
+            except (TypeError, ValueError):
+                timeout_sec = 0
         try:
             if self._abort_requested:
                 raise _AbortSignal()
-            await waiter.wait()
+            if timeout_sec:
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=timeout_sec)
+                except TimeoutError:
+                    # T109: a bounded wait: the attempt is not left pending
+                    # forever with ended_at=NULL.  The request is resolved as a
+                    # timeout and the child gets an explicit error result.
+                    if request.status == "pending":
+                        root.answer_parent_input(
+                            request.request_id, f"no answer within {timeout_sec}s",
+                            resolution="timeout", source="runtime", reason="timeout",
+                        )
+                    return {"ok": False, "requestId": request.request_id, "timedOut": True,
+                            "error": f"Parent input timed out after {timeout_sec}s",
+                            "errorType": "ParentInputTimeout",
+                            "output": f"Parent input timed out after {timeout_sec}s"}
+            else:
+                await waiter.wait()
             if self._abort_requested:
                 raise _AbortSignal()
         except (asyncio.CancelledError, _AbortSignal):
@@ -4334,6 +4369,15 @@ class AgentSession:
         # lifetime, including after a later resume of the child session.
         header["affinityId"] = self.codex_affinity_id
         manager._rewrite()  # noqa: SLF001
+        max_duration_sec = self.settings_manager.get_subagents_max_duration_sec()
+        # T108: for a DAG task attempt an explicit task ``timeoutSec`` is a hard
+        # deadline for the whole attempt, not only an idle timeout.  Without
+        # this an attempt with steady activity (streaming, tool calls) could
+        # outlive its ``timeoutSec`` indefinitely (live test: 835.5 s at 600 s).
+        if is_task_attempt and timeout_sec and timeout_sec > 0:
+            max_duration_sec = (
+                min(max_duration_sec, float(timeout_sec)) if max_duration_sec else float(timeout_sec)
+            )
         watchdog = ActivityWatchdog(
             _coerce_subagent_idle_timeout(
                 # ``None`` means "no override" and ``0`` is not a per-call
@@ -4342,7 +4386,7 @@ class AgentSession:
                 None if timeout_sec is None or timeout_sec == 0 else timeout_sec,
                 self.settings_manager.get_subagents_idle_timeout_sec(),
             ),
-            self.settings_manager.get_subagents_max_duration_sec(),
+            max_duration_sec,
         )
 
         def _child_activity(kind: str) -> None:

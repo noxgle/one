@@ -30,7 +30,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 4
+TASK_GRAPH_SCHEMA_VERSION = 5
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -130,6 +130,26 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # Fala 2 (T094): runtime retry disposition on each attempt.
     4: (
         """ALTER TABLE attempts ADD COLUMN retry_disposition TEXT""",
+    ),
+    # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
+    # so a DAG node waiting for the parent has a discoverable, auditable record
+    # even when the process restarts.
+    5: (
+        """CREATE TABLE IF NOT EXISTS parent_input_requests (
+            graph_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            attempt_id TEXT,
+            question TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            recommendation TEXT NOT NULL,
+            status TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            resolution TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            resolved_at REAL,
+            PRIMARY KEY (graph_id, request_id)
+        )""",
     ),
 }
 
@@ -367,6 +387,71 @@ class TaskGraphStore:
         except GraphValidationError as exc:
             raise TaskGraphStoreError(f"Corrupt task graph sidecar row: {exc}") from exc
         return graph
+
+    # ── T109: durable parent-input requests ─────────────────────────────
+    def save_parent_input(self, record: dict[str, Any]) -> None:
+        """Persist one parent-input request bound to its graph/task/attempt.
+
+        Never raises on a missing graph id; the caller decides whether the
+        request is also stored in the session JSONL (the authoritative broker).
+        """
+        graph_id = str(record.get("graphId") or "")
+        request_id = str(record.get("requestId") or "")
+        if not graph_id or not request_id:
+            return
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """INSERT INTO parent_input_requests(
+                        graph_id, request_id, task_id, attempt_id, question, reason,
+                        recommendation, status, answer, resolution, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(graph_id, request_id) DO UPDATE SET
+                        task_id=excluded.task_id, attempt_id=excluded.attempt_id,
+                        question=excluded.question, reason=excluded.reason,
+                        recommendation=excluded.recommendation, status=excluded.status,
+                        answer=excluded.answer, resolution=excluded.resolution,
+                        resolved_at=excluded.resolved_at""",
+                    (
+                        graph_id, request_id, str(record.get("taskId") or ""),
+                        record.get("attemptId"), str(record.get("question") or ""),
+                        str(record.get("reason") or ""), str(record.get("recommendation") or ""),
+                        str(record.get("status") or "pending"), str(record.get("answer") or ""),
+                        str(record.get("resolution") or ""), float(record.get("createdAt") or 0.0),
+                        float(record["resolvedAt"]) if record.get("resolvedAt") is not None else None,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def list_parent_inputs(self, graph_id: str) -> list[dict[str, Any]]:
+        """Return parent-input requests recorded for one graph (ordered)."""
+        conn = self._connect(write=False)
+        try:
+            rows = conn.execute(
+                """SELECT * FROM parent_input_requests WHERE graph_id = ?
+                   ORDER BY created_at, request_id""",
+                (graph_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "graphId": row["graph_id"], "requestId": row["request_id"],
+                "taskId": row["task_id"], "attemptId": row["attempt_id"],
+                "question": row["question"], "reason": row["reason"],
+                "recommendation": row["recommendation"], "status": row["status"],
+                "answer": row["answer"], "resolution": row["resolution"],
+                "createdAt": row["created_at"], "resolvedAt": row["resolved_at"],
+            }
+            for row in rows
+        ]
 
     def list_graphs(self) -> list[dict[str, Any]]:
         conn = self._connect(write=False)

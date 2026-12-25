@@ -118,6 +118,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "maxDurationSec": 0,
     },
     "askUser": {"timeoutSec": 0},
+    "parentInput": {"timeoutSec": 1800},
     "providers": {"timeoutSec": 300},
     "packages": [],
     "budget": {"maxTokens": 0, "maxTimeSec": 0},
@@ -965,6 +966,13 @@ class SettingsManager:
                 self._save_project()
             else:
                 self._save_global()
+
+    def get_parent_input_timeout_sec(self) -> int:
+        """T109: max seconds a DAG node may wait for parent input (0 = no limit)."""
+        try:
+            return max(0, int((self.merged().get("parentInput") or {}).get("timeoutSec", 1800) or 0))
+        except (TypeError, ValueError):
+            return 1800
 
     def get_ask_user_timeout_sec(self) -> int:
         try:

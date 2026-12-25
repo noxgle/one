@@ -75,6 +75,16 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
     have identical meaning for both paths.
     """
     SubagentPolicy.from_session(parent).require()
+    if timeout_sec is None and args.get("timeout") is not None:
+        # T108: task_spawn_args() carries node.timeoutSec as args["timeout"].
+        # Without this the per-task timeout was silently dropped and an attempt
+        # could outlive its timeoutSec indefinitely.
+        raw_timeout = args.get("timeout")
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise RuntimeError("'timeout' must be a non-negative integer number of seconds")
+        if raw_timeout < 0 or raw_timeout > 86400:
+            raise RuntimeError("'timeout' must be between 0 and 86400 seconds")
+        timeout_sec = int(raw_timeout)
     task = str(args.get("task") or "").strip()
     tasks = args.get("tasks")
     if tasks is not None:
