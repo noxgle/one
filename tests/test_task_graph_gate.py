@@ -414,3 +414,42 @@ def test_t107_runtime_timestamps_are_iso_utc_and_authoritative(tmp_path: Path) -
     artifact = ArtifactRef(kind="file", ref="out/a.md", observed_at=1700000000.0)
     assert iso.match(_utc_iso(artifact.observed_at))
     assert TaskGraph.from_dict(graph.to_dict()).graph_id == graph.graph_id
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_timeout_without_effects_retries_and_with_effects_never(tmp_path: Path) -> None:
+    """Quickcheck fix: a timeout with no started effect is retryable up to
+    maxAttempts; a timeout after an effecting tool stays unknown and is not retried."""
+    from one.core.task_graph import TaskResult
+    from one.core.task_graph_scheduler import GraphScheduler
+
+    scheduler = GraphScheduler()
+    graph = build_graph("s", [
+        {"id": "clean", "title": "C", "description": "c", "maxAttempts": 2, "timeoutSec": 300},
+    ], graph_id="graph-timeout-clean")
+    scheduler.mark_dispatched(graph, "clean", attempt_id="at-c1", now=100.0)
+    clean = TaskResult(ok=False, error_summary="Subagent maximum duration exceeded",
+                       error_type="SubagentMaxDuration", timed_out=True, external_state="known")
+    first = scheduler.apply_result(graph, "at-c1", clean, now=200.0)
+    assert first["retryDisposition"] == "retryable"
+    assert first["retryEligible"] is True
+    assert graph.task("clean").status is TaskStatus.PENDING
+    scheduler.mark_dispatched(graph, "clean", attempt_id="at-c2", now=201.0)
+    second = scheduler.apply_result(graph, "at-c2", clean, now=300.0)
+    # maxAttempts exhausted -> stays interrupted, no third attempt.
+    assert second["retryEligible"] is False
+    assert second["attemptsUsed"] == 2
+    assert graph.task("clean").status is TaskStatus.INTERRUPTED
+
+    dirty_graph = build_graph("s", [
+        {"id": "dirty", "title": "D", "description": "d", "maxAttempts": 2, "timeoutSec": 300},
+    ], graph_id="graph-timeout-dirty")
+    scheduler.mark_dispatched(dirty_graph, "dirty", attempt_id="at-d1", now=100.0)
+    dirty = TaskResult(ok=False, error_summary="Subagent maximum duration exceeded",
+                       error_type="SubagentMaxDuration", timed_out=True, external_state="unknown",
+                       external_effects=({"tool": "write", "status": "started"},))
+    outcome = scheduler.apply_result(dirty_graph, "at-d1", dirty, now=200.0)
+    assert outcome["retryDisposition"] == "unknown_external_state"
+    assert outcome["retryEligible"] is False
+    assert len(dirty_graph.attempts_for("dirty")) == 1
+    assert dirty_graph.task("dirty").status is TaskStatus.INTERRUPTED

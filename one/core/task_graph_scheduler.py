@@ -318,7 +318,12 @@ class GraphScheduler:
             error_type=result.error_type,
             external_state=result.external_state,
         )
-        retry_available = False
+        retry_available = (
+            not result.ok
+            and not result.cancelled
+            and disposition == "retryable"
+            and attempt.number < node.max_attempts
+        )
         if result.cancelled:
             attempt_status = TaskStatus.CANCELLED
             task_status = TaskStatus.CANCELLED
@@ -326,13 +331,12 @@ class GraphScheduler:
             attempt_status = TaskStatus.COMPLETED
             task_status = TaskStatus.COMPLETED
         elif result.timed_out:
+            # T116/D-004: a timeout with no started external effect is
+            # retryable up to maxAttempts; with started effects (or missing
+            # evidence) it stays interrupted/unknown and never auto-retries.
             attempt_status = TaskStatus.INTERRUPTED
-            task_status = TaskStatus.INTERRUPTED
+            task_status = TaskStatus.PENDING if retry_available else TaskStatus.INTERRUPTED
         else:
-            retry_available = (
-                disposition == "retryable"
-                and attempt.number < node.max_attempts
-            )
             attempt_status = TaskStatus.FAILED
             task_status = TaskStatus.PENDING if retry_available else TaskStatus.FAILED
         finalized = TaskAttempt.from_dict({

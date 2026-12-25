@@ -532,6 +532,28 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
         "statusCounts": page.get("statusCounts") or {},
         "tasks": [],
     }
+    # The model needs the effective concurrency and the key diagnostics in the
+    # visible text; they are bounded to a small fixed subset so the T104 size
+    # cap still holds (dropped below if the document would not fit).
+    capacity = page.get("capacity")
+    if isinstance(capacity, dict):
+        document["capacity"] = {
+            key: capacity[key] for key in (
+                "effectiveMaxConcurrent", "graphMaxConcurrent",
+                "effectiveGraphMaxConcurrent", "activeChildren",
+                "runMaxActiveSubagents", "reloadContract",
+            ) if key in capacity
+        }
+    metrics = page.get("metrics")
+    if isinstance(metrics, dict):
+        document["metrics"] = {
+            key: metrics[key] for key in (
+                "outcome", "attemptCount", "retryCount", "readyCount",
+                "blockedByFailure", "blockedByCondition", "unknownExternalState",
+                "retryDispositionCounts", "attemptsWithSideEffects",
+                "sideEffectsHint",
+            ) if key in metrics
+        }
     states = page.get("states")
     if isinstance(states, dict):
         document["states"] = {
@@ -565,6 +587,14 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     if fits():
         return dump()
     document.pop("dependencies", None)
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    document.pop("metrics", None)
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    document.pop("capacity", None)
     document["textTruncated"] = True
     if fits():
         return dump()
@@ -4049,6 +4079,15 @@ class AgentSession:
         if not SubagentPolicy.from_session(self).is_enabled():
             return {"ok": False, "error": "Subagents are disabled; task graph execution is unavailable",
                     "errorType": "TaskGraphUnavailable"}
+        unsupported = sorted(set(args) - {
+            "tasks", "title", "execute", "dependencies", "maxConcurrent", "worktree",
+        })
+        if unsupported:
+            return {"ok": False,
+                    "error": "Unsupported arguments for task_graph_create: "
+                             + ", ".join(unsupported)
+                             + " (allowed: tasks, title, execute, dependencies, maxConcurrent, worktree)",
+                    "errorType": "InvalidTaskGraph"}
         tasks = args.get("tasks")
         if not isinstance(tasks, list) or not tasks:
             return {"ok": False, "error": "'tasks' must be a non-empty list of task objects",
@@ -4197,7 +4236,10 @@ class AgentSession:
                 f"{page.get('graphId')!r} offset={next_offset} (and the same or larger limit)."
             )
         page.setdefault("pageInstruction", instruction)
-        text = _bounded_graph_status_text(page)
+        text_page = dict(page)
+        text_page.setdefault("capacity", summary.get("capacity"))
+        text_page.setdefault("metrics", summary.get("metrics"))
+        text = _bounded_graph_status_text(text_page)
         return {"ok": True, "available": True, "summary": summary, "page": page,
                 "truncated": has_more, "hasMore": has_more, "nextOffset": next_offset,
                 "pageInstruction": instruction,
@@ -4207,6 +4249,17 @@ class AgentSession:
         if not self._task_graph_caller_is_main_agent():
             return {"ok": False, "error": "Only the Main Agent may replan a task graph",
                     "errorType": "TaskGraphPermissionDenied"}
+        unsupported = sorted(set(args) - {
+            "graphId", "execute", "addTasks", "updateTasks", "removeTasks", "dependencies",
+            "maxConcurrent",
+        })
+        if unsupported:
+            return {"ok": False,
+                    "error": "Unsupported arguments for task_graph_replan: "
+                             + ", ".join(unsupported)
+                             + " (allowed: graphId, execute, addTasks, updateTasks, removeTasks, "
+                               "dependencies, maxConcurrent)",
+                    "errorType": "InvalidTaskGraphReplan"}
         graph_id = args.get("graphId")
         if not isinstance(graph_id, str) or not graph_id:
             return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
@@ -4737,6 +4790,10 @@ class AgentSession:
                     "timedOut": True,
                     "elapsedSec": elapsed,
                     "externalState": "unknown",
+                    # T116: runtime evidence decides whether the timed-out
+                    # attempt left external effects (unknown) or none (known).
+                    "externalEffects": getattr(sub, "_external_effects", []),
+                    "artifacts": sub._observed_artifacts(),  # noqa: SLF001
                     "lastEvent": last_event,
                     "lastTool": last_tool_name,
                     "lastAssistantText": redacted_assistant[:4096],

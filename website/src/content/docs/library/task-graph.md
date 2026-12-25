@@ -329,6 +329,19 @@ by one shared helper (`dependency_edges`) into one `TaskDependency` per id for
 create, replan, RPC and TUI consumers; a malformed value produces an explicit
 message instead of an ID-validation error caused by casting a list to a string.
 
+One edge per `(taskId, dependsOn)` pair: a duplicate pair inside one
+`dependencies` request is rejected (`duplicate dependency edge: b -> a`) in
+create and replan alike; previously replan silently kept the last condition.
+Unknown top-level arguments to `task_graph_create` / `task_graph_replan` are
+rejected with the allowed field list instead of being ignored (a no-op replan
+no longer bumps the revision). Removing a task that already has attempt history
+is refused with an explicit reason. The bounded `task_graph_status` text also
+carries a small `capacity` subset (`effectiveMaxConcurrent`, per-graph limit,
+active children, reload contract) and the key `metrics` counters, dropped only
+when the size cap requires it. A timeout attempt with no started external
+effect is `retryable` up to `maxAttempts`; the timeout payload now includes the
+runtime `externalEffects` and artifacts evidence.
+
 RPC commands added in ONE:
 
 | Command | Purpose |

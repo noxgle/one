@@ -563,6 +563,13 @@ def apply_replan(
         old = graph.task(task_id)
         if old.status in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT, TaskStatus.COMPLETED):
             raise GraphValidationError(f"cannot remove active or completed task {task_id}")
+        if any(attempt.task_id == task_id for attempt in graph.attempts):
+            # Attempt history is immutable, so a task that already ran cannot be
+            # removed from the graph (a validator error would only say "attempt
+            # references unknown task").
+            raise GraphValidationError(
+                f"cannot remove task {task_id}: it has attempt history; keep it and add a new task"
+            )
         tasks.pop(task_id)
     mapping = {"title": "title", "description": "description", "priority": "priority",
                "maxAttempts": "maxAttempts", "max_attempts": "maxAttempts",
@@ -642,6 +649,7 @@ def apply_replan(
         deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items()
                         if edge[0] != task_id and edge[1] != task_id}
     # Existing dependency edges on removed/updated nodes are validated below.
+    seen_in_request: set[tuple[str, str]] = set()
     for index, raw in enumerate(dependencies or []):
         try:
             edges = dependency_edges(raw, index=index)
@@ -652,7 +660,16 @@ def apply_replan(
                 raise GraphValidationError(
                     f"unknown dependency reference: {dep.task_id} -> {dep.depends_on}"
                 )
-            deps_by_edge[(dep.task_id, dep.depends_on)] = dep
+            edge = (dep.task_id, dep.depends_on)
+            if edge in seen_in_request:
+                # One edge per (task, dependency) pair, exactly like create and
+                # validate_graph; silently keeping the last condition hid the
+                # duplicate.
+                raise GraphValidationError(
+                    f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}"
+                )
+            seen_in_request.add(edge)
+            deps_by_edge[edge] = dep
     for edge in list(deps_by_edge):
         if edge[0] not in tasks or edge[1] not in tasks:
             raise GraphValidationError(f"unknown dependency reference: {edge[0]} -> {edge[1]}")

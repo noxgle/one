@@ -1395,10 +1395,11 @@ async def test_t108_task_timeout_sec_is_a_hard_deadline(tmp_path: Path) -> None:
     assert attempt is not None
     assert attempt.timed_out is True
     assert attempt.error_type in {"SubagentMaxDuration", "SubagentTimeout", "SubagentIdleTimeout"}
-    assert attempt.status is TaskStatus.INTERRUPTED
-    assert attempt.retry_disposition == "unknown_external_state"
-    # Timeout has unknown external state: no automatic retry (documented rule).
-    assert len(stored.attempts_for("stream")) == 1
+    # T116/D-004: no effecting tool started -> external state is known and the
+    # timeout is retryable up to maxAttempts (both attempts timed out here).
+    assert attempt.retry_disposition == "retryable"
+    assert len(stored.attempts_for("stream")) == 2
+    assert all(item.timed_out for item in stored.attempts_for("stream"))
     assert stored.task("stream").status is TaskStatus.INTERRUPTED
 
 
@@ -1535,7 +1536,7 @@ async def test_t119_children_execute_in_graph_worktree(tmp_path: Path) -> None:
         _json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}}),
     ])}
     created = await agent._execute_tool_by_name("task_graph_create", {
-        "execute": True, "worktree": True, "graphId": "graph-cwd",
+        "execute": True, "worktree": True,
         "tasks": [{"id": "a", "title": "A", "description": "write out/a.txt",
                    "tools": ["write", "bash"]}],
     })

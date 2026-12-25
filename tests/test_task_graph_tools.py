@@ -728,3 +728,102 @@ async def test_t122_replan_update_tasks_is_preflighted_and_history_is_protected(
                                          for task in stored.tasks
                                      ]})
     validate_replan(untracked, tracked)
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_unknown_top_level_arguments_rejected_not_silent_noop(tmp_path: Path) -> None:
+    """Quickcheck fix: unsupported top-level args fail before any write/revision."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    gid = created["graphId"]
+    rev = created["revision"]
+
+    bad_create = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "titleIdFormat_override": "x",
+        "tasks": [{"id": "b", "title": "B", "description": "b"}],
+    })
+    assert bad_create["ok"] is False and bad_create["errorType"] == "InvalidTaskGraph"
+    assert "Unsupported arguments for task_graph_create: titleIdFormat_override" in bad_create["error"]
+
+    bad_replan = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "tasks": "[{\"id\": \"x\"}]",
+    })
+    assert bad_replan["ok"] is False and bad_replan["errorType"] == "InvalidTaskGraphReplan"
+    assert "Unsupported arguments for task_graph_replan: tasks" in bad_replan["error"]
+    stored = await agent._execute_tool_by_name("task_graph_status", {"graphId": gid})
+    assert stored["page"]["revision"] == rev
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_duplicate_dependency_and_history_removal_have_clear_errors(tmp_path: Path) -> None:
+    """Quickcheck fixes: duplicate (task, dependency) pairs are rejected and
+    removing a task with attempt history explains the real reason."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskAttempt, TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    gid = created["graphId"]
+    duplicate = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "execute": False,
+        "addTasks": [{"id": "b", "title": "B", "description": "b"}],
+        "dependencies": [
+            {"taskId": "b", "dependsOn": "a", "condition": "success"},
+            {"taskId": "b", "dependsOn": "a", "condition": "failed"},
+        ],
+    })
+    assert duplicate["ok"] is False and duplicate["errorType"] == "InvalidTaskGraphReplan"
+    assert "duplicate dependency edge: b -> a" in duplicate["error"]
+
+    stored = load_task_graph(agent, gid)
+    assert stored is not None
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.INTERRUPTED.value,
+                            "externalState": "known"}) if task.task_id == "a" else task
+        for task in stored.tasks
+    )
+    stored.attempts = (*stored.attempts, TaskAttempt(
+        "at-a1", "a", 1, status=TaskStatus.INTERRUPTED, external_state="known"))
+    agent.session_manager.task_graph_store().save_graph(stored)
+    removed = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "execute": False, "removeTasks": ["a"],
+    })
+    assert removed["ok"] is False and removed["errorType"] == "InvalidTaskGraphReplan"
+    assert "cannot remove task a: it has attempt history" in removed["error"]
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_status_text_carries_capacity_and_diagnostics(tmp_path: Path) -> None:
+    """Quickcheck fix: model-visible status text includes capacity + key metrics."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    page = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"]})
+    doc = _json.loads(page["content"][0]["text"])
+    assert isinstance(doc.get("capacity"), dict)
+    assert "effectiveMaxConcurrent" in doc["capacity"]
+    assert "reloadContract" in doc["capacity"]
+    assert isinstance(doc.get("metrics"), dict)
+    for key in ("outcome", "attemptCount", "retryCount", "readyCount"):
+        assert key in doc["metrics"]
