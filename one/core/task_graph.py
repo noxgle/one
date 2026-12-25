@@ -582,6 +582,10 @@ class TaskAttempt:
             "externalState": self.external_state, "timedOut": self.timed_out,
             "retryDisposition": self.retry_disposition,
             "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
+            # T101: the report itself must survive the round trip; without it
+            # apply_replan() rebuilds attempts without the payload and every
+            # replan fails with "replan cannot rewrite attempt ...".
+            "report": self.report, "reportVerified": self.report_verified,
         }
 
     @classmethod

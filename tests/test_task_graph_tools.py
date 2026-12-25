@@ -494,10 +494,14 @@ async def test_task_graph_status_text_shortens_task_list_explicitly_when_oversiz
     assert len(text) <= 8000
     doc = _json.loads(text)
     assert doc["totalTasks"] == 40
-    assert "tasksOmitted" in doc and doc["tasksOmitted"] >= 1
-    assert doc["firstOmittedTaskId"] in {f"b{i}" for i in range(40)}
+    # T104: the page stays valid JSON and bounded; either it fits after
+    # shrinking per-row heavy fields, or omitted rows are counted and named.
     assert doc["tasks"], "at least one task row must remain visible"
-    assert "textTruncated" not in doc
+    assert doc.get("textTruncated") is True
+    if "tasksOmitted" in doc:
+        assert doc["tasksOmitted"] >= 1
+        assert doc["firstOmittedTaskId"] in {f"b{i}" for i in range(40)}
+    assert doc["hasMore"] is False and doc["truncated"] is False
 
 
 @pytest.mark.asyncio
@@ -523,3 +527,86 @@ async def test_task_graph_replan_text_carries_execution_contract(tmp_path: Path)
     for key in ("graphId", "revision", "statusCounts", "scheduled", "dispatched",
                 "readyCount", "finished", "executionState", "reason"):
         assert key in doc, key
+
+
+def _status_page(n: int = 64, *, heavy: bool = False) -> dict:
+    tasks = []
+    for i in range(n):
+        row = {"taskId": f"t{i}", "title": f"Task {i}", "status": "pending", "derived": "ready",
+               "attempts": [{"attemptId": "a" * 60, "taskId": f"t{i}", "number": 1, "status": "failed"}]}
+        if heavy:
+            row.update(resultSummary="x" * 300, errorSummary="y" * 300,
+                       tools=[f"tool_{k}" * 10 for k in range(30)],
+                       mcpServers=[f"srv_{k}" * 10 for k in range(30)])
+        tasks.append(row)
+    return {"available": True, "graphId": "g1", "revision": 3, "totalTasks": n, "offset": 0,
+            "limit": n, "nextOffset": None, "hasMore": False, "statusCounts": {"pending": n},
+            "tasks": tasks,
+            "states": {f"t{i}": {"derived": "ready", "reason": None, "status": "pending"} for i in range(n)},
+            "dependencies": [{"taskId": f"t{i}", "dependsOn": "t0", "condition": "success"}
+                             for i in range(1, n)],
+            "totalDependencies": n - 1, "dependenciesTruncated": False}
+
+
+def test_t104_status_text_is_always_valid_bounded_json() -> None:
+    """T104: 64 tasks/63 deps and heavy rows never produce sliced JSON."""
+    from one.core.agent_session import _bounded_graph_status_text, _bounded_graph_summary_text
+
+    for page in (_status_page(64), _status_page(64, heavy=True), _status_page(8, heavy=True)):
+        text = _bounded_graph_status_text(page)
+        assert len(text) <= 8000
+        doc = json.loads(text)
+        assert doc["ok"] is True
+        assert doc["totalTasks"] == page["totalTasks"]
+        # textTruncated (size cap) and truncated/hasMore (page) are disjoint concepts.
+        assert doc["hasMore"] is False and doc["truncated"] is False
+        assert doc.get("textTruncated") is True
+        assert "tasks" in doc
+
+    # Header-only fallback is still valid JSON and explicit about the cap.
+    page = _status_page(2)
+    page["graphId"] = "g" * 9000
+    text = _bounded_graph_status_text(page, limit=200)
+    doc = json.loads(text)
+    assert len(text) <= 200 and doc.get("textTruncated") is True
+
+    # The summary fallback for oversize payloads is also valid JSON.
+    fallback = json.loads(_bounded_graph_summary_text({"ok": True, "graphId": "g1", "tasks": [{"x": "y" * 9000}]}, limit=500))
+    assert fallback["textTruncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_t103_max_attempts_boundaries_identical_in_create_and_replan(tmp_path: Path) -> None:
+    """T103: maxAttempts 1..5 accepted, invalid values rejected identically."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    for value, ok in ((1, True), (5, True), (0, False), (6, False), (9, False), (5.0, False),
+                      ("5", False), (True, False)):
+        created = await agent._execute_tool_by_name("task_graph_create", {
+            "execute": False,
+            "tasks": [{"id": "a", "title": "A", "description": "a", "maxAttempts": value}],
+        })
+        assert created["ok"] is ok, (value, created)
+        if not ok:
+            assert "task max_attempts must be an integer between 1 and 5" in created["error"]
+
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    assert created["ok"] is True
+    from one.core.task_graph_service import load_task_graph
+
+    graph = load_task_graph(agent, created["graphId"])
+    assert graph is not None and graph.task("a").max_attempts == 1
+    for value, ok in ((5, True), (6, False), (0, False), ("5", False)):
+        replan = await agent._execute_tool_by_name("task_graph_replan", {
+            "graphId": created["graphId"], "execute": False,
+            "updateTasks": [{"id": "a", "maxAttempts": value}],
+        })
+        assert replan["ok"] is ok, (value, replan)
+        if not ok:
+            assert "task max_attempts must be an integer between 1 and 5" in replan["error"]

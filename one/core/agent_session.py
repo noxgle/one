@@ -533,32 +533,78 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
              "condition": item.get("condition")}
             for item in deps if isinstance(item, dict)
         ]
-    text = json.dumps(document, ensure_ascii=False)
-    if len(text) <= limit:
-        return text
-    # Drop derived-state detail first, then shrink task rows, then cut the tail
-    # of the task list while still reporting how many were omitted.
+
+    def dump() -> str:
+        return json.dumps(document, ensure_ascii=False)
+
+    def fits() -> bool:
+        return len(dump()) <= limit
+
+    if fits():
+        return dump()
+    # T104: shed detail in a fixed, measured order; never slice serialized
+    # JSON.  Each step is re-serialized and re-measured.
     document.pop("states", None)
+    document["omittedDetail"] = "states omitted for size; read the structured page or evidence"
+    document["textTruncated"] = True
+    if fits():
+        return dump()
     document.pop("dependencies", None)
-    document["omittedDetail"] = "states/dependencies omitted for size; read the structured page or evidence"
-    text = json.dumps(document, ensure_ascii=False)
-    if len(text) <= limit:
-        return text
-    for key in ("resultSummary", "errorSummary"):
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Shrink/lop per-row heavy fields while keeping the identity fields.
+    heavy_keys = ("resultSummary", "errorSummary", "lastAttempt", "tools", "mcpServers")
+    for cap in (240, 120, 60):
         for row in document["tasks"]:
-            if key in row:
-                row[key] = row[key][:80] + "…"
-    text = json.dumps(document, ensure_ascii=False)
+            for key in heavy_keys:
+                value = row.get(key)
+                if isinstance(value, str) and len(value) > cap:
+                    row[key] = value[: cap - 1] + "…"
+                elif isinstance(value, list):
+                    row[key] = [str(item)[:60] for item in value[:6]]
+                    if len(row[key]) == 6:
+                        row.setdefault("omittedFields", []).append(key)
+                elif isinstance(value, dict) and len(json.dumps(value, ensure_ascii=False)) > cap:
+                    row[key] = {"truncated": True}
+                    document["textTruncated"] = True
+        if fits():
+            return dump()
+    # Compact to minimal identity rows: taskId/status/derived/derivedReason.
+    keeping = ("taskId", "title", "status", "derived", "derivedReason")
+    document["tasks"] = [
+        {key: row[key] for key in keeping if key in row} for row in document["tasks"]
+    ]
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Shrink the list, reporting exactly what is omitted.
+    while document["tasks"] and not fits():
+        dropped = document["tasks"].pop()
+        document["tasksOmitted"] = document.get("tasksOmitted", 0) + 1
+        document["firstOmittedTaskId"] = dropped.get("taskId")
+    document["note"] = "Task list shortened for size; use offset/limit or evidence_read for the rest."
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Even the header cannot fit: a small, valid JSON document with the cap
+    # stated explicitly (this is the textTruncated marker, not `truncated`).
+    minimal = {
+        "ok": True,
+        "graphId": meta.get("graphId"),
+        "revision": meta.get("revision"),
+        "totalTasks": meta.get("totalTasks"),
+        "truncated": bool(meta.get("truncated")),
+        "hasMore": bool(meta.get("hasMore")),
+        "nextOffset": meta.get("nextOffset"),
+        "textTruncated": True,
+        "note": "status text could not fit the size limit; read the structured page",
+    }
+    text = json.dumps(minimal, ensure_ascii=False)
     if len(text) <= limit:
         return text
-    while len(document["tasks"]) > 1 and len(json.dumps(document, ensure_ascii=False)) > limit:
-        dropped = document["tasks"].pop()
-        first_omitted = dropped.get("taskId")
-        document["tasksOmitted"] = document.get("tasksOmitted", 0) + 1
-        document["firstOmittedTaskId"] = first_omitted
-        document["note"] = "Task list shortened for size; use offset/limit or evidence_read for the rest."
-    text = json.dumps(document, ensure_ascii=False)
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return json.dumps({"ok": True, "graphId": str(meta.get("graphId"))[:80],
+                       "textTruncated": True}, ensure_ascii=False)
 
 
 def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:

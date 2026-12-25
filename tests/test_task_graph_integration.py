@@ -1277,3 +1277,86 @@ async def test_t094_capacity_refusal_does_not_consume_attempt_budget() -> None:
         assert attempt_counters(graph, "a")["attemptsUsed"] == 1
     finally:
         SubagentPolicy.from_session = policy_factory  # type: ignore[method-assign]
+
+
+# ── T102/T100: dependency integrity + deterministic fixture (no provider) ──
+
+
+def _fixture_graph():
+    """Deterministic DAG matching the live-test topology (7 nodes, 9 edges)."""
+    from one.core.task_graph import build_graph
+
+    return build_graph("fixture-session", [
+        {"id": "spec", "title": "Spec", "description": "spec", "maxAttempts": 2},
+        {"id": "impl-sieve", "title": "Sieve", "description": "sieve", "maxAttempts": 2, "dependsOn": ["spec"]},
+        {"id": "impl-seg", "title": "Seg", "description": "seg", "maxAttempts": 2, "dependsOn": ["spec"]},
+        {"id": "tests", "title": "Tests", "description": "tests", "maxAttempts": 2,
+         "dependsOn": ["impl-sieve", "impl-seg"]},
+        {"id": "audit", "title": "Audit", "description": "audit", "maxAttempts": 2, "dependsOn": ["impl-sieve"]},
+        {"id": "bench", "title": "Bench", "description": "bench", "maxAttempts": 1, "dependsOn": ["tests"]},
+        {"id": "report", "title": "Report", "description": "report", "maxAttempts": 2,
+         "dependsOn": ["tests", "bench", "audit"]},
+    ])
+
+
+def test_t102_dependency_integrity_input_build_store_load(tmp_path: Path) -> None:
+    """T102: edges are identical through input -> build -> SQLite -> load."""
+    from one.core.task_graph_scheduler import GraphScheduler
+    from one.core.task_graph_store import TaskGraphStore
+    from one.core.task_graph_validator import derived_states
+
+    graph = _fixture_graph()
+    expected = sorted((d.task_id, d.depends_on) for d in graph.dependencies)
+    assert len(expected) == 9
+    store = TaskGraphStore(tmp_path / "fixture.tasks")
+    store.save_graph(graph)
+    loaded = store.load_graph(graph.graph_id)
+    assert loaded is not None
+    assert sorted((d.task_id, d.depends_on) for d in loaded.dependencies) == expected
+    assert sorted(loaded.to_dict()["dependencies"], key=lambda d: (d["taskId"], d["dependsOn"])) == \
+        sorted(graph.to_dict()["dependencies"], key=lambda d: (d["taskId"], d["dependsOn"]))
+    assert loaded.to_dict()["tasks"] == graph.to_dict()["tasks"]
+
+    states = derived_states(loaded)
+    assert states["spec"]["derived"] == "ready"
+    for tid in ("impl-sieve", "impl-seg", "tests", "audit", "bench", "report"):
+        assert states[tid]["derived"] == "blocked", tid
+    ready = GraphScheduler().get_ready_tasks(loaded)
+    assert [t.task_id for t in ready] == ["spec"]
+
+
+@pytest.mark.asyncio
+async def test_t102_no_node_starts_before_predecessors_finish(tmp_path: Path) -> None:
+    """T102: dispatch order follows edges; fan-in runs only after all deps."""
+    from one.core.task_graph import TaskResult, TaskStatus
+    from one.core.task_graph_executor import TaskGraphExecutor
+
+    started: list[str] = []
+
+    class _Dispatcher:
+        def dispatch_paused_reason(self):  # noqa: ANN201
+            return None
+
+        def capacity_limit(self) -> int:
+            return 4
+
+        def budget_blocks_dispatch(self) -> bool:
+            return False
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            started.append(task.task_id)
+            return TaskResult(ok=True, summary=f"{task.task_id} done")
+
+    executor = TaskGraphExecutor(object(), store=None, dispatcher=_Dispatcher())  # type: ignore[arg-type]
+    graph = _fixture_graph()
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    assert graph.task("report").status is TaskStatus.COMPLETED
+    index = {name: i for i, name in enumerate(started)}
+    assert index["spec"] == 0
+    assert index["impl-sieve"] > index["spec"] and index["impl-seg"] > index["spec"]
+    assert index["tests"] > max(index["impl-sieve"], index["impl-seg"])
+    assert index["audit"] > index["impl-sieve"]
+    assert index["bench"] > index["tests"]
+    assert index["report"] > max(index["tests"], index["bench"], index["audit"])
+    assert len(started) == 7
