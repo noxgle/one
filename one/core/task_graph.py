@@ -838,6 +838,11 @@ RESOLUTION_DECISIONS = frozenset({
 RESOLUTION_UNBLOCKING = frozenset({
     "confirmed_no_effects", "effects_verified", "compensated",
 })
+#: Decisions that leave the task resumable by an explicit resume operation.
+#: ``effects_verified`` closes the task instead and must never re-execute it.
+RESOLUTION_RESUMABLE = frozenset({"confirmed_no_effects", "compensated"})
+#: Decisions that require non-empty evidence before they are accepted.
+RESOLUTION_EVIDENCE_REQUIRED = frozenset({"effects_verified", "compensated"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -865,10 +870,24 @@ class TaskResolution:
             raise ValueError(f"resolution decision must be one of: {allowed}")
         object.__setattr__(self, "author", bounded_redacted(self.author, 128) or "main")
         object.__setattr__(self, "evidence", bounded_redacted(self.evidence, MAX_TEXT_CHARS))
+        if self.decision in RESOLUTION_EVIDENCE_REQUIRED and not self.evidence.strip():
+            raise ValueError(
+                f"evidence is required for resolution decision {self.decision}"
+            )
 
     @property
     def unblocks(self) -> bool:
         return self.decision in RESOLUTION_UNBLOCKING
+
+    @property
+    def closes_task(self) -> bool:
+        """``effects_verified`` closes the task as verified success (no re-run)."""
+        return self.decision == "effects_verified"
+
+    @property
+    def allows_resume(self) -> bool:
+        """Only no-effects and compensated resolutions permit a later resume."""
+        return self.decision in RESOLUTION_RESUMABLE
 
     def to_dict(self) -> dict[str, Any]:
         return {

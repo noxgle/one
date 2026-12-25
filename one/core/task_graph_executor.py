@@ -151,6 +151,10 @@ class TaskGraphExecutor:
     def _finish_attempt(self, graph: TaskGraph, task_id: str, attempt_id: str,
                         result: TaskResult, attempts_by_task: dict[str, str] | None = None) -> None:
         """Apply one finished attempt result and emit the matching additive event."""
+        # T121 review fix: a finished attempt (including a refusal) never
+        # keeps its session-wide admission slot.  release() is idempotent.
+        if self._admission is not None:
+            self._admission.release(attempt_id)
         if result.error_type in ("subagents_disabled", "RunCapacityExceeded") and not result.ok:
             # Policy OFF or a full RunContext capacity is admission control,
             # never a task failure: restore the pending task and mark only the
@@ -223,19 +227,60 @@ class TaskGraphExecutor:
         try:
             while not self.stop_requested:
                 if timeout is not None and time.monotonic() - started_at >= timeout:
-                    await self._cancel_active(graph, active, cancel_registry)
+                    # T116/T108 review fix: a graph deadline must keep each
+                    # attempt's real effect state.  Cancel the handles and use
+                    # the cancelled TaskResult (built from runtime evidence) so
+                    # an attempt with no started effect is known/retryable and
+                    # one with a started effect stays unknown.
+                    cancelled_results = await self._cancel_active_with_results(
+                        graph, active, cancel_registry,
+                    )
                     for task_id, attempt_id in list(attempts_by_task.items()):
                         node = graph.task(task_id)
                         if node.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
                             continue
-                        result = TaskResult(
-                            ok=False, error_summary="Task graph deadline exceeded",
-                            error_type="TimeoutError", external_state="unknown", timed_out=True,
-                        )
+                        observed = cancelled_results.get(task_id)
+                        if observed is not None and observed.cancelled:
+                            result = TaskResult(
+                                ok=False,
+                                summary=observed.summary,
+                                error_summary="Task graph deadline exceeded",
+                                error_type="TimeoutError",
+                                artifacts=observed.artifacts,
+                                session_id=observed.session_id,
+                                run_node_id=observed.run_node_id,
+                                external_state=observed.external_state,
+                                timed_out=True,
+                                external_effects=observed.external_effects,
+                            )
+                        elif observed is not None and (observed.artifacts or observed.external_effects):
+                            result = TaskResult(
+                                ok=False,
+                                summary=observed.summary,
+                                error_summary="Task graph deadline exceeded",
+                                error_type="TimeoutError",
+                                artifacts=observed.artifacts,
+                                session_id=observed.session_id,
+                                run_node_id=observed.run_node_id,
+                                external_state="unknown",
+                                timed_out=True,
+                                external_effects=observed.external_effects,
+                            )
+                        else:
+                            # No evidence captured: missing evidence is never
+                            # treated as "no effects".
+                            result = TaskResult(
+                                ok=False, error_summary="Task graph deadline exceeded",
+                                error_type="TimeoutError", external_state="unknown",
+                                timed_out=True,
+                            )
                         outcome = self.scheduler.apply_result(graph, attempt_id, result)
                         if outcome.get("applied"):
                             self._emit_event("task_interrupted", graph, task_id, attempt_id,
                                              reason="timeout")
+                    if self._admission is not None:
+                        for attempt_id in list(attempts_by_task.values()):
+                            self._admission.release(attempt_id)
                     attempts_by_task.clear()
                     for task in list(graph.tasks):
                         if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
@@ -282,6 +327,8 @@ class TaskGraphExecutor:
                             attempt_id = attempts_by_task.get(task_id)
                             if attempt_id is None:
                                 continue
+                            if self._admission is not None:
+                                self._admission.release(attempt_id)
                             try:
                                 result = handle.result()
                             except asyncio.CancelledError:
@@ -363,6 +410,27 @@ class TaskGraphExecutor:
                 if not active:
                     if self.scheduler.is_finished(graph):
                         break
+                    # T121 review fix: tasks may be ready but blocked only by
+                    # the session-wide capacity held by spawn_subagent or
+                    # another graph.  Wait for a free slot (no failure, no
+                    # retry budget, no revision change) instead of raising a
+                    # deadlock error.
+                    if not budget_blocked and limit - self._admission.active_count() <= 0:
+                        states = derived_states(graph)
+                        waiting_ready = [
+                            task.task_id for task in graph.tasks
+                            if task.status is TaskStatus.PENDING
+                            and states[task.task_id]["derived"] == "ready"
+                        ]
+                        if waiting_ready:
+                            wait_slot = 0.05
+                            if timeout is not None:
+                                wait_slot = max(
+                                    0.0,
+                                    min(wait_slot, timeout - (time.monotonic() - started_at)),
+                                )
+                            await asyncio.sleep(wait_slot)
+                            continue
                     if budget_blocked:
                         # Budget/deadline closed admission; remaining tasks are interrupted.
                         for task in list(graph.tasks):
@@ -444,11 +512,14 @@ class TaskGraphExecutor:
                                             error_type=exc.__class__.__name__, external_state="unknown")
                     self._finish_attempt(graph, task_id, attempt_id, result, attempts_by_task)
         finally:
+            # Atomic slot release on every exit path (cancel, exception,
+            # timeout, normal completion): no attempt may keep a session slot.
+            if self._admission is not None:
+                for attempt_id in list(attempts_by_task.values()):
+                    self._admission.release(attempt_id)
             if active:
                 await self._cancel_active(graph, active, cancel_registry)
                 for task_id, attempt_id in list(attempts_by_task.items()):
-                    if self._admission is not None:
-                        self._admission.release(attempt_id)
                     node = graph.task(task_id)
                     if node.status not in (TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT):
                         continue
@@ -490,6 +561,33 @@ class TaskGraphExecutor:
         if handles:
             await asyncio.gather(*handles, return_exceptions=True)
         active.clear()
+
+    async def _cancel_active_with_results(
+        self,
+        graph: TaskGraph,
+        active: dict[str, asyncio.Task[TaskResult]],
+        cancel_registry: dict[str, asyncio.Task[Any]],
+    ) -> dict[str, TaskResult]:
+        """Cancel active handles and return their observed TaskResults."""
+        by_task = dict(active)
+        handles = list(active.values()) + [h for h in cancel_registry.values() if not h.done()]
+        for handle in handles:
+            if not handle.done():
+                handle.cancel()
+        if handles:
+            await asyncio.gather(*handles, return_exceptions=True)
+        results: dict[str, TaskResult] = {}
+        for task_id, handle in by_task.items():
+            if not handle.done() or handle.cancelled():
+                continue
+            try:
+                value = handle.result()
+            except Exception:
+                continue
+            if isinstance(value, TaskResult):
+                results[task_id] = value
+        active.clear()
+        return results
 
     # ── Cancellation ────────────────────────────────────────────────────
     def cancel_task(self, graph: TaskGraph, task_id: str, *,

@@ -67,6 +67,20 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   - **Replan preflight tests (T122).** `addTasks`/`updateTasks` use the same
     static preflight as `task_graph_create` (description, tools, presets,
     model, MCP) and the attempt-history dependency guard is covered.
+  - **Code-review corrections (PR #78 review).** `effects_verified` now closes
+    the task as a verified success (resume refused); `compensated` and
+    `effects_verified` require non-empty evidence; `confirmed_no_effects`
+    still allows an explicit resume. Worktree isolation always creates its
+    directory outside the main tree and git dir; a dirty start tree or a
+    failing `git status` aborts creation, and the graph plus all tasks are
+    validated before a worktree is created (no orphan on validation or save
+    failure). Direct Main Agent `spawn_subagent` children share the
+    session-wide `subagents.maxConcurrent` admission counter with Task DAG
+    attempts and wait for a free slot instead of failing or consuming retry
+    budget; nested subagent spawns keep the RunContext tree limit.
+    `externalEffects` is always an explicit list (started/completed/failed
+    records; missing evidence is unknown and never retried), and a graph
+    deadline preserves each attempt's real effect state.
 
 - **Task DAG live-test fixes (2026-12-24)** — found by the real 7-node DAG run on
   `openrouter/openrouter/free`:

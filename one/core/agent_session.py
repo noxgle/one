@@ -3452,9 +3452,18 @@ class AgentSession:
                 raise RuntimeError(f"Tool '{tool_name}' is disabled")
             # T116: record the attempted external-effect operation before it
             # runs; an unknown outcome afterwards must not be classified as
-            # "no external effects".
+            # "no external effects".  The same record is updated to its final
+            # status (completed/failed) after the call so the evidence shows
+            # whether an operation finished or was interrupted in flight.
             self._note_external_effect(tool_name, args if isinstance(args, dict) else {}, status="started")
-            result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
+            try:
+                result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
+            except BaseException:
+                self._update_last_external_effect(tool_name, status="failed")
+                raise
+            self._update_last_external_effect(
+                tool_name, status="completed" if result.get("ok", True) is True else "failed",
+            )
             if result.get("ok", True) is True:
                 text = ""
                 content = result.get("content")
@@ -4433,9 +4442,34 @@ class AgentSession:
             nodes = context.register_batch(self._run_node_id, [(manager.session_id, None) for manager in managers])
         except ValueError as error:
             raise _RunAdmissionError(str(error)) from error
+        # T121 review fix: direct spawn_subagent children of the Main Agent
+        # take a slot from the same session-wide admission counter as Task DAG
+        # attempts, so the global subagents.maxConcurrent is never exceeded
+        # across both.  A full counter waits for a free slot (no task failure,
+        # no retry budget).
+        #
+        # Nested spawns (a subagent spawning its own children while it already
+        # holds a slot) keep the pre-existing per-call batch contract instead
+        # of waiting on the session counter: an ancestor waiting for its child
+        # would deadlock against its own slot.  The RunContext
+        # maxActiveSubagents limit still bounds the whole tree.
+        from one.core.task_dispatcher import TaskDispatcher, session_admission
+
+        use_session_admission = not self._is_subagent()
+        admission = session_admission(self) if use_session_admission else None
+        capacity_limit = TaskDispatcher(self).capacity_limit() if use_session_admission else 0
+        held_tokens: list[str] = []
         jobs: list[asyncio.Task[Any]] = []
         try:
-            for child_task, manager, node in zip(requested_tasks, managers, nodes, strict=True):
+            for index, (child_task, manager, node) in enumerate(
+                zip(requested_tasks, managers, nodes, strict=True)
+            ):
+                if admission is not None:
+                    token = f"spawn:{self.session_id}:{uuid.uuid4().hex[:12]}:{index}"
+                    if not await admission.wait_for_slot(capacity_limit):
+                        raise _RunAdmissionError("session subagent capacity unavailable")
+                    admission.acquire(token, "spawn")
+                    held_tokens.append(token)
                 jobs.append(asyncio.create_task(self._run_subagent(
                     child_task, sub_model, sub_tools, depth, temperature=child_temperature,
                     temperature_source=child_temperature_source,
@@ -4444,6 +4478,9 @@ class AgentSession:
                 )))
             results = await asyncio.gather(*jobs)
         finally:
+            if admission is not None:
+                for token in held_tokens:
+                    admission.release(token)
             for job in jobs:
                 if not job.done():
                     job.cancel()
@@ -4790,9 +4827,11 @@ class AgentSession:
                     "timedOut": True,
                     "elapsedSec": elapsed,
                     "externalState": "unknown",
-                    # T116: runtime evidence decides whether the timed-out
-                    # attempt left external effects (unknown) or none (known).
-                    "externalEffects": getattr(sub, "_external_effects", []),
+                    # T116 review fix: ALWAYS an explicit list.  An empty list
+                    # is positive evidence that no effecting tool started; a
+                    # started record (even if its outcome is unknown) keeps the
+                    # attempt unknown.  The list is never omitted.
+                    "externalEffects": list(getattr(sub, "_external_effects", [])),
                     "artifacts": sub._observed_artifacts(),  # noqa: SLF001
                     "lastEvent": last_event,
                     "lastTool": last_tool_name,
@@ -4858,6 +4897,8 @@ class AgentSession:
                 child_external = "none"
             elif error_type == "IncompleteExecution" and not sub._external_effects:  # noqa: SLF001
                 # T116: no effecting tool ran -> no external side effects.
+                # (The payload below always carries an explicit list, so the
+                # classification in TaskResult can rely on it.)
                 child_external = "known"
             else:
                 child_external = "unknown"
@@ -4901,6 +4942,17 @@ class AgentSession:
             # Preserve the existing lifecycle event payload while recording the
             # distinct monitor outcome and propagating cancellation unchanged.
             cancelled = True
+            # T116: keep the runtime effect evidence for the caller so a
+            # cancelled attempt is classified from observed effects, not guessed.
+            try:
+                evidence = dict(getattr(self, "_cancelled_subagent_evidence", {}))
+                evidence[sub_id] = {
+                    "externalEffects": list(getattr(sub, "_external_effects", [])),
+                    "artifacts": list(sub._observed_artifacts()),  # noqa: SLF001
+                }
+                self._cancelled_subagent_evidence = evidence
+            except Exception:
+                pass
             # Signal the child before cancelling its prompt task: abort also
             # stops shell work and wakes pending questions, and cancellation of
             # its active spawn tool propagates the same cleanup to descendants.
@@ -4916,7 +4968,7 @@ class AgentSession:
             # leaking credentials into the session jsonl.
             error_text = re.sub(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)", "REDACTED", error_text)
             error_text = error_text[:512]  # cap diagnostic text
-            return {
+            error_payload: dict[str, Any] = {
                 "sessionId": sub_id,
                 "summary": f"Subagent error: {error_text}",
                 "goalSuccess": False,
@@ -4928,6 +4980,18 @@ class AgentSession:
                 "errorType": error_type,
                 "externalState": "unknown",
             }
+            sub_ref = locals().get("sub")
+            if sub_ref is not None:
+                # T116: explicit evidence exists; an empty list means no
+                # effecting tool was started (never inferred from absence).
+                error_payload["externalEffects"] = list(
+                    getattr(sub_ref, "_external_effects", [])
+                )
+                try:
+                    error_payload["artifacts"] = sub_ref._observed_artifacts()  # noqa: SLF001
+                except Exception:
+                    pass
+            return error_payload
         finally:
             for pending in (watchdog_task, child_task):
                 if pending is not None and not pending.done():
@@ -9374,11 +9438,14 @@ class AgentSession:
 
     EFFECTING_TOOLS = frozenset({"write", "edit", "apply_patch", "bash"})
 
+    def _is_effecting_tool(self, tool_name: str) -> bool:
+        return tool_name in self.EFFECTING_TOOLS or (
+            self._mcp_manager is not None and self._mcp_manager.has_tool(tool_name)
+        )
+
     def _note_external_effect(self, tool_name: str, args: dict[str, Any], *, status: str) -> None:
         """Record that an effecting tool started/finished (T116)."""
-        if tool_name not in self.EFFECTING_TOOLS and not (
-            self._mcp_manager is not None and self._mcp_manager.has_tool(tool_name)
-        ):
+        if not self._is_effecting_tool(tool_name):
             return
         self._external_effects.append({
             "tool": tool_name, "status": status,
@@ -9386,6 +9453,16 @@ class AgentSession:
         })
         if len(self._external_effects) > 64:
             del self._external_effects[:-64]
+
+    def _update_last_external_effect(self, tool_name: str, *, status: str) -> None:
+        """Finalize the latest started record for *tool_name* (T116)."""
+        if not self._is_effecting_tool(tool_name):
+            return
+        for item in reversed(self._external_effects):
+            if item.get("tool") == tool_name and item.get("status") == "started":
+                item["status"] = status
+                item["finishedAt"] = time.time()
+                return
 
     def external_effect_records(self) -> list[dict[str, Any]]:
         """Runtime-recorded external-side-effect tool calls of this session."""

@@ -10,8 +10,10 @@ from typing import Any
 
 from one.core.subagent_policy import SubagentPolicy
 from one.core.task_graph import (
+    MAX_TEXT_CHARS,
     MODEL_PROVENANCE_SOURCES,
     RESOLUTION_DECISIONS,
+    RESOLUTION_EVIDENCE_REQUIRED,
     TaskAttempt,
     TaskGraph,
     TaskNode,
@@ -448,15 +450,21 @@ class GraphScheduler:
     ) -> dict[str, Any]:
         """Explicitly resolve an attempt with unknown external state (T113/D-001).
 
-        The decision is recorded in ``graph.resolutions`` with author/evidence.
-        ``confirmed_no_effects`` / ``effects_verified`` / ``compensated`` mark
-        the task external state as known so a later explicit ``resume_task``
-        may proceed; ``still_unknown`` leaves the task blocked.  This never
-        dispatches a new attempt and never consumes ``maxAttempts``.
+        Decisions have distinct, explicit consequences (review fix):
+        ``confirmed_no_effects`` marks the state known and allows a later
+        explicit resume; ``compensated`` requires evidence and then allows a
+        later explicit resume; ``effects_verified`` requires evidence and
+        CLOSES the task as a verified success (status completed, never
+        re-executed, no resume); ``still_unknown`` leaves the task blocked.
+        No variant dispatches an attempt or consumes ``maxAttempts``.
         """
         if decision not in RESOLUTION_DECISIONS:
             allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
             raise ValueError(f"decision must be one of: {allowed}")
+        if decision in RESOLUTION_EVIDENCE_REQUIRED and not (evidence or "").strip():
+            raise ValueError(
+                f"evidence is required for resolution decision {decision}"
+            )
         node = graph.task(task_id)
         attempt = next((item for item in graph.attempts if item.attempt_id == attempt_id), None)
         if attempt is None:
@@ -481,7 +489,29 @@ class GraphScheduler:
             evidence=evidence, created_at=timestamp,
         )
         graph.resolutions = (*graph.resolutions, resolution)
-        if resolution.unblocks:
+        closed_task = False
+        if resolution.closes_task:
+            # effects_verified: the attempt's effects are verified, so the
+            # task is closed as a verified success WITHOUT any re-execution.
+            # The attempt row keeps its original failure audit; the task
+            # status becomes completed and resume is refused.
+            closed_task = True
+            updated = TaskNode.from_dict({
+                **node.to_dict(), "externalState": "known", "updatedAt": timestamp,
+                "status": TaskStatus.COMPLETED.value,
+                "errorSummary": "",
+                "resultSummary": (
+                    f"verified by task_graph_resolve: {resolution.evidence}"
+                )[:MAX_TEXT_CHARS],
+            })
+            graph.tasks = tuple(updated if item.task_id == task_id else item
+                                for item in graph.tasks)
+            finalized = TaskAttempt.from_dict({
+                **attempt.to_dict(), "externalState": "known",
+            })
+            graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item
+                                   for item in graph.attempts)
+        elif resolution.unblocks:
             updated = TaskNode.from_dict({
                 **node.to_dict(), "externalState": "known", "updatedAt": timestamp,
             })
@@ -495,7 +525,8 @@ class GraphScheduler:
         graph.touch(timestamp)
         return {"applied": True, "idempotent": False, "taskId": task_id,
                 "attemptId": attempt_id, "resolutionId": resolution_id,
-                "decision": decision, "unblocks": resolution.unblocks}
+                "decision": decision, "unblocks": resolution.unblocks,
+                "closedTask": closed_task, "resumable": resolution.allows_resume}
 
     def resume_task(
         self,
@@ -515,6 +546,22 @@ class GraphScheduler:
         extended by one up to ``MAX_ATTEMPTS_PER_TASK``.
         """
         node = graph.task(task_id)
+        latest_resolution = next(
+            (item for item in reversed(graph.resolutions) if item.task_id == task_id),
+            None,
+        )
+        if latest_resolution is not None:
+            if latest_resolution.decision == "effects_verified":
+                return {
+                    "applied": False, "idempotent": False, "taskId": task_id,
+                    "status": node.status.value, "reason": "effects_verified_closed",
+                }
+            if (latest_resolution.decision == "compensated"
+                    and not (latest_resolution.evidence or "").strip()):
+                return {
+                    "applied": False, "idempotent": False, "taskId": task_id,
+                    "status": node.status.value, "reason": "compensation_evidence_required",
+                }
         if node.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
             return {
                 "applied": False, "idempotent": True, "taskId": task_id,

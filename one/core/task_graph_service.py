@@ -4,7 +4,6 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
-import uuid
 from datetime import UTC
 from typing import Any
 
@@ -177,37 +176,52 @@ def create_task_graph(
 ) -> TaskGraph:
     if not isinstance(tasks, list) or not tasks:
         raise ValueError("tasks must be a non-empty list")
-    worktree_fields: dict[str, Any] = {}
-    if worktree:
-        from one.core.task_graph_worktree import WorktreeError, create_graph_worktree
-
-        cwd = str(getattr(getattr(session, "session_manager", None), "cwd", "") or "")
-        if not cwd:
-            raise ValueError("worktree isolation requires a session working directory")
-        probe = graph_id or f"graph-{uuid.uuid4().hex[:12]}"
-        try:
-            info = create_graph_worktree(cwd, probe)
-        except WorktreeError as exc:
-            raise ValueError(str(exc)) from exc
-        worktree_fields = {
-            "base_commit": info["baseCommit"],
-            "worktree_path": info["worktreePath"],
-            "worktree_id": info["worktreeId"],
-            "start_dirty": tuple(info["startDirty"]),
-        }
+    # T119 review fix: validate the graph and every task BEFORE creating a
+    # worktree, so an invalid plan never leaves an orphan directory behind.
     graph = build_graph(
         str(getattr(session, "session_id", "") or "session"), tasks,
         title=title, graph_id=graph_id, dependencies=dependencies,
         auto_execute=execute, max_concurrent=max_concurrent,
-        **worktree_fields,
     )
     from one.core.task_dispatcher import validate_task_spec
 
     for index, task in enumerate(graph.tasks):
         validate_task_spec(session, task, index=index)
-    store = _store(session, create=True)
-    if store is not None:
-        store.save_graph(graph)
+    worktree_path: str | None = None
+    worktree_cwd: str | None = None
+    if worktree:
+        from one.core.task_graph_worktree import (
+            WorktreeError,
+            create_graph_worktree,
+            remove_graph_worktree,
+        )
+
+        cwd = str(getattr(getattr(session, "session_manager", None), "cwd", "") or "")
+        if not cwd:
+            raise ValueError("worktree isolation requires a session working directory")
+        try:
+            info = create_graph_worktree(cwd, graph.graph_id)
+        except WorktreeError as exc:
+            raise ValueError(str(exc)) from exc
+        worktree_path = info["worktreePath"]
+        worktree_cwd = cwd
+        graph.base_commit = info["baseCommit"]
+        graph.worktree_path = info["worktreePath"]
+        graph.worktree_id = info["worktreeId"]
+        graph.start_dirty = tuple(info["startDirty"])
+    try:
+        store = _store(session, create=True)
+        if store is not None:
+            store.save_graph(graph)
+    except Exception:
+        # Only the directory created by THIS operation is cleaned up; the
+        # original error is re-raised even if cleanup itself fails.
+        if worktree_path is not None and worktree_cwd is not None:
+            try:
+                remove_graph_worktree(worktree_cwd, worktree_path)
+            except Exception:
+                pass
+        raise
     return graph
 
 

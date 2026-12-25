@@ -1470,8 +1470,6 @@ async def test_t119_worktree_isolation_is_optin_and_records_base_commit(tmp_path
     repo = tmp_path / "repo"
     repo.mkdir()
     head = _init_git_repo(repo)
-    # Dirty start state must be reported, not silently ignored.
-    (repo / "dirty.txt").write_text("leftover\n", encoding="utf-8")
     agent = _mk_agent(repo, tools=["task_graph_create", "finish"])
     agent.session_manager = SessionManager.create(str(repo), str(tmp_path / "sessions"))
     agent.session_manager.append_message({"role": "user", "content": "seed"})
@@ -1488,16 +1486,15 @@ async def test_t119_worktree_isolation_is_optin_and_records_base_commit(tmp_path
     assert graph.worktree_id == "wt-graph-wt"
     assert graph.worktree_path and Path(graph.worktree_path).is_dir()
     assert graph.worktree_path != str(repo)
-    # The dirty main tree is reported on the graph and persisted.
-    assert any("dirty.txt" in entry for entry in graph.start_dirty)
+    # A clean start tree succeeds; nothing dirty is recorded.
+    assert list(graph.start_dirty) == []
     stored = load_task_graph(agent, "graph-wt")
     assert stored is not None
     assert stored.base_commit == head
     assert stored.worktree_path == graph.worktree_path
     assert stored.worktree_id == "wt-graph-wt"
-    assert list(stored.start_dirty) == list(graph.start_dirty)
-    # The new worktree starts clean from the base commit without dirty leftover.
-    assert not (Path(graph.worktree_path) / "dirty.txt").exists()
+    assert list(stored.start_dirty) == []
+    # The new worktree starts clean from the base commit.
     status = subprocess.run(
         ["git", "-C", graph.worktree_path, "status", "--porcelain"],
         capture_output=True, text=True,
@@ -1507,6 +1504,12 @@ async def test_t119_worktree_isolation_is_optin_and_records_base_commit(tmp_path
     other = create_graph_worktree(str(repo), "graph-other")
     (Path(graph.worktree_path) / "artifact.txt").write_text("x", encoding="utf-8")
     assert not (Path(other["worktreePath"]) / "artifact.txt").exists()
+    # A dirty start tree aborts creation and is never stashed/cleaned/copied.
+    (repo / "dirty.txt").write_text("leftover\n", encoding="utf-8")
+    with pytest.raises(WorktreeError, match="dirty"):
+        create_graph_worktree(str(repo), "graph-dirty")
+    assert (repo / "dirty.txt").read_text(encoding="utf-8") == "leftover\n"
+    assert not (tmp_path / "repo.one-worktrees" / "graph-dirty").exists()
     # Non-repository directories fail explicitly instead of silently sharing cwd.
     not_repo = tmp_path / "plain-dir"
     not_repo.mkdir()

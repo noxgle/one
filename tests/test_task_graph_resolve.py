@@ -57,11 +57,19 @@ def test_t113_resolutions_round_trip_and_closed_set() -> None:
     with pytest.raises(ValueError, match="decision must be one of"):
         TaskResolution(resolution_id="r", graph_id="g", task_id="a", attempt_id="x",
                        decision="made_up")
-    # all four decisions are representable
+    # all four decisions are representable; evidence is required for the
+    # two decisions that assert verified or compensated effects.
     for decision in sorted(RESOLUTION_DECISIONS):
+        evidence = "verified evidence" if decision in {
+            "effects_verified", "compensated",
+        } else ""
         item = TaskResolution(resolution_id=f"r-{decision}", graph_id="g", task_id="a",
-                              attempt_id="x", decision=decision)
+                              attempt_id="x", decision=decision, evidence=evidence)
         assert item.decision == decision
+    for decision in ("effects_verified", "compensated"):
+        with pytest.raises(ValueError, match="evidence is required"):
+            TaskResolution(resolution_id=f"r-empty-{decision}", graph_id="g", task_id="a",
+                           attempt_id="x", decision=decision)
 
 
 def test_t113_store_persists_resolutions(tmp_path: Path) -> None:
@@ -109,8 +117,7 @@ def test_t113_unblocking_resolution_allows_explicit_resume_only() -> None:
     graph = _unknown_graph()
     scheduler = GraphScheduler(clock=lambda: 100.0)
     before_attempts = len(graph.attempts)
-    outcome = scheduler.resolve_task(graph, "a", "at-a1", "effects_verified",
-                                     evidence="verified write")
+    outcome = scheduler.resolve_task(graph, "a", "at-a1", "confirmed_no_effects")
     assert outcome["applied"] is True
     # No automatic dispatch, no automatic attempt.
     assert len(graph.attempts) == before_attempts

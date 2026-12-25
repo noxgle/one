@@ -527,36 +527,75 @@ def resolve_model_key(parent: Any, graph: Any, node: Any) -> tuple[str, str]:
 
 
 class SessionGraphAdmission:
-    """T121/D-010: session-wide count of active Task DAG children.
+    """T121/D-010: single session-wide admission counter for all children.
 
-    Shared by every ``TaskGraphExecutor`` of the same session so two graphs
-    running side by side can never exceed ``subagents.maxConcurrent``.  Each
-    active attempt holds one slot from dispatch until its result is applied.
+    Shared by every ``TaskGraphExecutor`` and by direct ``spawn_subagent``
+    calls of the same session, so ``subagents.maxConcurrent`` is enforced
+    across both.  Each active child holds one slot from dispatch until its
+    result/cancel/exception path releases it.  There is no second limiter:
+    the limit itself always comes from ``TaskDispatcher.capacity_limit()``.
     """
 
     def __init__(self) -> None:
         self._active: dict[str, str] = {}
+        self._event: asyncio.Event | None = None
 
-    def acquire(self, attempt_id: str, graph_id: str) -> None:
-        self._active[attempt_id] = graph_id
+    def acquire(self, token: str, owner: str) -> None:
+        self._active[token] = owner
 
-    def release(self, attempt_id: str) -> None:
-        self._active.pop(attempt_id, None)
+    def release(self, token: str) -> None:
+        if self._active.pop(token, None) is not None and self._event is not None:
+            self._event.set()
+            self._event = None
 
-    def active_count(self, graph_id: str | None = None) -> int:
-        if graph_id is None:
+    def active_count(self, owner: str | None = None) -> int:
+        if owner is None:
             return len(self._active)
-        return sum(1 for owner in self._active.values() if owner == graph_id)
+        return sum(1 for item in self._active.values() if item == owner)
+
+    async def wait_for_slot(self, limit: int, *, timeout: float | None = None) -> bool:
+        """Wait until the session-wide counter is below *limit* (or timeout)."""
+        import time as _time
+
+        deadline = None if timeout is None else _time.monotonic() + max(0.0, timeout)
+        while self.active_count() >= max(1, int(limit)):
+            if deadline is not None and _time.monotonic() >= deadline:
+                return False
+            event = self._event
+            if event is None:
+                event = asyncio.Event()
+                self._event = event
+            try:
+                remaining = None if deadline is None else max(0.0, deadline - _time.monotonic())
+                await asyncio.wait_for(event.wait(), timeout=remaining if remaining is not None else 0.05)
+            except TimeoutError:
+                pass
+            if self._event is event:
+                self._event = None
+        return True
 
 
 def session_admission(session: Any) -> SessionGraphAdmission:
-    """Return the session-wide Task DAG admission counter (lazily created)."""
-    existing = getattr(session, "_task_graph_admission", None)
+    """Return the session-wide child admission counter (lazily created).
+
+    A subagent session resolves to its root/parent session so direct
+    ``spawn_subagent`` calls and Task DAG executors at any depth share ONE
+    counter for the whole human-facing session.
+    """
+    root = session
+    seen: set[int] = set()
+    while id(root) not in seen:
+        seen.add(id(root))
+        parent = getattr(root, "_parent_session_ref", None)
+        if parent is None:
+            break
+        root = parent
+    existing = getattr(root, "_task_graph_admission", None)
     if isinstance(existing, SessionGraphAdmission):
         return existing
     admission = SessionGraphAdmission()
     try:
-        session._task_graph_admission = admission  # noqa: SLF001
+        root._task_graph_admission = admission  # noqa: SLF001
     except (AttributeError, TypeError):
         pass
     return admission
@@ -846,10 +885,41 @@ class TaskDispatcher:
                         context.cancel_tasks_subtree(run_node_id, "user_cancelled")
                     except Exception:
                         pass
+                # T116: a cancelled attempt is classified from the effect
+                # evidence actually recorded by the child.  Only an explicit
+                # empty effect list means "no external effects"; missing
+                # evidence keeps external_state=unknown.
+                evidence = {}
+                try:
+                    store_evidence = getattr(
+                        self.parent, "_cancelled_subagent_evidence", {}
+                    )
+                    evidence = store_evidence.pop(manager.session_id, {}) or {}
+                except Exception:
+                    evidence = {}
+                raw_effects = evidence.get("externalEffects")
+                effects = tuple(
+                    item for item in raw_effects if isinstance(item, dict)
+                ) if isinstance(raw_effects, list) else ()
+                artifacts_raw = evidence.get("artifacts")
+                artifacts: list[Any] = []
+                if isinstance(artifacts_raw, list):
+                    from one.core.task_graph import ArtifactRef
+
+                    for item in artifacts_raw:
+                        try:
+                            artifacts.append(ArtifactRef.from_dict(item)
+                                             if isinstance(item, dict) else item)
+                        except Exception:
+                            continue
+                known_empty = isinstance(raw_effects, list) and not effects
                 cancelled = TaskResult(
                     ok=False, summary="", error_summary="Task cancelled",
                     error_type="CancelledError", session_id=manager.session_id,
-                    run_node_id=run_node_id, external_state="unknown", cancelled=True,
+                    run_node_id=run_node_id,
+                    external_state="known" if known_empty else "unknown",
+                    cancelled=True, artifacts=tuple(artifacts),
+                    external_effects=effects,
                 )
                 emit_terminal(cancelled)
                 return cancelled

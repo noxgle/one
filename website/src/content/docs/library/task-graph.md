@@ -43,11 +43,17 @@ subagent capacity (`subagents.maxConcurrent` and
 ### Concurrency limit contract and diagnostics
 
 `subagents.maxConcurrent` is the **session-wide** limit for all subagent
-children admitted by Task DAG runs in that session: two graphs running side by
-side share one `SessionGraphAdmission` counter, so their combined active
-children never exceed it. A graph may set an optional lower per-graph
-`maxConcurrent` (an argument on `task_graph_create` / `task_graph_replan`,
-persisted on the graph); it can only lower, never raise, the session limit.
+children of the session: Task DAG runs and direct ``spawn_subagent`` calls share
+one `SessionGraphAdmission` counter, so their combined active children never
+exceed it. When the counter is full, a new Main Agent child (DAG task or direct
+`spawn_subagent`) waits for a free slot instead of failing or consuming retry
+budget. Nested spawns (a subagent spawning its own children while it already
+holds a slot) are not counted a second time against this counter — waiting for
+one would deadlock against the parent's own slot; `runBudget.maxActiveSubagents`
+and `subagents.maxDepth` still bound the whole tree. A graph may
+set an optional lower per-graph `maxConcurrent` (an argument on
+`task_graph_create` / `task_graph_replan`, persisted on the graph); it can only
+lower, never raise, the session limit.
 
 `subagents.maxConcurrent` is read from the settings manager loaded when the
 session starts. Writing it from another process (for example `one config`)
@@ -116,11 +122,16 @@ failure. `task_graph_status` and every task row/summary expose consistent
 `graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
 `attemptBudgetExhaustedTasks`.
 
-**Effect evidence (T116).** The runtime records effecting tools started by the
-attempt (`write`, `edit`, `apply_patch`, `bash` and MCP tools) in
-`externalEffects` per `attemptId`, along with any observed artifacts. A missing
-`finish()` after only non-effecting steps is therefore `retryable`, while a
-started effect keeps `unknown_external_state`. Artifacts left by an incomplete
+**Effect evidence (T116).** The runtime records effecting tools by the attempt
+(`write`, `edit`, `apply_patch`, `bash` and MCP tools) in `externalEffects` per
+`attemptId`: a `started` record before the call, updated to `completed` or
+`failed` afterwards, so an interrupted call is distinguishable from a finished
+one. Refused/denied calls are never recorded. A payload always carries an
+explicit list: an empty list is positive evidence that no effecting tool
+started, while a missing key is treated as unknown and is never retried. A
+missing `finish()` after only non-effecting steps is therefore `retryable`,
+while a started effect keeps `unknown_external_state`; a graph deadline keeps
+each attempt's real effect state. Artifacts left by an incomplete
 or failed attempt stay visible and bound to that attempt (`attemptsWithSideEffects`,
 `failedAttemptsWithSideEffects`, `partialArtifactCount`, `sideEffectsHint` in
 diagnostics and `sideEffects: true` in the status digest); they are never
@@ -140,12 +151,18 @@ task or preset model, `null` for session inheritance), `effectiveModel`
 
 **Worktree isolation (T119).** With `worktree: true` on `task_graph_create`,
 the graph gets its own detached git worktree created from the recorded HEAD
-`baseCommit`; `baseCommit`, `worktreePath`, `worktreeId` and the bounded dirty
-start state (`startDirty`) are persisted and shown in status. Children of that
-graph execute with the worktree as their cwd; other graphs and the caller's
-main tree are untouched. Non-git directories fail explicitly. Tasks in one
-graph share this worktree (MVP), so parallel writes in the same directory
-remain a documented risk.
+`baseCommit`; `baseCommit`, `worktreePath`, `worktreeId` and the (empty)
+`startDirty` state are persisted and shown in status. The worktree path always
+lives outside the main working tree and outside `.git`/the git common
+directory. A dirty start tree aborts creation with the offending entries in
+the error (nothing is stashed, reset, cleaned, or copied) and a failing
+`git status` aborts too — missing evidence is never read as clean. The graph
+and every task are validated before any worktree is created, so a rejected
+plan leaves no orphan directory; if persistence fails, only the directory
+created by that operation is removed. Children of that graph execute with the
+worktree as their cwd; other graphs and the caller's main tree are untouched.
+Non-git directories fail explicitly. Tasks in one graph share this worktree
+(MVP), so parallel writes in the same directory remain a documented risk.
 
 **Timestamps (T107).** Runtime attempt timestamps are authoritative and exposed
 as ISO 8601 UTC (`startedAtUtc`, `endedAtUtc`, artifact `observedAtUtc`);
@@ -242,8 +259,11 @@ metrics, `task_graph_status`, RPC and the TUI.
 decision for an attempt whose `external_state=unknown`: `confirmed_no_effects`,
 `effects_verified`, `compensated` or `still_unknown`. It binds `graphId`,
 `taskId`, `attemptId` and an optional `resolutionId`, stores author, evidence
-and runtime timestamp in `task_resolutions`, and appears in status/RPC. The
-three relieving decisions unblock later work for an explicit resume or replan;
+and runtime timestamp in `task_resolutions`, and appears in status/RPC.
+`confirmed_no_effects` marks the state known and allows a later explicit
+resume; `compensated` requires non-empty evidence and then allows a later
+explicit resume; `effects_verified` requires non-empty evidence and **closes**
+the task as a verified success (never re-executed; resume is refused); and
 `still_unknown` leaves the task blocked. Resolution never dispatches an attempt
 and never consumes `maxAttempts`. A subagent is refused.
 
