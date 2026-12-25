@@ -42,7 +42,7 @@ and is answered with `data`:
 ```json
 {"id":"h1","type":"response","command":"get_protocol_info","success":true,
  "data":{"protocolVersion":1,"minProtocolVersion":1,"maxProtocolVersion":1,
-         "oneVersion":"0.1.183","capabilities":["abort","prompt","wait_for_idle","..."]}}
+         "oneVersion":"0.1.184","capabilities":["abort","prompt","wait_for_idle","..."]}}
 ```
 
 - `protocolVersion` is the **framing** version: JSON-lines commands on stdin,
@@ -156,10 +156,22 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
   never claims that the task is running. Idempotency and the resumed snapshot
   are committed atomically, and the run is owned by a session-scoped execution
   manager, so a resume works after the original run ended or after a restart.
+- `resolve_task` (`graphId`, `taskId`, `attemptId`, `decision`,
+  optional `evidence` / `resolutionId`) records an auditable resolution of an
+  `external_state=unknown` attempt (`confirmed_no_effects`, `effects_verified`,
+  `compensated`, `still_unknown`) without dispatching a new attempt or
+  consuming `maxAttempts`; `still_unknown` leaves the task blocked.
 - `task_graph_replan` also reports `scheduled`, `dispatched`, `readyCount` and
   `executionState` (`running` | `idle_with_ready_tasks` |
-  `waiting_dependencies` | `finished`); `execute: false` persists without
-  starting work. `readyCount` never means that a task already runs.
+  `waiting_dependencies` | `finished`); an omitted `execute` inherits the
+  graph's mode (a graph created with `execute: false` stays unexecuted;
+  `execute: false` persists without starting work). `readyCount` never means
+  that a task already runs. `maxConcurrent` sets an optional lower per-graph
+  limit; `get_task_graph` exposes `capacity` (`sessionMaxConcurrent` /
+  `effectiveMaxConcurrent`, `graphMaxConcurrent`,
+  `effectiveGraphMaxConcurrent`, `activeChildren`) and each graph exposes
+  `finished` plus additive `outcome` (`success` | `partial` | `failed` |
+  `blocked`).
 - Dependency conditions are the closed set `success` | `completed` | `failed`
   (no expressions); retry backoff is per-task `retryBackoffSec`, surfaced as
   `retryNotBefore`; `blockedByCondition` and `retryBackoffActive` appear in graph
@@ -171,7 +183,9 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
   `task_completed`, `task_failed`, `task_blocked`, `task_interrupted` and the
   admission events `task_dispatch_paused` / `task_dispatch_resumed` carry
   `graphId`, `revision`, `taskId`, `attemptId` and bounded summaries; explicit
-  resumes emit `task_resumed`. `agent_start`
+  resumes emit `task_resumed` on acceptance and `task_dispatch_attempt_started`
+  (with `graphId`, `taskId`, `attemptId`, `resumeId`) only when the new attempt
+  really starts. `agent_start`
   and `agent_end` carry `runId` so a client maps a job to a run explicitly.
 - Graph commands are additive capabilities listed by `get_protocol_info`;
   a build without them answers `Unknown command` like any other command. See

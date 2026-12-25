@@ -2,8 +2,9 @@
 title: "ADR-006: dynamic task splitting and agent profiles"
 ---
 
-- **Status:** Accepted (design; implementation deferred until MVP experience is
-  collected — TODO T027)
+- **Status:** Accepted design; **Deferred by product decision** (D-013, TODO
+  T065 `[x] Deferred by product decision`, T027 kept as a deferred item — not a
+  blocker for MVP)
 - **Date:** 2026-12-23
 - **Context:** Phase 9 backlog after the Task DAG MVP (T001–T040)
 
@@ -122,6 +123,19 @@ schema, scheduler, persistence, capability policy and FONE contract at once.
 - Tests needed when implemented: validator/split immutability, profile ceiling
   intersection, atomic replan, approval/mediation interplay, FONE optional
   capability + REST adapter, docs/settings inventory regeneration.
+
+## Deferred scope and preserved assumptions (D-013)
+
+Variant A (current) stays the supported behavior; dynamic splitting and agent
+profiles (variant B in the broader plan) are deferred, not blockers.
+
+Preserved assumptions if the work is ever resumed:
+
+- only the Main Agent modifies a graph; a subagent never creates DAG tasks;
+- a future `task_graph_split` is a validated wrapper over the existing
+  `task_graph_replan` (same DAG validation, revision increment and preflight);
+- profiles never raise the parent or CLI capability ceiling (intersection only);
+- FONE never stores a copy of profiles or of the graph.
 
 ## Implementation trigger
 

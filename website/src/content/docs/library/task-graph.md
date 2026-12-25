@@ -42,13 +42,21 @@ subagent capacity (`subagents.maxConcurrent` and
 
 ### Concurrency limit contract and diagnostics
 
+`subagents.maxConcurrent` is the **session-wide** limit for all subagent
+children admitted by Task DAG runs in that session: two graphs running side by
+side share one `SessionGraphAdmission` counter, so their combined active
+children never exceed it. A graph may set an optional lower per-graph
+`maxConcurrent` (an argument on `task_graph_create` / `task_graph_replan`,
+persisted on the graph); it can only lower, never raise, the session limit.
+
 `subagents.maxConcurrent` is read from the settings manager loaded when the
 session starts. Writing it from another process (for example `one config`)
 does **not** refresh a live session, and `runBudget.maxActiveSubagents` is
 frozen into `RunContext.limits` when the run starts. Both therefore take effect
-from the **next session or run**, never mid-session or mid-run; lowering a
-limit never cancels children already running — it only restricts new
-dispatches.
+from the **next session or run**, never mid-session or mid-run; an executor
+also freezes its own run limit at `run_graph()` start (a mid-run settings or
+replan change applies from the next run). Lowering a limit never cancels
+children already running — it only restricts new dispatches.
 
 `GET /task graph` (`graph_summary` / `get_task_graph`) reports an additive
 `capacity` object, built by `TaskDispatcher.capacity_diagnostics()`:
@@ -58,6 +66,10 @@ dispatches.
 | `configuredMaxConcurrent` / `settingsMaxConcurrent` | `subagents.maxConcurrent` from the loaded settings (minimum 1) |
 | `runMaxActiveSubagents` | frozen `RunLimits.max_active_subagents` (`0` = no additional run ceiling) |
 | `effectiveMaxConcurrent` | `min(configured, run)` when the run limit is positive, otherwise `configured` |
+| `graphMaxConcurrent` | optional lower per-graph limit (`null` = session limit only) |
+| `effectiveGraphMaxConcurrent` | `min(effectiveMaxConcurrent, graphMaxConcurrent)` |
+| `activeChildren` / `sessionActiveChildren` | currently active Task DAG children across the whole session |
+| `graphActiveChildren` | active children of this graph |
 | `configurationReloadedAt` | UTC time the settings layers were loaded (never updated by another process) |
 | `settingsFileChangedAfterLoad` | `true` when `settings.json` changed on disk since load — restart the session to apply it |
 | `reloadContract` | `next_session_or_run` |
@@ -89,9 +101,9 @@ inferring it from `external_state`:
 
 | Disposition | Errors | Auto-retry | Counts toward `maxAttempts` |
 | --- | --- | --- | --- |
-| `retryable` | transient provider/API failure (`SubagentTransientError`) or a clean `GoalNotSatisfied` (`external_state=known`) | up to `maxAttempts`, honouring `retryBackoffSec` | yes |
+| `retryable` | transient provider/API failure (`SubagentTransientError`), a clean `GoalNotSatisfied` (`external_state=known`), or an `IncompleteExecution` / timeout with **no started external effect** (runtime evidence) | up to `maxAttempts`, honouring `max(retryBackoffSec, retryAfterSec)` | yes |
 | `permanent` | `SubagentProviderUnavailable`, `InvalidTaskGraph`, `TaskGraphUnavailable`, `RunAdmissionError` | no — the task fails fast with the remaining budget visible | yes |
-| `unknown_external_state` | timeout, crash, cancellation, missing `finish` (`IncompleteExecution`) | no — requires reconciliation / `resume_task` refusal | yes |
+| `unknown_external_state` | timeout / crash / cancellation / missing `finish` (`IncompleteExecution`) **after a mutating tool started** (or when effect evidence is missing) | no — requires reconciliation (`task_graph_resolve`) / `resume_task` refusal | yes |
 | `not_applicable` | success, cancellation, or admission refusal (`subagents_disabled`, `RunCapacityExceeded`) | refusal keeps the task `pending`, no logical try | no |
 
 A clean child `finish(goal_success=false)` now maps to `external_state=known`
@@ -103,6 +115,41 @@ failure. `task_graph_status` and every task row/summary expose consistent
 `attemptsUsed`, `attemptsRemaining`, `maxAttempts` and `retryDisposition`;
 `graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
 `attemptBudgetExhaustedTasks`.
+
+**Effect evidence (T116).** The runtime records effecting tools started by the
+attempt (`write`, `edit`, `apply_patch`, `bash` and MCP tools) in
+`externalEffects` per `attemptId`, along with any observed artifacts. A missing
+`finish()` after only non-effecting steps is therefore `retryable`, while a
+started effect keeps `unknown_external_state`. Artifacts left by an incomplete
+or failed attempt stay visible and bound to that attempt (`attemptsWithSideEffects`,
+`failedAttemptsWithSideEffects`, `partialArtifactCount`, `sideEffectsHint` in
+diagnostics and `sideEffects: true` in the status digest); they are never
+reported as a confirmed success and never change `attemptsUsed`.
+
+**Rate limits and `Retry-After` (T106).** A rate-limit signal in a transient
+provider failure (HTTP 429 / "rate limit" / "too many requests") records a
+session-wide cooldown for that provider/model (`provider_rate_limit.py`). A
+`Retry-After` value or "retry in Ns" is parsed into `retryAfterSec` on the
+attempt and sets `retryNotBefore`; tasks for other providers are not blocked.
+Permanent errors never create a cooldown.
+
+**Model provenance (T120).** Every attempt records `requestedModel` (explicit
+task or preset model, `null` for session inheritance), `effectiveModel`
+(resolved `provider/model`) and `modelSource` (`task` | `preset` |
+`session_default`). Omitting `model` on a task remains valid.
+
+**Worktree isolation (T119).** With `worktree: true` on `task_graph_create`,
+the graph gets its own detached git worktree created from the recorded HEAD
+`baseCommit`; `baseCommit`, `worktreePath`, `worktreeId` and the bounded dirty
+start state (`startDirty`) are persisted and shown in status. Children of that
+graph execute with the worktree as their cwd; other graphs and the caller's
+main tree are untouched. Non-git directories fail explicitly. Tasks in one
+graph share this worktree (MVP), so parallel writes in the same directory
+remain a documented risk.
+
+**Timestamps (T107).** Runtime attempt timestamps are authoritative and exposed
+as ISO 8601 UTC (`startedAtUtc`, `endedAtUtc`, artifact `observedAtUtc`);
+subagent instructions require UTC timestamps in reports and generated files.
 
 ### graph lifecycle and the resume contract
 
@@ -143,10 +190,21 @@ The response is additive:
 | `dispatched` | a new `TaskAttempt` was created for the new work |
 | `reason` | `execute_false`, `no_ready_tasks`, policy reason, etc. |
 
-`task_graph_replan` accepts `execute` (default `true`); `execute: false`
-persists the plan without starting any work. The store refuses to write a
-snapshot older than the stored revision, so an in-flight executor cannot erase
-a replan.
+`task_graph_replan` accepts `execute`. When `execute` is omitted it inherits
+the graph's mode: a graph created with `execute=false` is replanned without
+dispatch (`scheduled=false`, `dispatched=false`, `reason: execute_false`);
+`execute: true` allows dispatch. A graph already in execution mode keeps its
+behavior on an omitted `execute`. `execute: false` persists the plan without
+starting any work. The store refuses to write a snapshot older than the stored
+revision, so an in-flight executor cannot erase a replan.
+
+### Graph worktree and model provenance
+
+`worktree: true` creates an isolated per-graph git worktree (T119, see the
+Execution section); `maxConcurrent` sets an optional lower graph limit (T121).
+Neither is required; defaults preserve shared-cwd execution and the session
+limit. Every attempt reports `requestedModel`, `effectiveModel` and
+`modelSource`.
 
 ### Page indicators and status ergonomics
 
@@ -167,6 +225,37 @@ without a replan", shared by `GraphScheduler.is_finished()`, `graph_metrics`,
 RPC and TUI. It treats both `blocked_by_failure` and `blocked_by_condition`
 (plus terminal statuses) as finished, so the metric and the scheduler can
 never disagree.
+
+`finished` is not success. `graph_outcome()` derives an additive `outcome`
+alongside it from the same states: `success` (all tasks completed),
+`partial` (some completed, some failed/blocked), `failed` (nothing completed and
+a failure/block) or `blocked` (remaining work blocked by failure/condition).
+A graph with blocks can be `finished: true` with `outcome: blocked` or
+`partial`, never `success`; a graph with non-terminal `pending` work is
+`finished: false`. A policy pause (`dispatchPaused` /
+`task_dispatch_paused`) is not a terminal block. The same value is returned by
+metrics, `task_graph_status`, RPC and the TUI.
+
+### Explicit resolution of unknown external state
+
+`task_graph_resolve` (Main Agent only; RPC `resolve_task`) records an auditable
+decision for an attempt whose `external_state=unknown`: `confirmed_no_effects`,
+`effects_verified`, `compensated` or `still_unknown`. It binds `graphId`,
+`taskId`, `attemptId` and an optional `resolutionId`, stores author, evidence
+and runtime timestamp in `task_resolutions`, and appears in status/RPC. The
+three relieving decisions unblock later work for an explicit resume or replan;
+`still_unknown` leaves the task blocked. Resolution never dispatches an attempt
+and never consumes `maxAttempts`. A subagent is refused.
+
+### Resume and event history
+
+`task_graph_resume` (Main Agent only) is the shared resume path used by the
+tool, TUI and RPC `resume_task`: `resumeId` is idempotent (the same key never
+starts a second attempt), `task_resumed` is emitted when the request is
+accepted, and `task_dispatch_attempt_started` (with `graphId`, `taskId`,
+`attemptId`, `resumeId`) is emitted only when a brand-new attempt actually
+starts. Acceptance (`task_resumed`) and a real start are therefore separate
+facts in the event history.
 
 `graph_diagnostics()` reports both block classes separately, preserving the
 semantic difference: `blockedByFailure`/`blockedByCondition` remain counts and
@@ -298,6 +387,12 @@ SSE delivery guarantees are explicit rather than implied:
   a guarantee of complete history; for reliable tracking use a separate durable
   event log (variant B, still backlog).
 
+**Retention decision (D-007):** variant A above (bounded persisted prefix plus
+live delivery, with explicit `stream_meta` replay facts) is the current and
+supported contract. Variant B — a separate durable event log with unbounded
+replay — is deferred as an option to reconsider after MVP experience; it is not
+a blocker for the Task DAG or for FONE integration (TODO T123).
+
 Dynamic splitting and agent profiles are designed in
 [ADR-006](adr-006-dynamic-splitting-profiles.md); implementation is deferred
-until MVP experience is collected.
+until MVP experience is collected (D-013, TODO T065/T123).
