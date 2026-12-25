@@ -1400,3 +1400,41 @@ async def test_t108_task_timeout_sec_is_a_hard_deadline(tmp_path: Path) -> None:
     # Timeout has unknown external state: no automatic retry (documented rule).
     assert len(stored.attempts_for("stream")) == 1
     assert stored.task("stream").status is TaskStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_t120_task_without_model_reports_session_default_provenance(tmp_path: Path) -> None:
+    """T120/D-009: task without `model` records effectiveModel and session_default."""
+    import json as _json
+
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _Provider
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "a done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "tasks": [{"id": "a", "title": "A", "description": "a"}]})
+    assert created["ok"] is True
+    graph_id = created["graphId"]
+    for _ in range(100):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("a")
+    assert attempt is not None
+    assert attempt.model_source == "session_default"
+    assert attempt.requested_model is None
+    assert attempt.effective_model == f"{agent.model.provider}/{agent.model.id}"
+    # Persisted in SQLite and exposed through status/page rows.
+    page = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
+    assert page["ok"] is True
+    row = page["page"]["tasks"][0]
+    latest = row["attempts"][-1]
+    assert latest["modelSource"] == "session_default"
+    assert latest["effectiveModel"] == attempt.effective_model

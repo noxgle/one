@@ -61,6 +61,10 @@ class SpawnSpec:
     preset: PresetDefinition | None
     mcp_server_ceiling: frozenset[str] | None
     unavailable_error: str | None = None
+    # T120/D-009: model provenance (never a requirement to set model explicitly)
+    requested_model: str | None = None
+    effective_model: str | None = None
+    model_source: str = "session_default"
 
 
 def _delegated_servers(parent: Any, requested: frozenset[str] | None) -> frozenset[str] | None:
@@ -175,6 +179,7 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
 
     sub_model = parent.model
     requested_model = model_spec or (preset.model if preset else None)
+    model_source = "task" if model_spec else ("preset" if preset and preset.model else "session_default")
     if requested_model:
         try:
             if model_spec and "/" not in model_spec:
@@ -233,8 +238,13 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
         from dataclasses import replace
 
         preset = replace(preset or parent._preset, tools=tuple(sub_tools))  # noqa: SLF001
-    return SpawnSpec(tasks, task, sub_model, sub_tools, depth, child_temperature,
-                     child_temperature_source, child_thinking, timeout_sec, preset, child_servers)
+    return SpawnSpec(
+        tasks, task, sub_model, sub_tools, depth, child_temperature,
+        child_temperature_source, child_thinking, timeout_sec, preset, child_servers,
+        requested_model=requested_model,
+        effective_model=(f"{sub_model.provider}/{sub_model.id}" if sub_model is not None else None),
+        model_source=model_source,
+    )
 
 
 def create_child_session(
@@ -712,6 +722,19 @@ class TaskDispatcher:
             )
             emit_refused(refused)
             return refused
+        if graph is not None and attempt_id:
+            try:
+                from one.core.task_graph_scheduler import record_model_provenance
+
+                if record_model_provenance(
+                    graph, attempt_id,
+                    requested_model=spec.requested_model,
+                    effective_model=spec.effective_model,
+                    model_source=spec.model_source,
+                ):
+                    self.persist(store, graph)
+            except Exception:
+                pass
         emit_started()
         try:
             if spec.unavailable_error:

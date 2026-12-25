@@ -10,6 +10,7 @@ from typing import Any
 
 from one.core.subagent_policy import SubagentPolicy
 from one.core.task_graph import (
+    MODEL_PROVENANCE_SOURCES,
     RESOLUTION_DECISIONS,
     TaskAttempt,
     TaskGraph,
@@ -22,6 +23,40 @@ from one.core.task_graph import (
     classify_retry_disposition,
 )
 from one.core.task_graph_validator import derived_states, graph_is_finished
+
+
+def record_model_provenance(
+    graph: TaskGraph,
+    attempt_id: str,
+    *,
+    requested_model: str | None,
+    effective_model: str | None,
+    model_source: str,
+    now: float | None = None,
+) -> bool:
+    """T120/D-009: attach requested/effective model + source to one attempt.
+
+    Never mutates the task history semantics: only the attempt row gains the
+    three provenance fields.  Returns False when the attempt is unknown.
+    """
+    if model_source not in MODEL_PROVENANCE_SOURCES:
+        model_source = "session_default"
+    updated = None
+    for attempt in graph.attempts:
+        if attempt.attempt_id == attempt_id:
+            updated = TaskAttempt.from_dict({
+                **attempt.to_dict(),
+                "requestedModel": requested_model,
+                "effectiveModel": effective_model,
+                "modelSource": model_source,
+            })
+            break
+    if updated is None:
+        return False
+    graph.attempts = tuple(updated if item.attempt_id == attempt_id else item
+                           for item in graph.attempts)
+    graph.touch(now)
+    return True
 
 
 class GraphScheduler:
@@ -197,6 +232,9 @@ class GraphScheduler:
         run_node_id: str | None = None,
         session_id: str | None = None,
         now: float | None = None,
+        requested_model: str | None = None,
+        effective_model: str | None = None,
+        model_source: str = "session_default",
     ) -> TaskAttempt:
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("attempt_id must be a non-empty string")
@@ -217,6 +255,8 @@ class GraphScheduler:
             number=self.next_attempt_number(graph, task_id),
             status=TaskStatus.RUNNING, started_at=timestamp,
             run_node_id=run_node_id, session_id=session_id,
+            requested_model=requested_model, effective_model=effective_model,
+            model_source=model_source,
         )
         graph.attempts = (*graph.attempts, attempt)
         updated = TaskNode.from_dict({**node.to_dict(), "status": TaskStatus.RUNNING.value,
@@ -224,6 +264,23 @@ class GraphScheduler:
         graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
         graph.touch(timestamp)
         return attempt
+
+    def record_model_provenance(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        *,
+        requested_model: str | None,
+        effective_model: str | None,
+        model_source: str,
+        now: float | None = None,
+    ) -> None:
+        """T120/D-009: record resolved model provenance on a running attempt."""
+        record_model_provenance(
+            graph, attempt_id, requested_model=requested_model,
+            effective_model=effective_model, model_source=model_source,
+            now=self._now(now),
+        )
 
     def apply_result(
         self,

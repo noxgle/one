@@ -31,7 +31,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 8
+TASK_GRAPH_SCHEMA_VERSION = 9
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -135,6 +135,11 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    9: (
+        """ALTER TABLE attempts ADD COLUMN requested_model TEXT""",
+        """ALTER TABLE attempts ADD COLUMN effective_model TEXT""",
+        """ALTER TABLE attempts ADD COLUMN model_source TEXT""",
+    ),
     8: (
         """ALTER TABLE attempts ADD COLUMN external_effects_json TEXT""",
     ),
@@ -367,8 +372,9 @@ class TaskGraphStore:
                     graph_id, attempt_id, task_id, number, status, started_at, ended_at,
                     run_node_id, session_id, summary, error_summary, error_type,
                     external_state, timed_out, report_json, report_errors_json,
-                    report_verified, retry_disposition, external_effects_json
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    report_verified, retry_disposition, external_effects_json,
+                    requested_model, effective_model, model_source
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
@@ -383,6 +389,7 @@ class TaskGraphStore:
                     attempt.retry_disposition,
                     _json.dumps([dict(item) for item in attempt.external_effects], ensure_ascii=False)
                     if attempt.external_effects else None,
+                    attempt.requested_model, attempt.effective_model, attempt.model_source,
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
@@ -580,6 +587,13 @@ class TaskGraphStore:
                     if "external_effects_json" in item.keys() and item["external_effects_json"]
                     else ()
                 ),
+                requested_model=(item["requested_model"]
+                                 if "requested_model" in item.keys() else None),
+                effective_model=(item["effective_model"]
+                                 if "effective_model" in item.keys() else None),
+                model_source=(item["model_source"]
+                              if "model_source" in item.keys() and item["model_source"]
+                              else "session_default"),
             ))
         resolution_rows = conn.execute(
             "SELECT * FROM task_resolutions WHERE graph_id = ? ORDER BY created_at, resolution_id",

@@ -106,6 +106,7 @@ REFUSAL_RETRY_ERROR_TYPES = frozenset({"subagents_disabled", "RunCapacityExceede
 # A transient provider/API failure that exhausted (or had disabled) in-child
 # retries; the graph-level retry budget applies with retryBackoffSec.
 TRANSIENT_RETRY_ERROR_TYPES = frozenset({"SubagentTransientError"})
+MODEL_PROVENANCE_SOURCES = frozenset({"task", "preset", "session_default"})
 
 
 def attempt_counts_toward_budget(attempt: TaskAttempt) -> bool:
@@ -521,6 +522,10 @@ class TaskAttempt:
     report_verified: bool | None = None
     retry_disposition: str | None = None
     external_effects: tuple[dict[str, Any], ...] = ()
+    # T120/D-009 model provenance (derived, never mandatory)
+    requested_model: str | None = None
+    effective_model: str | None = None
+    model_source: str = "session_default"
 
     @property
     def report_status(self) -> str:
@@ -580,6 +585,13 @@ class TaskAttempt:
             {"tool": str(item.get("tool") or ""), "status": str(item.get("status") or "started")}
             for item in (self.external_effects or ()) if isinstance(item, dict)
         )[:64]
+        for field in ("requested_model", "effective_model"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or len(value) > 256):
+                raise ValueError(f"attempt {field} must be a string of at most 256 chars or None")
+        if self.model_source not in MODEL_PROVENANCE_SOURCES:
+            raise ValueError("attempt model_source must be one of: "
+                             + ", ".join(sorted(MODEL_PROVENANCE_SOURCES)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -591,6 +603,9 @@ class TaskAttempt:
             "externalState": self.external_state, "timedOut": self.timed_out,
             "retryDisposition": self.retry_disposition,
             "externalEffects": [dict(item) for item in self.external_effects],
+            "requestedModel": self.requested_model,
+            "effectiveModel": self.effective_model,
+            "modelSource": self.model_source,
             "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
             # T101: the report itself must survive the round trip; without it
             # apply_replan() rebuilds attempts without the payload and every
@@ -627,6 +642,10 @@ class TaskAttempt:
             external_effects=tuple(
                 item for item in (raw.get("externalEffects") or []) if isinstance(item, dict)
             ),
+            requested_model=raw.get("requestedModel", raw.get("requested_model")),
+            effective_model=raw.get("effectiveModel", raw.get("effective_model")),
+            model_source=str(raw.get("modelSource", raw.get("model_source", "session_default"))
+                             or "session_default"),
         )
 
 

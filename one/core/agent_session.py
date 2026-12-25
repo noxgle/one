@@ -491,8 +491,13 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
     if isinstance(attempts, list) and attempts:
         latest = attempts[-1] if isinstance(attempts[-1], dict) else {}
         out["attempts"] = len(attempts)
-        digest = {key: latest[key] for key in ("number", "status", "errorType", "retryDisposition")
-                  if latest.get(key) not in (None, "")}
+        digest = {key: latest[key] for key in (
+            "number", "status", "errorType", "retryDisposition",
+            "modelSource", "effectiveModel", "requestedModel",
+        ) if latest.get(key) not in (None, "")}
+        for key in ("requestedModel", "effectiveModel"):
+            if isinstance(digest.get(key), str) and len(digest[key]) > 120:
+                digest[key] = digest[key][:119] + "…"
         if digest:
             out["lastAttempt"] = digest
     for key in ("resultSummary", "errorSummary"):

@@ -146,3 +146,83 @@ async def test_capacity_refusal_in_execute_task_is_typed_and_consumes_no_budget(
     result = await dispatcher.execute_task(node, graph_id="g", revision=1, attempt_id="at-a1")
     assert result.ok is False and result.error_type == "RunCapacityExceeded"
     assert result.external_state == "none"
+
+
+def test_t120_model_provenance_task_preset_and_session_default(tmp_path: Path) -> None:
+    """T120/D-009: requested/effective model + source, no model field required."""
+    from one.core.task_dispatcher import resolve_spawn
+
+    # 1) no model, no preset -> session default
+    agent = _mk_agent(tmp_path, tools=["read", "bash", "finish", "spawn_subagent"])
+    spec = resolve_spawn(agent, {"task": "do work"})
+    assert spec.model_source == "session_default"
+    assert spec.requested_model is None
+    assert spec.effective_model == f"{agent.model.provider}/{agent.model.id}"
+
+    # 2) task-level model -> source task
+    spec = resolve_spawn(agent, {"task": "do work", "model": "openai/gpt-4o"})
+    assert spec.model_source == "task"
+    assert spec.requested_model == "openai/gpt-4o"
+    assert spec.effective_model == "openai/gpt-4o"
+
+    # 3) preset model -> source preset
+    presets = tmp_path / "presets"
+    presets.mkdir()
+    (presets / "focused.md").write_text(
+        "---\nversion: 1\nid: focused\nname: Focused\nmodel: openai/gpt-4o-mini\n"
+        "tools: [read, finish]\n---\nCHILD ROLE\n",
+        encoding="utf-8",
+    )
+    class _LoaderWithDir:
+        agent_dir = str(tmp_path)
+
+        def get_system_prompt(self, selected_tools=None):  # noqa: ANN001, ARG002
+            return "You are a coding agent."
+
+    agent.resource_loader = _LoaderWithDir()  # type: ignore[assignment]
+    spec = resolve_spawn(agent, {"task": "do work", "preset": "focused"})
+    assert spec.model_source == "preset"
+    assert spec.requested_model == "openai/gpt-4o-mini"
+    assert spec.effective_model == "openai/gpt-4o-mini"
+
+
+def test_t120_attempt_model_provenance_round_trips_and_survives_replan(tmp_path: Path) -> None:
+    """T120/D-009: three fields survive to_dict/from_dict and apply_replan."""
+    import time
+
+    from one.core.task_graph import TaskAttempt, TaskGraph, TaskNode, TaskStatus
+    from one.core.task_graph_scheduler import GraphScheduler
+
+    scheduler = GraphScheduler()
+    now = time.time()
+    graph = TaskGraph(
+        graph_id="g", session_id="s", title="G",
+        tasks=(TaskNode("a", "A", description="a", max_attempts=2, created_at=now, updated_at=now),),
+        revision=1,
+    )
+    attempt = scheduler.mark_dispatched(graph, "a", attempt_id="at-a1")
+    scheduler.record_model_provenance(
+        graph, "at-a1", requested_model="openai/gpt-4o",
+        effective_model="openai/gpt-4o", model_source="task",
+    )
+    stored = graph.attempt("at-a1")
+    assert (stored.requested_model, stored.effective_model, stored.model_source) == (
+        "openai/gpt-4o", "openai/gpt-4o", "task")
+    data = stored.to_dict()
+    assert data["requestedModel"] == "openai/gpt-4o"
+    assert data["effectiveModel"] == "openai/gpt-4o"
+    assert data["modelSource"] == "task"
+    restored = TaskAttempt.from_dict(data)
+    assert (restored.requested_model, restored.effective_model, restored.model_source) == (
+        "openai/gpt-4o", "openai/gpt-4o", "task")
+
+    # Replan copies attempts through to_dict/from_dict (T101); provenance survives.
+    replanned = TaskGraph.from_dict({
+        **graph.to_dict(),
+        "revision": 2,
+        "tasks": [TaskNode.from_dict({**graph.task("a").to_dict(), "status": TaskStatus.PENDING.value,
+                                      "description": "a2"}).to_dict()],
+    })
+    assert replanned.attempt("at-a1").model_source == "task"
+    assert replanned.attempt("at-a1").effective_model == "openai/gpt-4o"
+    assert attempt.task_id == "a"
