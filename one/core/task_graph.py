@@ -150,8 +150,12 @@ def classify_retry_disposition(
         return "not_applicable"
     if error_type in REFUSAL_RETRY_ERROR_TYPES:
         return "not_applicable"
-    if timed_out or cancelled or external_state == "unknown":
+    if cancelled or external_state == "unknown":
         return "unknown_external_state"
+    if timed_out:
+        # T116: a timeout with no started external effects is retryable; a
+        # timeout after an effecting tool remains unknown_external_state.
+        return "retryable" if external_state == "known" else "unknown_external_state"
     if error_type in PERMANENT_RETRY_ERROR_TYPES:
         return "permanent"
     # Both transient provider errors and unclassified runtime failures are
@@ -516,6 +520,7 @@ class TaskAttempt:
     report_errors: tuple[str, ...] = ()
     report_verified: bool | None = None
     retry_disposition: str | None = None
+    external_effects: tuple[dict[str, Any], ...] = ()
 
     @property
     def report_status(self) -> str:
@@ -571,6 +576,10 @@ class TaskAttempt:
         if self.retry_disposition is not None and self.retry_disposition not in RETRY_DISPOSITIONS:
             raise ValueError("attempt retry_disposition must be one of: "
                              + ", ".join(sorted(RETRY_DISPOSITIONS)))
+        self.external_effects = tuple(
+            {"tool": str(item.get("tool") or ""), "status": str(item.get("status") or "started")}
+            for item in (self.external_effects or ()) if isinstance(item, dict)
+        )[:64]
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -581,6 +590,7 @@ class TaskAttempt:
             "artifacts": [item.to_dict() for item in self.artifacts],
             "externalState": self.external_state, "timedOut": self.timed_out,
             "retryDisposition": self.retry_disposition,
+            "externalEffects": [dict(item) for item in self.external_effects],
             "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
             # T101: the report itself must survive the round trip; without it
             # apply_replan() rebuilds attempts without the payload and every
@@ -614,6 +624,9 @@ class TaskAttempt:
             report_errors=tuple(raw.get("reportErrors") or ()),
             report_verified=raw.get("reportVerified"),
             retry_disposition=raw.get("retryDisposition", raw.get("retry_disposition")),
+            external_effects=tuple(
+                item for item in (raw.get("externalEffects") or []) if isinstance(item, dict)
+            ),
         )
 
 
@@ -634,6 +647,8 @@ class TaskResult:
     report: dict[str, Any] | None = None
     report_errors: tuple[str, ...] = ()
     report_verified: bool | None = None
+    # T116: runtime record of external-side-effect tool calls in this attempt.
+    external_effects: tuple[dict[str, Any], ...] = ()
 
     @property
     def report_status(self) -> str:
@@ -647,6 +662,11 @@ class TaskResult:
         return "valid"
 
     def __post_init__(self) -> None:
+        effects = tuple(
+            {"tool": str(item.get("tool") or ""), "status": str(item.get("status") or "started")}
+            for item in (self.external_effects or ()) if isinstance(item, dict)
+        )[:64]
+        object.__setattr__(self, "external_effects", effects)
         if self.report is not None:
             if not isinstance(self.report, dict):
                 raise ValueError("TaskResult.report must be a dict or None")
@@ -684,6 +704,7 @@ class TaskResult:
             "cancelled": self.cancelled,
             "reportStatus": self.report_status,
             "reportErrors": list(self.report_errors),
+            "externalEffects": [dict(item) for item in self.external_effects],
         }
 
     @classmethod
@@ -725,8 +746,18 @@ class TaskResult:
                 external = "unknown"
         timed_out = bool(payload.get("timedOut")) or error_type in {"SubagentIdleTimeout", "SubagentMaxDuration", "SubagentTimeout"}
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
+        raw_effects = payload.get("externalEffects")
+        effects = tuple(item for item in raw_effects if isinstance(item, dict)) \
+            if isinstance(raw_effects, list) else ()
+        # T116: classification from runtime evidence, never from model text.
+        # An empty effect list together with a timeout/incomplete outcome means
+        # no external side effect was started -> known state and retryable;
+        # a started effect (or missing evidence) stays unknown.
         if timed_out:
-            external = "unknown"
+            external = "known" if isinstance(raw_effects, list) and not effects else "unknown"
+        if (error_type == "IncompleteExecution" and not timed_out and not cancelled
+                and isinstance(raw_effects, list) and not effects):
+            external = "known"
         # L3/T094: an older/over-broad "unknown" from the child lifecycle must
         # not hide a cleanly classified outcome: a finished goal-failure or a
         # transient provider error is known and inspectable.
@@ -755,6 +786,7 @@ class TaskResult:
             report_errors=tuple(validate_task_report(report)) if report is not None else (),
             report_verified=payload.get("reportVerified")
             if payload.get("reportVerified") in (None, True, False) else None,
+            external_effects=effects,
         )
 
 

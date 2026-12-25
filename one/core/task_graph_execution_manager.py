@@ -139,12 +139,28 @@ class TaskGraphExecutionManager:
         with contextlib.suppress(ValueError):
             self._expectations.remove(expectation)
 
+    def _emit_attempt_started(self, graph_id: str, task_id: str, attempt_id: str,
+                              resume_id: str | None) -> None:
+        """T118/D-006: a new attempt really started (after task_resumed)."""
+        emit = getattr(self.session, "_emit", None)
+        if not callable(emit):
+            return
+        try:
+            emit({
+                "type": "task_dispatch_attempt_started",
+                "graphId": graph_id, "taskId": task_id,
+                "attemptId": attempt_id, "resumeId": resume_id,
+            })
+        except Exception:
+            pass
+
     def notify_dispatch(self, graph_id: str, task_id: str, attempt_id: str) -> None:
         """Called by the executor right after a brand-new attempt is created."""
         for expectation in list(self._expectations):
             if expectation.matches(graph_id, task_id, attempt_id):
                 expectation.dispatched = True
                 expectation.event.set()
+                self._emit_attempt_started(graph_id, task_id, attempt_id, expectation.resume_id)
                 self._forget(expectation)
 
     def notify_task_result(self, graph_id: str, task_id: str, result: Any) -> None:
@@ -277,6 +293,8 @@ class TaskGraphExecutionManager:
                 for attempt in getattr(graph, "attempts_for", lambda _tid: ())(expectation.task_id):
                     if attempt.attempt_id not in expectation.baseline:
                         expectation.dispatched = True
+                        self._emit_attempt_started(graph_id, expectation.task_id,
+                                                   attempt.attempt_id, expectation.resume_id)
                         expectation.resolve(dispatched=True)
                         return
             if executor is None and not self.is_running(graph_id):

@@ -822,6 +822,10 @@ class AgentSession:
         #: used by the Task DAG artifact manifest (T085).  Runtime observation
         #: only: model text never adds entries here.
         self._touched_paths: list[str] = []
+        # T116: runtime evidence of external-side-effect operations started in
+        # this session (write/edit/bash/patch/MCP).  Used only to classify an
+        # IncompleteExecution; never taken from model text.
+        self._external_effects: list[dict[str, Any]] = []
         self._active_chat_tasks: set[asyncio.Task] = set()
         self._last_output_request: dict[str, Any] | None = None
         self._active_bash_tasks: set[asyncio.Task] = set()
@@ -3394,6 +3398,10 @@ class AgentSession:
             )
             if (tool_name not in self._active_tools and not internal_parent_input) or not self._tool_policy.permits(tool_name):
                 raise RuntimeError(f"Tool '{tool_name}' is disabled")
+            # T116: record the attempted external-effect operation before it
+            # runs; an unknown outcome afterwards must not be classified as
+            # "no external effects".
+            self._note_external_effect(tool_name, args if isinstance(args, dict) else {}, status="started")
             result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
             if result.get("ok", True) is True:
                 text = ""
@@ -4755,6 +4763,9 @@ class AgentSession:
                 child_external = "known"
             elif error_type == "SubagentProviderUnavailable":
                 child_external = "none"
+            elif error_type == "IncompleteExecution" and not sub._external_effects:  # noqa: SLF001
+                # T116: no effecting tool ran -> no external side effects.
+                child_external = "known"
             else:
                 child_external = "unknown"
             payload_out = {
@@ -4769,6 +4780,8 @@ class AgentSession:
                 "errorType": error_type,
                 "externalState": child_external,
                 "artifacts": sub._observed_artifacts(),  # noqa: SLF001
+                # T116: runtime evidence of effecting tools started by the child.
+                "externalEffects": getattr(sub, "_external_effects", []),
             }
             if isinstance(result.get("report"), dict):
                 payload_out["report"] = result["report"]
@@ -9240,6 +9253,25 @@ class AgentSession:
             if text.strip():
                 return text.strip()
         return None
+
+    EFFECTING_TOOLS = frozenset({"write", "edit", "apply_patch", "bash"})
+
+    def _note_external_effect(self, tool_name: str, args: dict[str, Any], *, status: str) -> None:
+        """Record that an effecting tool started/finished (T116)."""
+        if tool_name not in self.EFFECTING_TOOLS and not (
+            self._mcp_manager is not None and self._mcp_manager.has_tool(tool_name)
+        ):
+            return
+        self._external_effects.append({
+            "tool": tool_name, "status": status,
+            "at": time.time(),
+        })
+        if len(self._external_effects) > 64:
+            del self._external_effects[:-64]
+
+    def external_effect_records(self) -> list[dict[str, Any]]:
+        """Runtime-recorded external-side-effect tool calls of this session."""
+        return list(self._external_effects)
 
     def _note_touched_path(self, path: Any) -> None:
         """Record a runtime-observed file path for the artifact manifest."""

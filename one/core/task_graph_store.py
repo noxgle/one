@@ -31,7 +31,7 @@ from one.core.task_graph import (
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 7
+TASK_GRAPH_SCHEMA_VERSION = 8
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -135,6 +135,9 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
     # so a DAG node waiting for the parent has a discoverable, auditable record
     # even when the process restarts.
+    8: (
+        """ALTER TABLE attempts ADD COLUMN external_effects_json TEXT""",
+    ),
     7: (
         """ALTER TABLE graph_runs ADD COLUMN auto_execute INTEGER""",
     ),
@@ -364,8 +367,8 @@ class TaskGraphStore:
                     graph_id, attempt_id, task_id, number, status, started_at, ended_at,
                     run_node_id, session_id, summary, error_summary, error_type,
                     external_state, timed_out, report_json, report_errors_json,
-                    report_verified, retry_disposition
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    report_verified, retry_disposition, external_effects_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
@@ -378,6 +381,8 @@ class TaskGraphStore:
                     if attempt.report_errors else None,
                     None if attempt.report_verified is None else int(attempt.report_verified),
                     attempt.retry_disposition,
+                    _json.dumps([dict(item) for item in attempt.external_effects], ensure_ascii=False)
+                    if attempt.external_effects else None,
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
@@ -570,6 +575,11 @@ class TaskGraphStore:
                                  else bool(item["report_verified"])),
                 retry_disposition=(item["retry_disposition"]
                                    if "retry_disposition" in item.keys() else None),
+                external_effects=tuple(
+                    json.loads(item["external_effects_json"])
+                    if "external_effects_json" in item.keys() and item["external_effects_json"]
+                    else ()
+                ),
             ))
         resolution_rows = conn.execute(
             "SELECT * FROM task_resolutions WHERE graph_id = ? ORDER BY created_at, resolution_id",

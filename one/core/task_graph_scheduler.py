@@ -294,6 +294,7 @@ class GraphScheduler:
             "externalState": result.external_state if not result.ok else "none",
             "timedOut": result.timed_out,
             "retryDisposition": disposition,
+            "externalEffects": [dict(item) for item in result.external_effects],
             "report": result.report,
             "reportErrors": list(result.report_errors),
             "reportVerified": result.report_verified,
