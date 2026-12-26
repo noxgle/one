@@ -570,6 +570,35 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
                 "completedAttemptsWithoutCapturedEffectsHint",
             ) if key in metrics
         }
+        # The structured graph diagnostics are useful only if the Main Agent can
+        # see the predecessor and the root cause without reconstructing the chain.
+        # Keep a bounded sample in model-visible status text; full lists remain
+        # available from the structured RPC/TUI page.
+        block_diagnostic_fields = (
+            "taskId", "derived", "reason", "predecessorTaskId",
+            "rootCauseTaskId", "condition",
+        )
+        for key in ("blockedByFailureTasks", "blockedByConditionTasks"):
+            entries = metrics.get(key)
+            if not isinstance(entries, list):
+                continue
+            bounded_entries = []
+            for item in entries[:8]:
+                if not isinstance(item, dict):
+                    continue
+                bounded_row = {}
+                for field in block_diagnostic_fields:
+                    value = item.get(field)
+                    if value is None:
+                        continue
+                    if isinstance(value, str) and len(value) > 120:
+                        value = value[:119] + "…"
+                    bounded_row[field] = value
+                bounded_entries.append(bounded_row)
+            document["metrics"][key] = bounded_entries
+            omitted_count = max(0, len(entries) - len(bounded_entries))
+            if omitted_count:
+                document["metrics"][key + "OmittedCount"] = omitted_count
     states = page.get("states")
     if isinstance(states, dict):
         document["states"] = {
@@ -606,6 +635,21 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     document["textTruncated"] = True
     if fits():
         return dump()
+    # Keep counters/outcome even when the per-task block details do not fit.
+    # This step deliberately precedes dropping the metrics object as a whole.
+    metric_document = document.get("metrics")
+    if isinstance(metric_document, dict):
+        block_details_omitted = False
+        for key in ("blockedByFailureTasks", "blockedByConditionTasks"):
+            if key in metric_document:
+                metric_document.pop(key, None)
+                metric_document.pop(key + "OmittedCount", None)
+                block_details_omitted = True
+        if block_details_omitted:
+            document["blockedTaskDetailsOmittedForSize"] = True
+            document["textTruncated"] = True
+        if fits():
+            return dump()
     document.pop("metrics", None)
     document["textTruncated"] = True
     if fits():
