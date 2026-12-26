@@ -810,6 +810,19 @@ def apply_replan(
                     f"duplicate dependency edge: {dep.task_id} -> {dep.depends_on}"
                 )
             seen_in_request.add(edge)
+            existing = deps_by_edge.get(edge)
+            if existing is not None:
+                if existing.condition != dep.condition:
+                    raise GraphValidationError(
+                        "cannot change condition of existing dependency edge "
+                        f"{dep.task_id} -> {dep.depends_on}: "
+                        f"{existing.condition} -> {dep.condition}; clear the task's "
+                        "predecessors with updateTasks.dependsOn: [] before adding "
+                        "the edge with the new condition"
+                    )
+                # Re-declaring the same persisted edge with the same condition
+                # is idempotent; it must not replace or reinterpret the edge.
+                continue
             deps_by_edge[edge] = dep
     for edge in list(deps_by_edge):
         if edge[0] not in tasks or edge[1] not in tasks:
