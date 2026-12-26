@@ -8,6 +8,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG quickcheck follow-up (2026-12-26).** `task_graph_replan.updateTasks`
+  now accepts `dependsOn` for a pending task without attempt history, which the
+  tool schema already advertised: the given ids replace that task's outgoing
+  edges through the same unknown-reference, duplicate-pair, self-dependency and
+  cycle validation as the `dependencies` argument, while a task with recorded
+  attempts still fails with the D-002 history-protection message instead of
+  `has unsupported fields: dependsOn`.
+
 - **Task DAG repair plan (T100–T122, 2026-12-25)** — the 8-phase repair of the
   real-DAG test findings and the review follow-ups, additive and user-visible:
   - **`task_graph_resolve` / RPC `resolve_task` (T113).** Durable, auditable

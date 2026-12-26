@@ -215,6 +215,14 @@ behavior on an omitted `execute`. `execute: false` persists the plan without
 starting any work. The store refuses to write a snapshot older than the stored
 revision, so an in-flight executor cannot erase a replan.
 
+`updateTasks` can also rewire a pending task's `dependsOn`. The given ids (or
+`{dependsOn, condition}` entries) replace that task's outgoing edges, and the
+replacement runs the same validation as the `dependencies` argument: unknown
+references, self-dependencies, cycles and a pair already present in the request
+are rejected. An empty list clears the task's edges. Only a task without attempt
+history can be rewired this way (D-002); once attempts exist the change fails
+with `cannot change dependencies of task <id> with attempt history`.
+
 ### Graph worktree and model provenance
 
 `worktree: true` creates an isolated per-graph git worktree (T119, see the

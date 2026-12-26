@@ -637,6 +637,30 @@ class TaskGraphExecutor:
         return self.cancel_task(graph, task_id, reason=reason)
 
 
+def _expand_task_dependencies(task_id: Any, depends: Any, *, where: str) -> list[dict[str, Any]]:
+    """Normalize one task's ``dependsOn`` into dependency entries.
+
+    Accepts a single task id, a list of ids, or dicts carrying an optional
+    ``condition``.  Shared by ``addTasks`` and ``updateTasks`` so both reach the
+    same unknown-reference, duplicate-edge and cycle validation.
+    """
+    if isinstance(depends, str):
+        depends = [depends]
+    if not isinstance(depends, list):
+        raise GraphValidationError(f"{where}.dependsOn must be a list")
+    entries: list[dict[str, Any]] = []
+    for dependency in depends:
+        if isinstance(dependency, dict):
+            entries.append({
+                "taskId": task_id,
+                "dependsOn": dependency.get("dependsOn", dependency.get("depends_on", dependency.get("id"))),
+                "condition": dependency.get("condition", "success"),
+            })
+        else:
+            entries.append({"taskId": task_id, "dependsOn": dependency})
+    return entries
+
+
 def apply_replan(
     graph: TaskGraph,
     *,
@@ -675,6 +699,10 @@ def apply_replan(
                "mcpServers": "mcpServers", "mcp_servers": "mcpServers",
                "timeoutSec": "timeoutSec", "timeout_sec": "timeoutSec",
                "retryBackoffSec": "retryBackoffSec", "retry_backoff_sec": "retryBackoffSec"}
+    # D-002: rewiring ``dependsOn`` is legal only for a task without attempt
+    # history; those rewrites are collected here and validated as edges below,
+    # so ``validate_replan`` rejects them with the history-protection reason.
+    redependencies: dict[Any, Any] = {}
     for raw in update_tasks:
         if not isinstance(raw, dict):
             raise GraphValidationError("update_tasks entries must be objects")
@@ -683,7 +711,7 @@ def apply_replan(
             raise GraphValidationError(f"cannot update unknown task {task_id}")
         if "taskId" in raw and raw.get("taskId") not in (None, task_id):
             raise GraphValidationError(f"update_tasks cannot change taskId {task_id}")
-        unknown = sorted(set(raw) - {"id", "taskId", *mapping})
+        unknown = sorted(set(raw) - {"id", "taskId", "dependsOn", "depends_on", *mapping})
         if unknown:
             raise GraphValidationError(
                 f"update_tasks[{task_id}] has unsupported fields: {', '.join(unknown)}"
@@ -699,6 +727,8 @@ def apply_replan(
         # Status is never editable through replan; an existing terminal status
         # stays terminal (validate_replan also rejects any reset to pending).
         tasks[task_id] = merged
+        if "dependsOn" in raw or "depends_on" in raw:
+            redependencies[task_id] = raw.get("dependsOn", raw.get("depends_on"))
     dependencies = list(dependencies or [])
     next_order = max((task.get("order", 0) for task in tasks.values()), default=-1) + 1
     for offset, raw in enumerate(add_tasks):
@@ -727,25 +757,20 @@ def apply_replan(
         tasks[node.task_id] = node.to_dict()
         depends = raw.get("dependsOn", raw.get("depends_on", raw.get("dependencies")))
         if depends:
-            if isinstance(depends, str):
-                depends = [depends]
-            if not isinstance(depends, list):
-                raise GraphValidationError(f"tasks[{task_id}].dependsOn must be a list")
-            for dependency in depends:
-                if isinstance(dependency, dict):
-                    dependencies.append({
-                        "taskId": task_id,
-                        "dependsOn": dependency.get("dependsOn", dependency.get("depends_on", dependency.get("id"))),
-                        "condition": dependency.get("condition", "success"),
-                    })
-                else:
-                    dependencies.append({"taskId": task_id, "dependsOn": dependency})
+            dependencies.extend(
+                _expand_task_dependencies(task_id, depends, where=f"tasks[{task_id}]"))
     deps_by_edge: dict[tuple[str, str], TaskDependency] = {
         (dep.task_id, dep.depends_on): dep for dep in graph.dependencies
     }
     for task_id in remove_tasks:
         deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items()
                         if edge[0] != task_id and edge[1] != task_id}
+    for rewired_id, depends_value in redependencies.items():
+        # An `updateTasks.dependsOn` rewrite replaces that task's outgoing edges;
+        # the replacements run through the same validation as ``dependencies``.
+        deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items() if edge[0] != rewired_id}
+        dependencies.extend(
+            _expand_task_dependencies(rewired_id, depends_value, where=f"update_tasks[{rewired_id}]"))
     # Existing dependency edges on removed/updated nodes are validated below.
     seen_in_request: set[tuple[str, str]] = set()
     for index, raw in enumerate(dependencies or []):

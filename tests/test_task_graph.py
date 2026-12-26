@@ -307,3 +307,63 @@ def test_t101_attempt_report_round_trip_and_replan_after_attempt_with_report() -
     # Real rewrites of attempt history are still refused.
     with pytest.raises(Exception, match="cannot update active or completed task a"):
         apply_replan(graph, update_tasks=[{"id": "a", "title": "A2"}])
+
+
+def test_replan_update_tasks_can_rewire_pending_depends_on() -> None:
+    """D-002 contract: ``updateTasks.dependsOn`` rewires a pending task that has
+    no attempt history (the field is advertised by the tool schema)."""
+    from one.core.task_graph_executor import apply_replan
+
+    graph = build_graph("s", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        {"id": "c", "title": "C", "description": "c"},
+    ])
+    replanned = apply_replan(graph, update_tasks=[{"id": "b", "maxAttempts": 3, "dependsOn": ["c"]}])
+    assert {(dep.task_id, dep.depends_on, dep.condition) for dep in replanned.dependencies} == {("b", "c", "success")}
+    assert replanned.revision == graph.revision + 1
+    assert replanned.task("b").max_attempts == 3
+
+    # An explicit empty list clears the task's edges; one id is accepted like everywhere else.
+    assert apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": []}]).dependencies == ()
+    assert [dep.depends_on for dep in
+            apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": "c"}]).dependencies] == ["c"]
+    assert [dep.condition for dep in
+            apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": [{"dependsOn": "c", "condition": "failed"}]}]
+                         ).dependencies] == ["failed"]
+
+    # Rewired edges go through the same static checks as ``dependencies``.
+    with pytest.raises(Exception, match="unknown dependency reference: b -> nope"):
+        apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": ["nope"]}])
+    with pytest.raises(Exception, match="self-dependency is not allowed"):
+        apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": ["b"]}])
+    with pytest.raises(Exception, match="task graph contains a cycle: a -> b -> a"):
+        apply_replan(graph, update_tasks=[{"id": "a", "dependsOn": ["b"]}])
+    with pytest.raises(Exception, match="duplicate dependency edge: b -> c"):
+        apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": ["c"]}],
+                     dependencies=[{"taskId": "b", "dependsOn": "c"}])
+    with pytest.raises(Exception, match="update_tasks\\[b\\].dependsOn must be a list"):
+        apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": 5}])
+    # Unknown fields are still rejected for what they are.
+    with pytest.raises(Exception, match="has unsupported fields: status"):
+        apply_replan(graph, update_tasks=[{"id": "b", "status": "completed"}])
+
+
+def test_replan_update_tasks_depends_on_stays_blocked_for_attempt_history() -> None:
+    """D-002: the same rewrite on a task with attempt history fails with the
+    history-protection reason, not with 'unsupported fields'."""
+    from one.core.task_graph_executor import apply_replan
+
+    graph = build_graph("s", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        {"id": "c", "title": "C", "description": "c"},
+    ])
+    graph.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.INTERRUPTED.value,
+                            "externalState": "known"}) if task.task_id == "b" else task
+        for task in graph.tasks
+    )
+    graph.attempts = (TaskAttempt("at-b1", "b", 1, status=TaskStatus.INTERRUPTED, external_state="known"),)
+    with pytest.raises(Exception, match="cannot change dependencies of task b with attempt history"):
+        apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": ["c"]}])
