@@ -8,6 +8,18 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG Issue #87 follow-up (2026-12-26).** The model-visible
+  `task_graph_status` text now includes bounded `blockedByFailureTasks` and
+  `blockedByConditionTasks` rows, including `predecessorTaskId` and
+  `rootCauseTaskId`; at most eight rows per class are included and the size
+  ladder sheds these details before it drops aggregate metrics, marking
+  `blockedTaskDetailsOmittedForSize` when needed. `task_graph_replan` now treats
+  `dependencies` as additive: an identical persisted edge declaration is
+  idempotent, while a different condition for the same `(taskId, dependsOn)`
+  pair is rejected without persisting a new revision. A condition change is an
+  explicit two-step replan (clear the predecessor set, then add the desired
+  edge set), still protected by D-002 attempt history.
+
 - **Task DAG live-test follow-up (2026-12-26).** A real 7-node DAG run (and the
   error/replan/concurrency probes around it) turned into a set of additive fixes:
   a `maxConcurrent` above the session child limit is now explicit - `maxConcurrent`
