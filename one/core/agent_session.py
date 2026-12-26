@@ -641,9 +641,9 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     if isinstance(metric_document, dict):
         block_details_omitted = False
         for key in ("blockedByFailureTasks", "blockedByConditionTasks"):
-            if key in metric_document:
-                metric_document.pop(key, None)
-                metric_document.pop(key + "OmittedCount", None)
+            details = metric_document.pop(key, None)
+            metric_document.pop(key + "OmittedCount", None)
+            if details:
                 block_details_omitted = True
         if block_details_omitted:
             document["blockedTaskDetailsOmittedForSize"] = True
