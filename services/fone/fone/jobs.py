@@ -806,10 +806,10 @@ class JobManager:
 
     async def _run_job_inner(self, job: Job) -> None:
         async with self._semaphore:
-            # _consume checks this too, but acquiring the global semaphore
-            # awaits: abort may happen after that check and before this slot
-            # is obtained.
-            if job.status == JobStatus.ABORTED:
+            # SQLite returns a separate Job to abort(). Check the stored status
+            # after both the session queue and the global slot wait.
+            current = self.store.get(job.job_id)
+            if current is None or current.status != JobStatus.QUEUED:
                 return
             job.status, job.started_at = JobStatus.RUNNING, self._time()
             self.store.save(job)
