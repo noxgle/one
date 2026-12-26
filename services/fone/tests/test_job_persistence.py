@@ -9,6 +9,7 @@ from collections.abc import Iterator
 from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
+import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -58,6 +59,7 @@ def _client(
     *extra: str,
     max_transcript_bytes: int = 5 * 1024 * 1024,
     event_flush_interval: float = 0.02,
+    max_running_jobs: int = 8,
 ) -> Iterator[tuple[TestClient, JobManager, SessionRegistry, SQLiteStore]]:
     """Aplikacja testowa z trwałym magazynem jobów na wspólnej DB."""
     sqlite_store = SQLiteStore(tmp_path)
@@ -88,6 +90,7 @@ def _client(
         one_home_dir=tmp_path / "one-home",
         worker_factory=factory,
         event_flush_interval=event_flush_interval,
+        max_running_jobs=max_running_jobs,
     )
 
     @asynccontextmanager
@@ -197,6 +200,37 @@ def test_job_is_readable_from_database_after_restart(tmp_path: Path) -> None:
         assert data["events_count"] == expected_count
         assert len(data["transcript"]) == expected_count
         assert data["transcript_truncated"] is False
+
+
+@pytest.mark.parametrize("same_session", [True, False], ids=["session-queue", "global-slot"])
+def test_abort_queued_job_survives_queue_drain(tmp_path: Path, same_session: bool) -> None:
+    release = tmp_path / "release"
+    with _client(tmp_path, "--hang", "--hang-until", str(release), max_running_jobs=1) as (
+        client, _, _, sqlite_store,
+    ):
+        first_sid = _create_session(client)
+        first = _submit(client, first_sid, "block the only slot")
+        _wait_event_count(sqlite_store.db_path, first)
+
+        sid = first_sid if same_session else _create_session(client)
+        queued = _submit(client, sid, "cancel me")
+        assert client.get(f"/v1/jobs/{queued}").json()["status"] == "queued"
+        response = client.post(f"/v1/jobs/{queued}/abort")
+        assert response.status_code == 202
+        assert response.json()["status"] == "aborted"
+
+        assert client.post(f"/v1/jobs/{first}/abort").status_code == 202
+        release.touch()
+        assert _wait_job(client, first)["status"] == "aborted"
+        # Następny job w tej samej sesji kończy się dopiero po obsłużeniu kolejki.
+        following = _submit(client, sid, "after cancellation")
+        assert _wait_job(client, following)["status"] == "succeeded"
+
+        saved = client.get(f"/v1/jobs/{queued}?include_transcript=true").json()
+        assert saved["status"] == "aborted"
+        assert saved.get("started_at") is None
+        assert saved["events_count"] == 0
+        assert saved["transcript"] == []
 
 
 # ── Zapis przyrostowy i recovery ──────────────────────────────────────────

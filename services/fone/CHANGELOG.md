@@ -160,6 +160,10 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Fixed
 
+- **Anulowanie oczekującego joba przy użyciu SQLite** (issue #69). Job anulowany
+  w kolejce sesji lub podczas oczekiwania na globalny semafor pozostaje w stanie
+  `aborted`. Jego prompt nie trafia do workera.
+
 - **Awaria agenta nie udaje awarii providera** (issue #58). Martwy worker sesji był
   raportowany jako `failed` / `upstream_error`, a `_record_model_outcome()` liczył go
   do `model_health()`, więc `GET /ready` meldował `model_reachable: false` z powodem
