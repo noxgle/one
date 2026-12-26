@@ -311,7 +311,9 @@ def test_t101_attempt_report_round_trip_and_replan_after_attempt_with_report() -
 
 def test_replan_update_tasks_can_rewire_pending_depends_on() -> None:
     """D-002 contract: ``updateTasks.dependsOn`` rewires a pending task that has
-    no attempt history (the field is advertised by the tool schema)."""
+    no attempt history (the field is advertised by the tool schema).  The ids are
+    predecessors: they replace this task's own incoming ``taskId -> dependsOn``
+    edges and never the edges of the tasks that depend on it."""
     from one.core.task_graph_executor import apply_replan
 
     graph = build_graph("s", [
@@ -324,10 +326,24 @@ def test_replan_update_tasks_can_rewire_pending_depends_on() -> None:
     assert replanned.revision == graph.revision + 1
     assert replanned.task("b").max_attempts == 3
 
+    # Dependents keep their own edges: rewiring b leaves a's and c's predecessors.
+    graph_with_dependents = build_graph("s2", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        {"id": "c", "title": "C", "description": "c"},
+        {"id": "d", "title": "D", "description": "d", "dependsOn": ["b", "c"]},
+    ])
+    rewired = apply_replan(graph_with_dependents, update_tasks=[{"id": "b", "dependsOn": ["c"]}])
+    assert sorted((dep.task_id, dep.depends_on) for dep in rewired.dependencies) == [
+        ("b", "c"), ("d", "b"), ("d", "c"),
+    ]
+
     # An explicit empty list clears the task's edges; one id is accepted like everywhere else.
     assert apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": []}]).dependencies == ()
     assert [dep.depends_on for dep in
             apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": "c"}]).dependencies] == ["c"]
+    # A `{dependsOn, condition}` entry is accepted by the same expansion `addTasks`
+    # uses: a tolerated superset of the id/list forms the argument schema advertises.
     assert [dep.condition for dep in
             apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": [{"dependsOn": "c", "condition": "failed"}]}]
                          ).dependencies] == ["failed"]
@@ -347,6 +363,41 @@ def test_replan_update_tasks_can_rewire_pending_depends_on() -> None:
     # Unknown fields are still rejected for what they are.
     with pytest.raises(Exception, match="has unsupported fields: status"):
         apply_replan(graph, update_tasks=[{"id": "b", "status": "completed"}])
+
+
+def test_replan_rejects_duplicate_update_tasks_entries_for_one_task() -> None:
+    """``updateTasks`` carries one entry per task id: a repeated entry is a refusal,
+    not a silent merge, exactly like `duplicate task_id` in addTasks and the
+    duplicate-edge rule in dependencies."""
+    from one.core.task_graph_executor import apply_replan
+
+    graph = build_graph("s", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        {"id": "c", "title": "C", "description": "c"},
+    ])
+    # Two entries that would be merged field-by-field.
+    with pytest.raises(Exception, match="duplicate update_tasks entry for task b"):
+        apply_replan(graph, update_tasks=[
+            {"id": "b", "title": "B2", "maxAttempts": 2},
+            {"id": "b", "dependsOn": ["c"]},
+        ])
+    # Two `dependsOn` rewrites: the last one must not quietly win.
+    with pytest.raises(Exception, match="duplicate update_tasks entry for task b"):
+        apply_replan(graph, update_tasks=[
+            {"id": "b", "dependsOn": ["c"]},
+            {"id": "b", "dependsOn": []},
+        ])
+    # The `id`/`taskId` spellings name the same task.
+    with pytest.raises(Exception, match="duplicate update_tasks entry for task b"):
+        apply_replan(graph, update_tasks=[{"id": "b", "title": "B2"}, {"taskId": "b", "title": "B3"}])
+    # Distinct task ids remain accepted, including a rewire next to a field update.
+    updated = apply_replan(graph, update_tasks=[
+        {"id": "a", "title": "A2"},
+        {"id": "b", "title": "B2", "dependsOn": ["c"]},
+    ])
+    assert updated.task("a").title == "A2" and updated.task("b").title == "B2"
+    assert [(dep.task_id, dep.depends_on) for dep in updated.dependencies] == [("b", "c")]
 
 
 def test_replan_update_tasks_depends_on_stays_blocked_for_attempt_history() -> None:

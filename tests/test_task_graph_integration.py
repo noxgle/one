@@ -1015,6 +1015,76 @@ async def test_replan_execute_false_never_runs_work(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_replan_rewire_moves_which_predecessor_gates_the_task() -> None:
+    """Scheduler contract of ``updateTasks.dependsOn``: the new predecessor gates the
+    task and the old predecessor - even a failed one - stops affecting readiness.
+
+    A fails, so B is failure-blocked and never starts.  The replan gives B a new
+    predecessor C.  B must then wait for C, must not be dispatched before C
+    finishes, and must stop being blocked by A.  A keeps its attempt history.
+    """
+    from one.core.task_graph_scheduler import GraphScheduler
+    from one.core.task_graph_validator import derived_states
+
+    started: list[str] = []
+
+    class _Dispatcher:
+        def dispatch_paused_reason(self):  # noqa: ANN201
+            return None
+
+        def capacity_limit(self) -> int:
+            return 4
+
+        def budget_blocks_dispatch(self) -> bool:
+            return False
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            started.append(task.task_id)
+            if task.task_id == "a":
+                return TaskResult(ok=False, error_summary="a failed")
+            return TaskResult(ok=True, summary=f"{task.task_id} done")
+
+    executor = TaskGraphExecutor(object(), store=None, dispatcher=_Dispatcher())  # type: ignore[arg-type]
+    graph = build_graph("rewire-session", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+    ])
+    first = await executor.run_graph(graph)
+    assert first["finished"] is True
+    assert started == ["a"]
+    assert graph.task("a").status is TaskStatus.FAILED
+    assert graph.task("b").status is TaskStatus.PENDING
+    states = derived_states(graph)
+    assert states["b"]["derived"] == "blocked_by_failure"
+    assert states["b"]["dependencies"] == ["a"]
+    assert GraphScheduler().get_ready_tasks(graph) == []
+
+    # The rewire replaces only B's own predecessor edges.
+    replanned = apply_replan(
+        graph,
+        add_tasks=[{"id": "c", "title": "C", "description": "c"}],
+        update_tasks=[{"id": "b", "dependsOn": ["c"]}],
+    )
+    assert [(dep.task_id, dep.depends_on) for dep in replanned.dependencies] == [("b", "c")]
+    assert replanned.revision == graph.revision + 1
+    states = derived_states(replanned)
+    # A's recorded failure no longer blocks B; the new predecessor does.
+    assert states["b"]["derived"] == "blocked" and states["b"]["reason"] == "waiting_for:c"
+    assert states["b"]["dependencies"] == ["c"]
+    assert [task.task_id for task in GraphScheduler().get_ready_tasks(replanned)] == ["c"]
+
+    second = await executor.run_graph(replanned)
+    assert second["finished"] is True
+    # B is dispatched only after C completed; A is never dispatched again.
+    assert started == ["a", "c", "b"]
+    assert replanned.task("c").status is TaskStatus.COMPLETED
+    assert replanned.task("b").status is TaskStatus.COMPLETED
+    assert replanned.task("a").status is TaskStatus.FAILED
+    assert len(replanned.attempts_for("a")) == 1
+    assert len(replanned.attempts_for("b")) == 1
+
+
+@pytest.mark.asyncio
 async def test_manager_keeps_one_run_per_graph(tmp_path: Path) -> None:
     """T080: a second start reuses the live run instead of starting another."""
     from one.core.task_graph_execution_manager import TaskGraphExecutionManager

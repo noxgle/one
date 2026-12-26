@@ -643,6 +643,10 @@ def _expand_task_dependencies(task_id: Any, depends: Any, *, where: str) -> list
     Accepts a single task id, a list of ids, or dicts carrying an optional
     ``condition``.  Shared by ``addTasks`` and ``updateTasks`` so both reach the
     same unknown-reference, duplicate-edge and cycle validation.
+
+    Every entry names one predecessor of ``task_id`` (the stored edge is
+    ``taskId -> dependsOn``), so a rewrite touches this task's incoming
+    dependency edges and never the tasks that depend on it.
     """
     if isinstance(depends, str):
         depends = [depends]
@@ -673,6 +677,10 @@ def apply_replan(
 
     Active (running) and completed tasks, their dependencies and all recorded
     attempts are immutable; only pending/not-yet-started parts may change.
+
+    ``updateTasks[].dependsOn`` replaces the predecessors of one pending task
+    (its own ``taskId -> dependsOn`` edges) and only while that task has no
+    attempt history (D-002); the edges of its dependents are never touched.
     """
     add_tasks = list(add_tasks or [])
     update_tasks = list(update_tasks or [])
@@ -703,12 +711,20 @@ def apply_replan(
     # history; those rewrites are collected here and validated as edges below,
     # so ``validate_replan`` rejects them with the history-protection reason.
     redependencies: dict[Any, Any] = {}
+    seen_update_ids: set[Any] = set()
     for raw in update_tasks:
         if not isinstance(raw, dict):
             raise GraphValidationError("update_tasks entries must be objects")
         task_id = raw.get("id", raw.get("taskId"))
         if task_id not in tasks:
             raise GraphValidationError(f"cannot update unknown task {task_id}")
+        if task_id in seen_update_ids:
+            # One entry per task id, exactly like `duplicate task_id` for
+            # add_tasks and `duplicate dependency edge` for dependencies:
+            # silently merging two entries (or letting a second `dependsOn`
+            # win) hides what the caller actually asked for.
+            raise GraphValidationError(f"duplicate update_tasks entry for task {task_id}")
+        seen_update_ids.add(task_id)
         if "taskId" in raw and raw.get("taskId") not in (None, task_id):
             raise GraphValidationError(f"update_tasks cannot change taskId {task_id}")
         unknown = sorted(set(raw) - {"id", "taskId", "dependsOn", "depends_on", *mapping})
@@ -766,8 +782,10 @@ def apply_replan(
         deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items()
                         if edge[0] != task_id and edge[1] != task_id}
     for rewired_id, depends_value in redependencies.items():
-        # An `updateTasks.dependsOn` rewrite replaces that task's outgoing edges;
-        # the replacements run through the same validation as ``dependencies``.
+        # `updateTasks.dependsOn` replaces this task's predecessors (its own
+        # ``taskId -> dependsOn`` edges).  Edges belonging to tasks that depend
+        # on it stay in place, and the replacements run through the same
+        # validation as ``dependencies``.
         deps_by_edge = {edge: dep for edge, dep in deps_by_edge.items() if edge[0] != rewired_id}
         dependencies.extend(
             _expand_task_dependencies(rewired_id, depends_value, where=f"update_tasks[{rewired_id}]"))

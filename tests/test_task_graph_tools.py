@@ -891,3 +891,51 @@ async def test_quickcheck_replan_update_tasks_depends_on_rewires_pending_task(tm
     assert blocked["ok"] is False and blocked["errorType"] == "InvalidTaskGraphReplan"
     assert "with attempt history" in blocked["error"] and "unsupported fields" not in blocked["error"]
     assert load_task_graph(agent, graph_id).revision == revision_after_rewire
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_replan_rejects_duplicate_update_tasks_entries(tmp_path: Path) -> None:
+    """One ``updateTasks`` entry per task id: a repeated entry is refused with a
+    readable reason, persists no revision, and is never merged field-by-field."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b", "dependsOn": ["a"]},
+            {"id": "c", "title": "C", "description": "do c"},
+        ],
+    })
+    graph_id = created["graphId"]
+    revision = load_task_graph(agent, graph_id).revision
+
+    refused = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "maxAttempts": 3}, {"id": "b", "dependsOn": ["c"]}],
+    })
+    assert refused["ok"] is False and refused["errorType"] == "InvalidTaskGraphReplan"
+    assert "duplicate update_tasks entry for task b" in refused["error"]
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    assert stored.revision == revision
+    # Neither half was applied: no merge, no rewire, no new revision.
+    assert {(dep.task_id, dep.depends_on) for dep in stored.dependencies} == {("b", "a")}
+    assert stored.task("b").max_attempts == 1
+
+    # Distinct task ids in one call stay accepted, rewire and field update together.
+    accepted = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "maxAttempts": 3, "dependsOn": ["c"]}, {"id": "c", "title": "C2"}],
+    })
+    assert accepted["ok"] is True, accepted
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    assert stored.revision == revision + 1
+    assert {(dep.task_id, dep.depends_on) for dep in stored.dependencies} == {("b", "c")}
+    assert stored.task("b").max_attempts == 3 and stored.task("c").title == "C2"

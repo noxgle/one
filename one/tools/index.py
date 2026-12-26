@@ -258,7 +258,7 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_replan": ToolDef(
         "task_graph_replan",
-        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
+        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks? (one entry per task id; dependsOn replaces that task's predecessors), removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
         task_graph_replan_tool,
         {"type":"object","properties":{
             "graphId":{"type":"string","minLength":1},
@@ -281,7 +281,7 @@ all_tools: dict[str, ToolDef] = {
                 "title":{"type":"string","minLength":1},
                 "description":{"type":"string","minLength":1},
                 "dependsOn":{"oneOf":[{"type":"string","minLength":1},
-                    {"type":"array","minItems":1,"items":{"type":"string","minLength":1}}]},
+                    {"type":"array","items":{"type":"string","minLength":1}}]},
                 "priority":{"type":"integer"},"maxAttempts":{"type":"integer","minimum":1,"maximum":5},
                 "preset":{"type":"string"},"model":{"type":"string"},
                 "tools":{"type":"array","minItems":1,"items":{"type":"string"}},
