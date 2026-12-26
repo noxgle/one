@@ -402,6 +402,7 @@ def test_replan_dependencies_do_not_silently_change_persisted_edge_condition() -
         ("b", "a", "completed"),
     ]
 
+
 def test_replan_rejects_duplicate_update_tasks_entries_for_one_task() -> None:
     """``updateTasks`` carries one entry per task id: a repeated entry is a refusal,
     not a silent merge, exactly like `duplicate task_id` in addTasks and the
