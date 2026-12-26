@@ -418,3 +418,36 @@ def test_replan_update_tasks_depends_on_stays_blocked_for_attempt_history() -> N
     graph.attempts = (TaskAttempt("at-b1", "b", 1, status=TaskStatus.INTERRUPTED, external_state="known"),)
     with pytest.raises(Exception, match="cannot change dependencies of task b with attempt history"):
         apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": ["c"]}])
+
+
+def test_attempt_budget_boundary_is_identical_for_construction_and_mutation() -> None:
+    """Live Task DAG test follow-up: a mutation cannot reach a rejected max_attempts.
+
+    Live Task DAG test found the tool path rejecting `maxAttempts: 9` while an
+    in-place mutation of the mutable dataclass stored 9 into the graph.
+    """
+    from dataclasses import replace
+
+    message = f"task max_attempts must be an integer between 1 and {MAX_ATTEMPTS_PER_TASK}"
+    node = TaskNode("a", "A", description="do a", max_attempts=3)
+    assert node.max_attempts == 3
+    node.max_attempts = MAX_ATTEMPTS_PER_TASK  # a legal widening stays possible
+    assert node.max_attempts == MAX_ATTEMPTS_PER_TASK
+
+    with pytest.raises(ValueError, match=message):
+        node.max_attempts = MAX_ATTEMPTS_PER_TASK + 1
+    assert node.max_attempts == MAX_ATTEMPTS_PER_TASK  # rejected assignment changes nothing
+    with pytest.raises(ValueError, match=message):
+        node.max_attempts = 0
+    with pytest.raises(ValueError, match=message):
+        node.max_attempts = True
+    with pytest.raises(ValueError, match=message):
+        TaskNode("a", "A", description="do a", max_attempts=MAX_ATTEMPTS_PER_TASK + 1)
+    with pytest.raises(ValueError, match=message):
+        replace(node, max_attempts=MAX_ATTEMPTS_PER_TASK + 1)
+
+    graph = TaskGraph("g", "s", tasks=(node,))
+    graph.replace_task(node)
+    assert graph.task("a").max_attempts == MAX_ATTEMPTS_PER_TASK
+    with pytest.raises(ValueError, match=message):
+        TaskNode.from_dict({**node.to_dict(), "maxAttempts": 99})
