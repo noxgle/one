@@ -491,8 +491,23 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
     if isinstance(attempts, list) and attempts:
         latest = attempts[-1] if isinstance(attempts[-1], dict) else {}
         out["attempts"] = len(attempts)
-        digest = {key: latest[key] for key in ("number", "status", "errorType", "retryDisposition")
-                  if latest.get(key) not in (None, "")}
+        digest = {key: latest[key] for key in (
+            "number", "status", "errorType", "retryDisposition",
+            "modelSource", "effectiveModel", "requestedModel",
+            "retryAfterSec", "externalState",
+        ) if latest.get(key) not in (None, "")}
+        artifacts = latest.get("artifacts")
+        effects = latest.get("externalEffects")
+        if isinstance(artifacts, list) and artifacts:
+            digest["artifactCount"] = len(artifacts)
+        if isinstance(effects, list) and effects:
+            digest["effectCount"] = len(effects)
+        if (artifacts or effects) and latest.get("status") != "completed":
+            digest["sideEffects"] = True
+            digest["unclosed"] = True
+        for key in ("requestedModel", "effectiveModel"):
+            if isinstance(digest.get(key), str) and len(digest[key]) > 120:
+                digest[key] = digest[key][:119] + "…"
         if digest:
             out["lastAttempt"] = digest
     for key in ("resultSummary", "errorSummary"):
@@ -506,7 +521,7 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     meta = {key: page[key] for key in (
         "available", "graphId", "revision", "stale", "totalTasks", "offset", "limit",
         "nextOffset", "hasMore", "totalDependencies", "dependenciesTruncated",
-        "pageInstruction",
+        "pageInstruction", "finished", "outcome", "resolutions",
     ) if key in page}
     # ``truncated`` is overloaded by the generic payload cap; the page meaning
     # is ``hasMore``.  Keep it explicit so "more tasks" is never confused with
@@ -517,6 +532,28 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
         "statusCounts": page.get("statusCounts") or {},
         "tasks": [],
     }
+    # The model needs the effective concurrency and the key diagnostics in the
+    # visible text; they are bounded to a small fixed subset so the T104 size
+    # cap still holds (dropped below if the document would not fit).
+    capacity = page.get("capacity")
+    if isinstance(capacity, dict):
+        document["capacity"] = {
+            key: capacity[key] for key in (
+                "effectiveMaxConcurrent", "graphMaxConcurrent",
+                "effectiveGraphMaxConcurrent", "activeChildren",
+                "runMaxActiveSubagents", "reloadContract",
+            ) if key in capacity
+        }
+    metrics = page.get("metrics")
+    if isinstance(metrics, dict):
+        document["metrics"] = {
+            key: metrics[key] for key in (
+                "outcome", "attemptCount", "retryCount", "readyCount",
+                "blockedByFailure", "blockedByCondition", "unknownExternalState",
+                "retryDispositionCounts", "attemptsWithSideEffects",
+                "sideEffectsHint",
+            ) if key in metrics
+        }
     states = page.get("states")
     if isinstance(states, dict):
         document["states"] = {
@@ -533,32 +570,86 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
              "condition": item.get("condition")}
             for item in deps if isinstance(item, dict)
         ]
-    text = json.dumps(document, ensure_ascii=False)
-    if len(text) <= limit:
-        return text
-    # Drop derived-state detail first, then shrink task rows, then cut the tail
-    # of the task list while still reporting how many were omitted.
+
+    def dump() -> str:
+        return json.dumps(document, ensure_ascii=False)
+
+    def fits() -> bool:
+        return len(dump()) <= limit
+
+    if fits():
+        return dump()
+    # T104: shed detail in a fixed, measured order; never slice serialized
+    # JSON.  Each step is re-serialized and re-measured.
     document.pop("states", None)
+    document["omittedDetail"] = "states omitted for size; read the structured page or evidence"
+    document["textTruncated"] = True
+    if fits():
+        return dump()
     document.pop("dependencies", None)
-    document["omittedDetail"] = "states/dependencies omitted for size; read the structured page or evidence"
-    text = json.dumps(document, ensure_ascii=False)
-    if len(text) <= limit:
-        return text
-    for key in ("resultSummary", "errorSummary"):
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    document.pop("metrics", None)
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    document.pop("capacity", None)
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Shrink/lop per-row heavy fields while keeping the identity fields.
+    heavy_keys = ("resultSummary", "errorSummary", "lastAttempt", "tools", "mcpServers")
+    for cap in (240, 120, 60):
         for row in document["tasks"]:
-            if key in row:
-                row[key] = row[key][:80] + "…"
-    text = json.dumps(document, ensure_ascii=False)
+            for key in heavy_keys:
+                value = row.get(key)
+                if isinstance(value, str) and len(value) > cap:
+                    row[key] = value[: cap - 1] + "…"
+                elif isinstance(value, list):
+                    row[key] = [str(item)[:60] for item in value[:6]]
+                    if len(row[key]) == 6:
+                        row.setdefault("omittedFields", []).append(key)
+                elif isinstance(value, dict) and len(json.dumps(value, ensure_ascii=False)) > cap:
+                    row[key] = {"truncated": True}
+                    document["textTruncated"] = True
+        if fits():
+            return dump()
+    # Compact to minimal identity rows: taskId/status/derived/derivedReason.
+    keeping = ("taskId", "title", "status", "derived", "derivedReason")
+    document["tasks"] = [
+        {key: row[key] for key in keeping if key in row} for row in document["tasks"]
+    ]
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Shrink the list, reporting exactly what is omitted.
+    while document["tasks"] and not fits():
+        dropped = document["tasks"].pop()
+        document["tasksOmitted"] = document.get("tasksOmitted", 0) + 1
+        document["firstOmittedTaskId"] = dropped.get("taskId")
+    document["note"] = "Task list shortened for size; use offset/limit or evidence_read for the rest."
+    document["textTruncated"] = True
+    if fits():
+        return dump()
+    # Even the header cannot fit: a small, valid JSON document with the cap
+    # stated explicitly (this is the textTruncated marker, not `truncated`).
+    minimal = {
+        "ok": True,
+        "graphId": meta.get("graphId"),
+        "revision": meta.get("revision"),
+        "totalTasks": meta.get("totalTasks"),
+        "truncated": bool(meta.get("truncated")),
+        "hasMore": bool(meta.get("hasMore")),
+        "nextOffset": meta.get("nextOffset"),
+        "textTruncated": True,
+        "note": "status text could not fit the size limit; read the structured page",
+    }
+    text = json.dumps(minimal, ensure_ascii=False)
     if len(text) <= limit:
         return text
-    while len(document["tasks"]) > 1 and len(json.dumps(document, ensure_ascii=False)) > limit:
-        dropped = document["tasks"].pop()
-        first_omitted = dropped.get("taskId")
-        document["tasksOmitted"] = document.get("tasksOmitted", 0) + 1
-        document["firstOmittedTaskId"] = first_omitted
-        document["note"] = "Task list shortened for size; use offset/limit or evidence_read for the rest."
-    text = json.dumps(document, ensure_ascii=False)
-    return text if len(text) <= limit else text[: limit - 1] + "…"
+    return json.dumps({"ok": True, "graphId": str(meta.get("graphId"))[:80],
+                       "textTruncated": True}, ensure_ascii=False)
 
 
 def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
@@ -575,6 +666,7 @@ def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
         compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
                         "statusCounts", "error", "errorType", "stale", "totalTasks",
                         "nextOffset", "hasMore", "offset", "limit", "pageInstruction",
+                        "finished", "outcome",
                         "scheduled", "dispatched", "readyCount", "executionState", "reason")
         compact = {key: value[key] for key in compact_keys if key in value}
         compact["textTruncated"] = True
@@ -775,6 +867,10 @@ class AgentSession:
         #: used by the Task DAG artifact manifest (T085).  Runtime observation
         #: only: model text never adds entries here.
         self._touched_paths: list[str] = []
+        # T116: runtime evidence of external-side-effect operations started in
+        # this session (write/edit/bash/patch/MCP).  Used only to classify an
+        # IncompleteExecution; never taken from model text.
+        self._external_effects: list[dict[str, Any]] = []
         self._active_chat_tasks: set[asyncio.Task] = set()
         self._last_output_request: dict[str, Any] | None = None
         self._active_bash_tasks: set[asyncio.Task] = set()
@@ -1086,7 +1182,14 @@ class AgentSession:
             prompt += (
                 "\n\n# Subagent Mediation\n"
                 "You are a subagent: ask_user is unavailable. For missing context or a task decision call "
-                "request_parent_input (not tool approval; gated calls still use the approval gate)."
+                "request_parent_input (not tool approval; gated calls still use the approval gate).\n"
+                "T105: finish (or request_parent_input when blocked) is the required end of a task attempt; "
+                "a written file is not a substitute for finish. Call finish with goal_success and, when a "
+                "structured result is expected, a report. Artifacts left by an attempt are recorded by the "
+                "runtime even when the attempt is incomplete and never count as a confirmed success.\n"
+                "T107: write timestamps in reports and generated files as ISO 8601 UTC (for example "
+                "2026-12-24T13:53:31Z). Authoritative attempt times come from the runtime "
+                "(startedAtUtc / endedAtUtc), not from model-authored text."
             )
         else:
             prompt += (
@@ -1228,7 +1331,7 @@ class AgentSession:
             visible = [tool for tool in visible if tool != "spawn_subagent"]
         if self._is_subagent():
             visible = [tool for tool in visible
-                       if tool not in {"task_graph_create", "task_graph_replan"}]
+                       if tool not in {"task_graph_create", "task_graph_replan", "task_graph_resolve", "task_graph_resume"}]
             # A subagent never asks the human directly; it has a parent chain
             # (depth is capped, so request_parent_input is the only channel).
             visible = [tool for tool in visible if tool != "ask_user"]
@@ -1926,7 +2029,9 @@ class AgentSession:
             "spawn_subagent": frozenset({"task", "tasks", "model", "tools", "mcp_servers", "preset", "temperature", "temperatureMode", "timeout"}),
             "task_graph_create": frozenset({"tasks", "title", "execute", "dependencies"}),
             "task_graph_status": frozenset({"graphId", "offset", "limit"}),
-            "task_graph_replan": frozenset({"graphId", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
+            "task_graph_replan": frozenset({"graphId", "execute", "addTasks", "updateTasks", "removeTasks", "dependencies"}),
+            "task_graph_resolve": frozenset({"graphId", "taskId", "attemptId", "decision", "evidence", "resolutionId"}),
+            "task_graph_resume": frozenset({"graphId", "taskId", "resumeId"}),
             "request_parent_input": frozenset({"question", "reason", "blocking", "recommendation", "alternatives"}),
             "finish": frozenset({"summary", "goal_success", "report"}),
         }
@@ -2970,6 +3075,10 @@ class AgentSession:
             result = self._task_graph_status(args)
         elif tool_name == "task_graph_replan":
             result = self._task_graph_replan(args)
+        elif tool_name == "task_graph_resolve":
+            result = self._task_graph_resolve(args)
+        elif tool_name == "task_graph_resume":
+            result = self._task_graph_resume(args)
         elif tool_name == "ask_user":
             # ask_user has its own askUser.timeoutSec semantics; return the
             # coroutine but skip timeout wrapping below.
@@ -3341,7 +3450,20 @@ class AgentSession:
             )
             if (tool_name not in self._active_tools and not internal_parent_input) or not self._tool_policy.permits(tool_name):
                 raise RuntimeError(f"Tool '{tool_name}' is disabled")
-            result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
+            # T116: record the attempted external-effect operation before it
+            # runs; an unknown outcome afterwards must not be classified as
+            # "no external effects".  The same record is updated to its final
+            # status (completed/failed) after the call so the evidence shows
+            # whether an operation finished or was interrupted in flight.
+            self._note_external_effect(tool_name, args if isinstance(args, dict) else {}, status="started")
+            try:
+                result = await self._execute_tool_by_name(tool_name, args, timeout_sec=timeout_sec)
+            except BaseException:
+                self._update_last_external_effect(tool_name, status="failed")
+                raise
+            self._update_last_external_effect(
+                tool_name, status="completed" if result.get("ok", True) is True else "failed",
+            )
             if result.get("ok", True) is True:
                 text = ""
                 content = result.get("content")
@@ -3597,10 +3719,21 @@ class AgentSession:
         return request.public_dict() if request is not None else None
 
     def _persist_parent_input(self, request: ParentInputRequest) -> None:
+        record = request.to_record()
         try:
-            self.session_manager.append_parent_input(request.to_record())
+            self.session_manager.append_parent_input(record)
         except Exception:
             pass
+        # T109: a DAG node waiting for parent input also keeps a durable row in
+        # the graph sidecar, bound to graphId/taskId/attemptId, so the pending
+        # question is auditable and discoverable after a restart.
+        if getattr(request, "graph_id", None):
+            try:
+                store = self.session_manager.task_graph_store()
+                if store is not None:
+                    store.save_parent_input(record)
+            except Exception:
+                pass
 
     def _emit_parent_input_event(self, event_type: str, request: ParentInputRequest, **extra: Any) -> None:
         payload = {"type": event_type, **request.event_fields(), **extra}
@@ -3636,7 +3769,7 @@ class AgentSession:
             resolution = "blocked"
         elif cancelled:
             resolution = "cancelled"
-        elif resolution not in {"answered", "recommended", "blocked"}:
+        elif resolution not in {"answered", "recommended", "blocked", "timeout"}:
             resolution = "answered"
         request.status = "cancelled" if cancelled else "resolved"
         request.cancelled = bool(cancelled)
@@ -3776,10 +3909,34 @@ class AgentSession:
         if created and request.request_id not in root._parent_input_mediated:
             root._parent_input_mediated.add(request.request_id)
             root._start_parent_input_mediation(request, source=self)
+        timeout_sec = 0
+        getter = getattr(self.settings_manager, "get_parent_input_timeout_sec", None)
+        if callable(getter):
+            try:
+                timeout_sec = max(0, int(getter()))
+            except (TypeError, ValueError):
+                timeout_sec = 0
         try:
             if self._abort_requested:
                 raise _AbortSignal()
-            await waiter.wait()
+            if timeout_sec:
+                try:
+                    await asyncio.wait_for(waiter.wait(), timeout=timeout_sec)
+                except TimeoutError:
+                    # T109: a bounded wait: the attempt is not left pending
+                    # forever with ended_at=NULL.  The request is resolved as a
+                    # timeout and the child gets an explicit error result.
+                    if request.status == "pending":
+                        root.answer_parent_input(
+                            request.request_id, f"no answer within {timeout_sec}s",
+                            resolution="timeout", source="runtime", reason="timeout",
+                        )
+                    return {"ok": False, "requestId": request.request_id, "timedOut": True,
+                            "error": f"Parent input timed out after {timeout_sec}s",
+                            "errorType": "ParentInputTimeout",
+                            "output": f"Parent input timed out after {timeout_sec}s"}
+            else:
+                await waiter.wait()
             if self._abort_requested:
                 raise _AbortSignal()
         except (asyncio.CancelledError, _AbortSignal):
@@ -3931,6 +4088,15 @@ class AgentSession:
         if not SubagentPolicy.from_session(self).is_enabled():
             return {"ok": False, "error": "Subagents are disabled; task graph execution is unavailable",
                     "errorType": "TaskGraphUnavailable"}
+        unsupported = sorted(set(args) - {
+            "tasks", "title", "execute", "dependencies", "maxConcurrent", "worktree",
+        })
+        if unsupported:
+            return {"ok": False,
+                    "error": "Unsupported arguments for task_graph_create: "
+                             + ", ".join(unsupported)
+                             + " (allowed: tasks, title, execute, dependencies, maxConcurrent, worktree)",
+                    "errorType": "InvalidTaskGraph"}
         tasks = args.get("tasks")
         if not isinstance(tasks, list) or not tasks:
             return {"ok": False, "error": "'tasks' must be a non-empty list of task objects",
@@ -3944,9 +4110,22 @@ class AgentSession:
         try:
             from one.core.task_graph_service import create_task_graph
 
+            execute_value = args.get("execute", True)
+            if not isinstance(execute_value, bool):
+                return {"ok": False, "error": "'execute' must be a boolean",
+                        "errorType": "InvalidTaskGraph"}
+            max_concurrent = args.get("maxConcurrent")
+            if max_concurrent is not None and (type(max_concurrent) is not int or max_concurrent < 1):
+                return {"ok": False, "error": "'maxConcurrent' must be a positive integer or omitted",
+                        "errorType": "InvalidTaskGraph"}
+            worktree_value = args.get("worktree", False)
+            if not isinstance(worktree_value, bool):
+                return {"ok": False, "error": "'worktree' must be a boolean",
+                        "errorType": "InvalidTaskGraph"}
             graph = create_task_graph(
                 self, tasks, title=str(args.get("title") or ""),
                 dependencies=args.get("dependencies") if isinstance(args.get("dependencies"), list) else None,
+                execute=execute_value, max_concurrent=max_concurrent, worktree=worktree_value,
             )
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}
@@ -4024,6 +4203,7 @@ class AgentSession:
                 "revision": persisted.revision if persisted is not None else graph.revision,
                 "executed": True,
                 "finished": bool(outcome.get("finished")),
+                "outcome": outcome.get("outcome"),
                 "statusCounts": outcome.get("statusCounts", {}),
                 "tasks": [
                     {"taskId": task.get("taskId"), "status": task.get("status"),
@@ -4065,7 +4245,10 @@ class AgentSession:
                 f"{page.get('graphId')!r} offset={next_offset} (and the same or larger limit)."
             )
         page.setdefault("pageInstruction", instruction)
-        text = _bounded_graph_status_text(page)
+        text_page = dict(page)
+        text_page.setdefault("capacity", summary.get("capacity"))
+        text_page.setdefault("metrics", summary.get("metrics"))
+        text = _bounded_graph_status_text(text_page)
         return {"ok": True, "available": True, "summary": summary, "page": page,
                 "truncated": has_more, "hasMore": has_more, "nextOffset": next_offset,
                 "pageInstruction": instruction,
@@ -4075,6 +4258,17 @@ class AgentSession:
         if not self._task_graph_caller_is_main_agent():
             return {"ok": False, "error": "Only the Main Agent may replan a task graph",
                     "errorType": "TaskGraphPermissionDenied"}
+        unsupported = sorted(set(args) - {
+            "graphId", "execute", "addTasks", "updateTasks", "removeTasks", "dependencies",
+            "maxConcurrent",
+        })
+        if unsupported:
+            return {"ok": False,
+                    "error": "Unsupported arguments for task_graph_replan: "
+                             + ", ".join(unsupported)
+                             + " (allowed: graphId, execute, addTasks, updateTasks, removeTasks, "
+                               "dependencies, maxConcurrent)",
+                    "errorType": "InvalidTaskGraphReplan"}
         graph_id = args.get("graphId")
         if not isinstance(graph_id, str) or not graph_id:
             return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
@@ -4110,13 +4304,32 @@ class AgentSession:
                         # specification; a replan cannot rewrite them.
                         continue
                     validate_task_spec(self, task, index=index)
+            if "maxConcurrent" in args and args.get("maxConcurrent") is not None:
+                limit_value = args.get("maxConcurrent")
+                if type(limit_value) is not int or limit_value < 1:
+                    return {"ok": False, "error": "'maxConcurrent' must be a positive integer or omitted",
+                            "errorType": "InvalidTaskGraphReplan"}
+                replanned.max_concurrent = limit_value
             save_task_graph(self, replanned)
         except (ValueError, OSError) as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphReplan"}
-        execute = args.get("execute", True)
-        if not isinstance(execute, bool):
-            return {"ok": False, "error": "'execute' must be a boolean",
-                    "errorType": "InvalidTaskGraphReplan"}
+        # T115/D-003: omitted execute inherits the graph's mode.  A graph
+        # created with execute=false never starts running on replan unless the
+        # caller explicitly passes execute=true.
+        if "execute" in args:
+            execute = args.get("execute")
+            if not isinstance(execute, bool):
+                return {"ok": False, "error": "'execute' must be a boolean",
+                        "errorType": "InvalidTaskGraphReplan"}
+        else:
+            execute = bool(graph.auto_execute) if graph.auto_execute is not None else True
+        if execute and graph.auto_execute is False:
+            # explicit transition to execution mode is persisted
+            replanned.auto_execute = True
+            save_task_graph(self, replanned)
+        elif execute is False and graph.auto_execute is not False:
+            replanned.auto_execute = False
+            save_task_graph(self, replanned)
         # L1/T079: a replan is not execution.  Ask the manager to make the new
         # revision visible to a live run or to start a run for the new ready
         # work, and report truthfully whether any attempt started.
@@ -4138,6 +4351,67 @@ class AgentSession:
         # contract as the structured fields (scheduled/dispatched/readyCount/…).
         payload["content"] = [{"type": "text", "text": _bounded_graph_summary_text(payload)}]
         return payload
+
+    async def _task_graph_resume(self, args: dict[str, Any]) -> dict[str, Any]:
+        """T117/D-005: Main Agent resume through the same service as RPC."""
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may resume a task graph",
+                    "errorType": "TaskGraphPermissionDenied"}
+        graph_id = args.get("graphId")
+        task_id = args.get("taskId")
+        if not isinstance(graph_id, str) or not graph_id:
+            return {"ok": False, "error": "graphId is required", "errorType": "InvalidTaskGraph"}
+        if not isinstance(task_id, str) or not task_id:
+            return {"ok": False, "error": "taskId is required", "errorType": "InvalidTaskGraph"}
+        resume_id = args.get("resumeId")
+        if resume_id is not None and (not isinstance(resume_id, str) or not resume_id):
+            return {"ok": False, "error": "'resumeId' must be a non-empty string",
+                    "errorType": "InvalidTaskGraphResume"}
+        if resume_id is None:
+            # Main Agent may omit the key; the runtime generates and records it.
+            resume_id = f"agent-{uuid.uuid4().hex[:24]}"
+        from one.core.task_graph_service import resume_task
+
+        try:
+            outcome = await resume_task(self, graph_id, task_id, resume_id=resume_id)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphResume"}
+        except KeyError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "UnknownTaskGraphResume"}
+        return {"ok": bool(outcome.get("accepted")), **outcome,
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(outcome)}]}
+
+    async def _task_graph_resolve(self, args: dict[str, Any]) -> dict[str, Any]:
+        if not self._task_graph_caller_is_main_agent():
+            return {"ok": False, "error": "Only the Main Agent may resolve a task graph attempt",
+                    "errorType": "TaskGraphPermissionDenied"}
+        graph_id = args.get("graphId")
+        task_id = args.get("taskId")
+        attempt_id = args.get("attemptId")
+        decision = args.get("decision")
+        for name, value in (("graphId", graph_id), ("taskId", task_id),
+                            ("attemptId", attempt_id), ("decision", decision)):
+            if not isinstance(value, str) or not value:
+                return {"ok": False, "error": f"{name} is required",
+                        "errorType": "InvalidTaskGraphResolution"}
+        from one.core.task_graph_service import resolve_task
+
+        try:
+            outcome = await resolve_task(
+                self, graph_id, task_id, attempt_id, decision,
+                evidence=str(args.get("evidence") or ""),
+                resolution_id=args.get("resolutionId"),
+            )
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraphResolution"}
+        except KeyError as exc:
+            return {"ok": False, "error": str(exc), "errorType": "UnknownTaskGraphResolution"}
+        if not outcome.get("applied"):
+            return {"ok": False, "graphId": graph_id,
+                    "error": f"Resolution not applied: {outcome.get('reason')}",
+                    "errorType": "InvalidTaskGraphResolution", **outcome}
+        return {"ok": True, **outcome,
+                "content": [{"type": "text", "text": _bounded_graph_summary_text(outcome)}]}
 
     async def _spawn_subagent(self, args: dict[str, Any], timeout_sec: int | None = None) -> dict[str, Any]:
         from one.core.task_dispatcher import resolve_spawn
@@ -4168,9 +4442,34 @@ class AgentSession:
             nodes = context.register_batch(self._run_node_id, [(manager.session_id, None) for manager in managers])
         except ValueError as error:
             raise _RunAdmissionError(str(error)) from error
+        # T121 review fix: direct spawn_subagent children of the Main Agent
+        # take a slot from the same session-wide admission counter as Task DAG
+        # attempts, so the global subagents.maxConcurrent is never exceeded
+        # across both.  A full counter waits for a free slot (no task failure,
+        # no retry budget).
+        #
+        # Nested spawns (a subagent spawning its own children while it already
+        # holds a slot) keep the pre-existing per-call batch contract instead
+        # of waiting on the session counter: an ancestor waiting for its child
+        # would deadlock against its own slot.  The RunContext
+        # maxActiveSubagents limit still bounds the whole tree.
+        from one.core.task_dispatcher import TaskDispatcher, session_admission
+
+        use_session_admission = not self._is_subagent()
+        admission = session_admission(self) if use_session_admission else None
+        capacity_limit = TaskDispatcher(self).capacity_limit() if use_session_admission else 0
+        held_tokens: list[str] = []
         jobs: list[asyncio.Task[Any]] = []
         try:
-            for child_task, manager, node in zip(requested_tasks, managers, nodes, strict=True):
+            for index, (child_task, manager, node) in enumerate(
+                zip(requested_tasks, managers, nodes, strict=True)
+            ):
+                if admission is not None:
+                    token = f"spawn:{self.session_id}:{uuid.uuid4().hex[:12]}:{index}"
+                    if not await admission.wait_for_slot(capacity_limit):
+                        raise _RunAdmissionError("session subagent capacity unavailable")
+                    admission.acquire(token, "spawn")
+                    held_tokens.append(token)
                 jobs.append(asyncio.create_task(self._run_subagent(
                     child_task, sub_model, sub_tools, depth, temperature=child_temperature,
                     temperature_source=child_temperature_source,
@@ -4179,6 +4478,9 @@ class AgentSession:
                 )))
             results = await asyncio.gather(*jobs)
         finally:
+            if admission is not None:
+                for token in held_tokens:
+                    admission.release(token)
             for job in jobs:
                 if not job.done():
                     job.cancel()
@@ -4288,6 +4590,15 @@ class AgentSession:
         # lifetime, including after a later resume of the child session.
         header["affinityId"] = self.codex_affinity_id
         manager._rewrite()  # noqa: SLF001
+        max_duration_sec = self.settings_manager.get_subagents_max_duration_sec()
+        # T108: for a DAG task attempt an explicit task ``timeoutSec`` is a hard
+        # deadline for the whole attempt, not only an idle timeout.  Without
+        # this an attempt with steady activity (streaming, tool calls) could
+        # outlive its ``timeoutSec`` indefinitely (live test: 835.5 s at 600 s).
+        if is_task_attempt and timeout_sec and timeout_sec > 0:
+            max_duration_sec = (
+                min(max_duration_sec, float(timeout_sec)) if max_duration_sec else float(timeout_sec)
+            )
         watchdog = ActivityWatchdog(
             _coerce_subagent_idle_timeout(
                 # ``None`` means "no override" and ``0`` is not a per-call
@@ -4296,7 +4607,7 @@ class AgentSession:
                 None if timeout_sec is None or timeout_sec == 0 else timeout_sec,
                 self.settings_manager.get_subagents_idle_timeout_sec(),
             ),
-            self.settings_manager.get_subagents_max_duration_sec(),
+            max_duration_sec,
         )
 
         def _child_activity(kind: str) -> None:
@@ -4516,6 +4827,12 @@ class AgentSession:
                     "timedOut": True,
                     "elapsedSec": elapsed,
                     "externalState": "unknown",
+                    # T116 review fix: ALWAYS an explicit list.  An empty list
+                    # is positive evidence that no effecting tool started; a
+                    # started record (even if its outcome is unknown) keeps the
+                    # attempt unknown.  The list is never omitted.
+                    "externalEffects": list(getattr(sub, "_external_effects", [])),
+                    "artifacts": sub._observed_artifacts(),  # noqa: SLF001
                     "lastEvent": last_event,
                     "lastTool": last_tool_name,
                     "lastAssistantText": redacted_assistant[:4096],
@@ -4578,6 +4895,11 @@ class AgentSession:
                 child_external = "known"
             elif error_type == "SubagentProviderUnavailable":
                 child_external = "none"
+            elif error_type == "IncompleteExecution" and not sub._external_effects:  # noqa: SLF001
+                # T116: no effecting tool ran -> no external side effects.
+                # (The payload below always carries an explicit list, so the
+                # classification in TaskResult can rely on it.)
+                child_external = "known"
             else:
                 child_external = "unknown"
             payload_out = {
@@ -4592,7 +4914,27 @@ class AgentSession:
                 "errorType": error_type,
                 "externalState": child_external,
                 "artifacts": sub._observed_artifacts(),  # noqa: SLF001
+                # T116: runtime evidence of effecting tools started by the child.
+                "externalEffects": getattr(sub, "_external_effects", []),
             }
+            # T106: a transient provider failure that looks like a rate limit
+            # records a session-wide cooldown so parallel tasks do not retry
+            # into the same wall; Retry-After / "retry after Ns" is honoured.
+            if error_type == "SubagentTransientError" and error_text:
+                from one.core.provider_rate_limit import (
+                    parse_retry_after,
+                    provider_rate_limiter,
+                    rate_limit_hit,
+                )
+
+                if rate_limit_hit(error_text):
+                    retry_after = parse_retry_after(error_text)
+                    key = self.model_key_for_rate_limit(sub)
+                    provider_rate_limiter(self).note_rate_limit(
+                        *key, retry_after=retry_after, now=time.time(),
+                    )
+                    if retry_after is not None:
+                        payload_out["retryAfterSec"] = retry_after
             if isinstance(result.get("report"), dict):
                 payload_out["report"] = result["report"]
             return payload_out
@@ -4600,6 +4942,17 @@ class AgentSession:
             # Preserve the existing lifecycle event payload while recording the
             # distinct monitor outcome and propagating cancellation unchanged.
             cancelled = True
+            # T116: keep the runtime effect evidence for the caller so a
+            # cancelled attempt is classified from observed effects, not guessed.
+            try:
+                evidence = dict(getattr(self, "_cancelled_subagent_evidence", {}))
+                evidence[sub_id] = {
+                    "externalEffects": list(getattr(sub, "_external_effects", [])),
+                    "artifacts": list(sub._observed_artifacts()),  # noqa: SLF001
+                }
+                self._cancelled_subagent_evidence = evidence
+            except Exception:
+                pass
             # Signal the child before cancelling its prompt task: abort also
             # stops shell work and wakes pending questions, and cancellation of
             # its active spawn tool propagates the same cleanup to descendants.
@@ -4615,7 +4968,7 @@ class AgentSession:
             # leaking credentials into the session jsonl.
             error_text = re.sub(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)", "REDACTED", error_text)
             error_text = error_text[:512]  # cap diagnostic text
-            return {
+            error_payload: dict[str, Any] = {
                 "sessionId": sub_id,
                 "summary": f"Subagent error: {error_text}",
                 "goalSuccess": False,
@@ -4627,6 +4980,18 @@ class AgentSession:
                 "errorType": error_type,
                 "externalState": "unknown",
             }
+            sub_ref = locals().get("sub")
+            if sub_ref is not None:
+                # T116: explicit evidence exists; an empty list means no
+                # effecting tool was started (never inferred from absence).
+                error_payload["externalEffects"] = list(
+                    getattr(sub_ref, "_external_effects", [])
+                )
+                try:
+                    error_payload["artifacts"] = sub_ref._observed_artifacts()  # noqa: SLF001
+                except Exception:
+                    pass
+            return error_payload
         finally:
             for pending in (watchdog_task, child_task):
                 if pending is not None and not pending.done():
@@ -9063,6 +9428,45 @@ class AgentSession:
             if text.strip():
                 return text.strip()
         return None
+
+    def model_key_for_rate_limit(self, child: Any = None) -> tuple[str, str]:
+        """T106: (provider, model) identity used for shared rate-limit cooldowns."""
+        model = getattr(child, "model", None) or getattr(self, "model", None)
+        provider = str(getattr(model, "provider", "") or "unknown")
+        model_id = str(getattr(model, "id", "") or "unknown")
+        return provider, model_id
+
+    EFFECTING_TOOLS = frozenset({"write", "edit", "apply_patch", "bash"})
+
+    def _is_effecting_tool(self, tool_name: str) -> bool:
+        return tool_name in self.EFFECTING_TOOLS or (
+            self._mcp_manager is not None and self._mcp_manager.has_tool(tool_name)
+        )
+
+    def _note_external_effect(self, tool_name: str, args: dict[str, Any], *, status: str) -> None:
+        """Record that an effecting tool started/finished (T116)."""
+        if not self._is_effecting_tool(tool_name):
+            return
+        self._external_effects.append({
+            "tool": tool_name, "status": status,
+            "at": time.time(),
+        })
+        if len(self._external_effects) > 64:
+            del self._external_effects[:-64]
+
+    def _update_last_external_effect(self, tool_name: str, *, status: str) -> None:
+        """Finalize the latest started record for *tool_name* (T116)."""
+        if not self._is_effecting_tool(tool_name):
+            return
+        for item in reversed(self._external_effects):
+            if item.get("tool") == tool_name and item.get("status") == "started":
+                item["status"] = status
+                item["finishedAt"] = time.time()
+                return
+
+    def external_effect_records(self) -> list[dict[str, Any]]:
+        """Runtime-recorded external-side-effect tool calls of this session."""
+        return list(self._external_effects)
 
     def _note_touched_path(self, path: Any) -> None:
         """Record a runtime-observed file path for the artifact manifest."""

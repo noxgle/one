@@ -161,6 +161,9 @@ See [configuration and security](../guides/configuration-security.md).
   "askUser": {
     "timeoutSec": 0
   },
+  "parentInput": {
+    "timeoutSec": 1800
+  },
   "providers": {
     "timeoutSec": 300
   },

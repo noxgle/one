@@ -1277,3 +1277,436 @@ async def test_t094_capacity_refusal_does_not_consume_attempt_budget() -> None:
         assert attempt_counters(graph, "a")["attemptsUsed"] == 1
     finally:
         SubagentPolicy.from_session = policy_factory  # type: ignore[method-assign]
+
+
+# ── T102/T100: dependency integrity + deterministic fixture (no provider) ──
+
+
+def _fixture_graph():
+    """Deterministic DAG matching the live-test topology (7 nodes, 9 edges)."""
+    from one.core.task_graph import build_graph
+
+    return build_graph("fixture-session", [
+        {"id": "spec", "title": "Spec", "description": "spec", "maxAttempts": 2},
+        {"id": "impl-sieve", "title": "Sieve", "description": "sieve", "maxAttempts": 2, "dependsOn": ["spec"]},
+        {"id": "impl-seg", "title": "Seg", "description": "seg", "maxAttempts": 2, "dependsOn": ["spec"]},
+        {"id": "tests", "title": "Tests", "description": "tests", "maxAttempts": 2,
+         "dependsOn": ["impl-sieve", "impl-seg"]},
+        {"id": "audit", "title": "Audit", "description": "audit", "maxAttempts": 2, "dependsOn": ["impl-sieve"]},
+        {"id": "bench", "title": "Bench", "description": "bench", "maxAttempts": 1, "dependsOn": ["tests"]},
+        {"id": "report", "title": "Report", "description": "report", "maxAttempts": 2,
+         "dependsOn": ["tests", "bench", "audit"]},
+    ])
+
+
+def test_t102_dependency_integrity_input_build_store_load(tmp_path: Path) -> None:
+    """T102: edges are identical through input -> build -> SQLite -> load."""
+    from one.core.task_graph_scheduler import GraphScheduler
+    from one.core.task_graph_store import TaskGraphStore
+    from one.core.task_graph_validator import derived_states
+
+    graph = _fixture_graph()
+    expected = sorted((d.task_id, d.depends_on) for d in graph.dependencies)
+    assert len(expected) == 9
+    store = TaskGraphStore(tmp_path / "fixture.tasks")
+    store.save_graph(graph)
+    loaded = store.load_graph(graph.graph_id)
+    assert loaded is not None
+    assert sorted((d.task_id, d.depends_on) for d in loaded.dependencies) == expected
+    assert sorted(loaded.to_dict()["dependencies"], key=lambda d: (d["taskId"], d["dependsOn"])) == \
+        sorted(graph.to_dict()["dependencies"], key=lambda d: (d["taskId"], d["dependsOn"]))
+    assert loaded.to_dict()["tasks"] == graph.to_dict()["tasks"]
+
+    states = derived_states(loaded)
+    assert states["spec"]["derived"] == "ready"
+    for tid in ("impl-sieve", "impl-seg", "tests", "audit", "bench", "report"):
+        assert states[tid]["derived"] == "blocked", tid
+    ready = GraphScheduler().get_ready_tasks(loaded)
+    assert [t.task_id for t in ready] == ["spec"]
+
+
+@pytest.mark.asyncio
+async def test_t102_no_node_starts_before_predecessors_finish(tmp_path: Path) -> None:
+    """T102: dispatch order follows edges; fan-in runs only after all deps."""
+    from one.core.task_graph import TaskResult, TaskStatus
+    from one.core.task_graph_executor import TaskGraphExecutor
+
+    started: list[str] = []
+
+    class _Dispatcher:
+        def dispatch_paused_reason(self):  # noqa: ANN201
+            return None
+
+        def capacity_limit(self) -> int:
+            return 4
+
+        def budget_blocks_dispatch(self) -> bool:
+            return False
+
+        async def execute_task(self, task, **kwargs):  # noqa: ANN001, ANN003
+            started.append(task.task_id)
+            return TaskResult(ok=True, summary=f"{task.task_id} done")
+
+    executor = TaskGraphExecutor(object(), store=None, dispatcher=_Dispatcher())  # type: ignore[arg-type]
+    graph = _fixture_graph()
+    outcome = await executor.run_graph(graph)
+    assert outcome["finished"] is True
+    assert graph.task("report").status is TaskStatus.COMPLETED
+    index = {name: i for i, name in enumerate(started)}
+    assert index["spec"] == 0
+    assert index["impl-sieve"] > index["spec"] and index["impl-seg"] > index["spec"]
+    assert index["tests"] > max(index["impl-sieve"], index["impl-seg"])
+    assert index["audit"] > index["impl-sieve"]
+    assert index["bench"] > index["tests"]
+    assert index["report"] > max(index["tests"], index["bench"], index["audit"])
+    assert len(started) == 7
+
+
+@pytest.mark.asyncio
+async def test_t108_task_timeout_sec_is_a_hard_deadline(tmp_path: Path) -> None:
+    """T108: a task's timeoutSec bounds the whole attempt even with steady activity."""
+    import time as _time
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _mk_agent, _StreamingSubagentProvider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish"], settings_override={
+        "tools": {"maxSteps": 4, "timeoutSec": 5},
+        "subagents": {"idleTimeoutSec": 30, "maxDurationSec": 0},
+    })
+    manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    manager.append_message({"role": "user", "content": "seed"})
+    manager.ensure_run_session()
+    agent.session_manager = manager
+    # Steady streaming activity would never idle-timeout; only the hard
+    # per-task timeoutSec can stop it.
+    agent.providers = {"openai": _StreamingSubagentProvider(chunks=400, delay=0.05)}
+    graph = create_task_graph(agent, [
+        {"id": "stream", "title": "Stream", "description": "stream", "timeoutSec": 1, "maxAttempts": 2},
+    ])
+    started = _time.monotonic()
+    await TaskGraphExecutor(agent, store=manager.task_graph_store()).run_graph(graph)
+    elapsed = _time.monotonic() - started
+    assert elapsed < 15, f"attempt outlived timeoutSec: {elapsed:.1f}s"
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("stream")
+    assert attempt is not None
+    assert attempt.timed_out is True
+    assert attempt.error_type in {"SubagentMaxDuration", "SubagentTimeout", "SubagentIdleTimeout"}
+    # T116/D-004: no effecting tool started -> external state is known and the
+    # timeout is retryable up to maxAttempts (both attempts timed out here).
+    assert attempt.retry_disposition == "retryable"
+    assert len(stored.attempts_for("stream")) == 2
+    assert all(item.timed_out for item in stored.attempts_for("stream"))
+    assert stored.task("stream").status is TaskStatus.INTERRUPTED
+
+
+@pytest.mark.asyncio
+async def test_t120_task_without_model_reports_session_default_provenance(tmp_path: Path) -> None:
+    """T120/D-009: task without `model` records effectiveModel and session_default."""
+    import json as _json
+
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _Provider
+
+    agent = _deploy_session(tmp_path, graph_tools=True)
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "a done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "tasks": [{"id": "a", "title": "A", "description": "a"}]})
+    assert created["ok"] is True
+    graph_id = created["graphId"]
+    for _ in range(100):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("a")
+    assert attempt is not None
+    assert attempt.model_source == "session_default"
+    assert attempt.requested_model is None
+    assert attempt.effective_model == f"{agent.model.provider}/{agent.model.id}"
+    # Persisted in SQLite and exposed through status/page rows.
+    page = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
+    assert page["ok"] is True
+    row = page["page"]["tasks"][0]
+    latest = row["attempts"][-1]
+    assert latest["modelSource"] == "session_default"
+    assert latest["effectiveModel"] == attempt.effective_model
+
+
+def _init_git_repo(path: Path) -> str:
+    import subprocess
+
+    def run(*args: str) -> str:
+        result = subprocess.run(["git", "-C", str(path), *args], capture_output=True, text=True)
+        assert result.returncode == 0, result.stderr
+        return result.stdout.strip()
+
+    run("init", "-q")
+    run("config", "user.email", "test@example.invalid")
+    run("config", "user.name", "ONE Test")
+    (path / "README.txt").write_text("base\n", encoding="utf-8")
+    run("add", "README.txt")
+    run("commit", "-q", "-m", "base")
+    return run("rev-parse", "HEAD")
+
+
+@pytest.mark.asyncio
+async def test_t119_worktree_isolation_is_optin_and_records_base_commit(tmp_path: Path) -> None:
+    """T119/D-008 (OQ-03): worktree=true isolates a graph and reports start state."""
+    import subprocess
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from one.core.task_graph_worktree import WorktreeError, create_graph_worktree, resolve_base_commit
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    head = _init_git_repo(repo)
+    agent = _mk_agent(repo, tools=["task_graph_create", "finish"])
+    agent.session_manager = SessionManager.create(str(repo), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+
+    # Default: no worktree is created (opt-in).
+    plain = create_task_graph(agent, [
+        {"id": "a", "title": "A", "description": "a"}], execute=False, graph_id="graph-plain")
+    assert plain.worktree_path is None and plain.base_commit is None
+
+    graph = create_task_graph(agent, [
+        {"id": "a", "title": "A", "description": "a"}], execute=False, graph_id="graph-wt", worktree=True)
+    assert graph.base_commit == head
+    assert graph.worktree_id == "wt-graph-wt"
+    assert graph.worktree_path and Path(graph.worktree_path).is_dir()
+    assert graph.worktree_path != str(repo)
+    # A clean start tree succeeds; nothing dirty is recorded.
+    assert list(graph.start_dirty) == []
+    stored = load_task_graph(agent, "graph-wt")
+    assert stored is not None
+    assert stored.base_commit == head
+    assert stored.worktree_path == graph.worktree_path
+    assert stored.worktree_id == "wt-graph-wt"
+    assert list(stored.start_dirty) == []
+    # The new worktree starts clean from the base commit.
+    status = subprocess.run(
+        ["git", "-C", graph.worktree_path, "status", "--porcelain"],
+        capture_output=True, text=True,
+    )
+    assert status.returncode == 0 and status.stdout.strip() == ""
+    # Two graphs get separate directories: one cannot see the other's artifacts.
+    other = create_graph_worktree(str(repo), "graph-other")
+    (Path(graph.worktree_path) / "artifact.txt").write_text("x", encoding="utf-8")
+    assert not (Path(other["worktreePath"]) / "artifact.txt").exists()
+    # A dirty start tree aborts creation and is never stashed/cleaned/copied.
+    (repo / "dirty.txt").write_text("leftover\n", encoding="utf-8")
+    with pytest.raises(WorktreeError, match="dirty"):
+        create_graph_worktree(str(repo), "graph-dirty")
+    assert (repo / "dirty.txt").read_text(encoding="utf-8") == "leftover\n"
+    assert not (tmp_path / "repo.one-worktrees" / "graph-dirty").exists()
+    # Non-repository directories fail explicitly instead of silently sharing cwd.
+    not_repo = tmp_path / "plain-dir"
+    not_repo.mkdir()
+    with pytest.raises(WorktreeError):
+        resolve_base_commit(str(not_repo))
+
+
+@pytest.mark.asyncio
+async def test_t119_children_execute_in_graph_worktree(tmp_path: Path) -> None:
+    """T119: child sessions of a worktree graph resolve cwd to the worktree path."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _Provider
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    head = _init_git_repo(repo)
+    agent = _mk_agent(repo, tools=["task_graph_create", "write", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(repo), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "write", "args": {"path": "out/a.txt", "content": "hello"}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "worktree": True,
+        "tasks": [{"id": "a", "title": "A", "description": "write out/a.txt",
+                   "tools": ["write", "bash"]}],
+    })
+    assert created["ok"] is True, created
+    graph_id = created["graphId"]
+    for _ in range(150):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None and stored.task("a").status is TaskStatus.COMPLETED
+    assert stored.base_commit == head
+    assert stored.worktree_path is not None
+    # Artifact is inside the graph worktree, never in the caller's main tree.
+    assert (Path(stored.worktree_path) / "out" / "a.txt").read_text(encoding="utf-8") == "hello"
+    assert not (repo / "out" / "a.txt").exists()
+
+
+@pytest.mark.asyncio
+async def test_t105_artifact_without_finish_is_partial_not_confirmed_success(tmp_path: Path) -> None:
+    """T105: a file written without finish() stays an incomplete attempt (not success)."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_metrics import graph_diagnostics
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "write", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    # The child writes a file but never calls finish -> IncompleteExecution.
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "write", "args": {"path": "out/06-audit.md", "content": "partial audit"}}),
+        "I am done now.",
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": True, "maxConcurrent": 1,
+        "tasks": [{"id": "audit", "title": "Audit", "description": "write out/06-audit.md",
+                   "tools": ["write"], "maxAttempts": 2}],
+    })
+    assert created["graphId"], created
+    graph_id = created["graphId"]
+    prior = 0
+    for _ in range(200):
+        stored = load_task_graph(agent, graph_id)
+        if stored is not None and len(stored.attempts_for("audit")) > prior:
+            # Wait for the second attempt to finish as well (maxAttempts=2).
+            if stored.task("audit").status in (
+                TaskStatus.COMPLETED, TaskStatus.FAILED, TaskStatus.INTERRUPTED, TaskStatus.CANCELLED
+            ):
+                break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    attempts = stored.attempts_for("audit")
+    assert attempts, "attempt history must exist"
+    # Artifact exists on disk and is recorded in the attempt manifest.
+    artifact_file = tmp_path / "out" / "06-audit.md"
+    assert artifact_file.exists()
+    first = attempts[0]
+    assert any(item.ref.endswith("out/06-audit.md") for item in first.artifacts)
+    assert first.artifacts[0].attempt_id == first.attempt_id
+    # The task did not become a confirmed success because finish() never ran.
+    assert stored.task("audit").status is not TaskStatus.COMPLETED
+    assert first.status is not TaskStatus.COMPLETED
+    # T116: a started write is unknown external state (never auto-retried).
+    assert first.external_state == "unknown"
+    assert first.retry_disposition == "unknown_external_state"
+    assert first.external_effects
+    # Diagnostics report the partial artifacts and never hide them.
+    metrics = graph_diagnostics(stored)
+    partial_ids = {item["attemptId"] for item in metrics["attemptsWithSideEffects"]}
+    assert first.attempt_id in partial_ids
+    assert metrics["partialArtifactCount"] >= 1
+    # Status text marks the incomplete attempt with side effects.
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": graph_id})
+    text = status["content"][0]["text"]
+    assert "sideEffects" in text or "sideEffects" in json.dumps(status["page"])
+
+
+@pytest.mark.asyncio
+async def test_t124_gate2_controlled_end_to_end_contracts(tmp_path: Path) -> None:
+    """T124 gate 2: resolve -> resume -> event order, outcome, execute=false,
+    side effects, model provenance, status/SQLite/event agreement (fake provider)."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskAttempt, TaskGraph, TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+    from tests.test_subagents import _mk_agent, _Provider
+
+    # (1) resolve -> resume -> task_resumed before task_dispatch_attempt_started
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "task_graph_replan",
+                                       "task_graph_resolve", "task_graph_resume", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "finish", "args": {"summary": "a done", "goal_success": True}}),
+    ])}
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    gid = created["graphId"]
+    store = agent.session_manager.task_graph_store()
+    graph = store.load_graph(gid)
+    graph = TaskGraph.from_dict({
+        **graph.to_dict(),
+        "tasks": [TaskNode.from_dict({**graph.task("a").to_dict(), "status": "failed",
+                                      "externalState": "unknown"}).to_dict()],
+        "attempts": [TaskAttempt("at-u", "a", 1, status=TaskStatus.FAILED,
+                                 external_state="unknown", retry_disposition="unknown_external_state").to_dict()],
+    })
+    store.save_graph(graph)
+    # Resolve does not dispatch and does not consume attempts.
+    resolved = await agent._execute_tool_by_name("task_graph_resolve", {
+        "graphId": gid, "taskId": "a", "attemptId": "at-u",
+        "decision": "confirmed_no_effects", "evidence": "no writes observed",
+    })
+    assert resolved["ok"] is True and resolved["applied"] is True
+    assert load_task_graph(agent, gid).latest_attempt_for("a").attempt_id == "at-u"
+    assert [a.attempt_id for a in load_task_graph(agent, gid).attempts] == ["at-u"]
+    events: list[dict] = []
+    agent.subscribe(events.append)
+    outcome = await agent._execute_tool_by_name("task_graph_resume", {
+        "graphId": gid, "taskId": "a", "resumeId": "gate2-r1",
+    })
+    assert outcome["ok"] is True and outcome["accepted"] is True
+    types = [event.get("type") for event in events]
+    assert "task_resumed" in types and "task_dispatch_attempt_started" in types
+    assert types.index("task_resumed") < types.index("task_dispatch_attempt_started")
+    started = [e for e in events if e.get("type") == "task_dispatch_attempt_started"][0]
+    assert started["graphId"] == gid and started["taskId"] == "a" and started["resumeId"] == "gate2-r1"
+
+    # (2) status / SQLite / events agree; model provenance; outcome.
+    for _ in range(150):
+        stored = load_task_graph(agent, gid)
+        if stored is not None and stored.task("a").status is TaskStatus.COMPLETED:
+            break
+        await asyncio.sleep(0.02)
+    stored = load_task_graph(agent, gid)
+    assert stored is not None and stored.task("a").status is TaskStatus.COMPLETED
+    attempt = stored.latest_attempt_for("a")
+    assert attempt is not None and attempt.model_source == "session_default"
+    assert attempt.effective_model == f"{agent.model.provider}/{agent.model.id}"
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": gid})
+    assert status["ok"] is True
+    assert status["summary"]["outcome"] == "success"
+    assert status["summary"]["finished"] is True
+    page_row = status["page"]["tasks"][0]
+    assert page_row["status"] == "completed"
+    assert page_row["attempts"][-1]["attemptId"] == attempt.attempt_id
+    assert page_row["attempts"][-1]["modelSource"] == "session_default"
+
+    # (3) replan of an execute=false graph with addTasks never dispatches silently.
+    inert = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "x", "title": "X", "description": "x"}],
+    })
+    replanned = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": inert["graphId"],
+        "addTasks": [{"id": "y", "title": "Y", "description": "y"}],
+    })
+    assert replanned["ok"] is True
+    assert replanned["scheduled"] is False and replanned["dispatched"] is False
+    assert replanned["executionState"] != "running"
+    assert replanned["reason"] == "execute_false"

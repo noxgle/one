@@ -27,10 +27,11 @@ from one.core.task_graph import (
     TaskDependency,
     TaskGraph,
     TaskNode,
+    TaskResolution,
     TaskStatus,
 )
 
-TASK_GRAPH_SCHEMA_VERSION = 4
+TASK_GRAPH_SCHEMA_VERSION = 12
 
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: (
@@ -130,6 +131,62 @@ _MIGRATIONS: dict[int, tuple[str, ...]] = {
     # Fala 2 (T094): runtime retry disposition on each attempt.
     4: (
         """ALTER TABLE attempts ADD COLUMN retry_disposition TEXT""",
+    ),
+    # T109: durable parent-input requests bound to graph_id/task_id/attempt_id
+    # so a DAG node waiting for the parent has a discoverable, auditable record
+    # even when the process restarts.
+    12: (
+        """ALTER TABLE attempts ADD COLUMN retry_after REAL""",
+    ),
+    11: (
+        """ALTER TABLE graph_runs ADD COLUMN base_commit TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN worktree_path TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN worktree_id TEXT""",
+        """ALTER TABLE graph_runs ADD COLUMN start_dirty_json TEXT""",
+    ),
+    10: (
+        """ALTER TABLE graph_runs ADD COLUMN max_concurrent INTEGER""",
+    ),
+    9: (
+        """ALTER TABLE attempts ADD COLUMN requested_model TEXT""",
+        """ALTER TABLE attempts ADD COLUMN effective_model TEXT""",
+        """ALTER TABLE attempts ADD COLUMN model_source TEXT""",
+    ),
+    8: (
+        """ALTER TABLE attempts ADD COLUMN external_effects_json TEXT""",
+    ),
+    7: (
+        """ALTER TABLE graph_runs ADD COLUMN auto_execute INTEGER""",
+    ),
+    6: (
+        """CREATE TABLE IF NOT EXISTS task_resolutions (
+            graph_id TEXT NOT NULL,
+            resolution_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            attempt_id TEXT NOT NULL,
+            decision TEXT NOT NULL,
+            author TEXT NOT NULL,
+            evidence TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            PRIMARY KEY (graph_id, resolution_id)
+        )""",
+    ),
+    5: (
+        """CREATE TABLE IF NOT EXISTS parent_input_requests (
+            graph_id TEXT NOT NULL,
+            request_id TEXT NOT NULL,
+            task_id TEXT NOT NULL,
+            attempt_id TEXT,
+            question TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            recommendation TEXT NOT NULL,
+            status TEXT NOT NULL,
+            answer TEXT NOT NULL,
+            resolution TEXT NOT NULL,
+            created_at REAL NOT NULL,
+            resolved_at REAL,
+            PRIMARY KEY (graph_id, request_id)
+        )""",
     ),
 }
 
@@ -275,16 +332,36 @@ class TaskGraphStore:
         import json as _json
 
         conn.execute(
-            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?)
+            """INSERT INTO graph_runs(graph_id, session_id, title, revision, created_at, updated_at, auto_execute, max_concurrent, base_commit, worktree_path, worktree_id, start_dirty_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT(graph_id) DO UPDATE SET
                    session_id = excluded.session_id, title = excluded.title,
-                   revision = excluded.revision, updated_at = excluded.updated_at""",
+                   revision = excluded.revision, updated_at = excluded.updated_at,
+                   auto_execute = excluded.auto_execute,
+                   max_concurrent = excluded.max_concurrent,
+                   base_commit = excluded.base_commit,
+                   worktree_path = excluded.worktree_path,
+                   worktree_id = excluded.worktree_id,
+                   start_dirty_json = excluded.start_dirty_json""",
             (graph.graph_id, graph.session_id, graph.title, graph.revision,
-             graph.created_at, graph.updated_at),
+             graph.created_at, graph.updated_at,
+             None if graph.auto_execute is None else int(graph.auto_execute),
+             graph.max_concurrent,
+             graph.base_commit, graph.worktree_path, graph.worktree_id,
+             _json.dumps(list(graph.start_dirty), ensure_ascii=False) if graph.start_dirty else None),
         )
-        for table in ("artifacts", "attempts", "dependencies", "tasks"):
+        for table in ("artifacts", "attempts", "dependencies", "tasks", "task_resolutions"):
             conn.execute(f"DELETE FROM {table} WHERE graph_id = ?", (graph.graph_id,))
+        for resolution in graph.resolutions:
+            conn.execute(
+                """INSERT INTO task_resolutions(
+                    graph_id, resolution_id, task_id, attempt_id, decision, author,
+                    evidence, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                (graph.graph_id, resolution.resolution_id, resolution.task_id,
+                 resolution.attempt_id, resolution.decision, resolution.author,
+                 resolution.evidence, resolution.created_at),
+            )
         for task in graph.tasks:
             conn.execute(
                 """INSERT INTO tasks(
@@ -315,8 +392,9 @@ class TaskGraphStore:
                     graph_id, attempt_id, task_id, number, status, started_at, ended_at,
                     run_node_id, session_id, summary, error_summary, error_type,
                     external_state, timed_out, report_json, report_errors_json,
-                    report_verified, retry_disposition
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    report_verified, retry_disposition, external_effects_json,
+                    requested_model, effective_model, model_source, retry_after
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (
                     graph.graph_id, attempt.attempt_id, attempt.task_id, attempt.number,
                     attempt.status.value, attempt.started_at, attempt.ended_at,
@@ -329,6 +407,10 @@ class TaskGraphStore:
                     if attempt.report_errors else None,
                     None if attempt.report_verified is None else int(attempt.report_verified),
                     attempt.retry_disposition,
+                    _json.dumps([dict(item) for item in attempt.external_effects], ensure_ascii=False)
+                    if attempt.external_effects else None,
+                    attempt.requested_model, attempt.effective_model, attempt.model_source,
+                    attempt.retry_after,
                 ),
             )
             for ordinal, artifact in enumerate(attempt.artifacts):
@@ -367,6 +449,71 @@ class TaskGraphStore:
         except GraphValidationError as exc:
             raise TaskGraphStoreError(f"Corrupt task graph sidecar row: {exc}") from exc
         return graph
+
+    # ── T109: durable parent-input requests ─────────────────────────────
+    def save_parent_input(self, record: dict[str, Any]) -> None:
+        """Persist one parent-input request bound to its graph/task/attempt.
+
+        Never raises on a missing graph id; the caller decides whether the
+        request is also stored in the session JSONL (the authoritative broker).
+        """
+        graph_id = str(record.get("graphId") or "")
+        request_id = str(record.get("requestId") or "")
+        if not graph_id or not request_id:
+            return
+        conn = self._connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                conn.execute(
+                    """INSERT INTO parent_input_requests(
+                        graph_id, request_id, task_id, attempt_id, question, reason,
+                        recommendation, status, answer, resolution, created_at, resolved_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(graph_id, request_id) DO UPDATE SET
+                        task_id=excluded.task_id, attempt_id=excluded.attempt_id,
+                        question=excluded.question, reason=excluded.reason,
+                        recommendation=excluded.recommendation, status=excluded.status,
+                        answer=excluded.answer, resolution=excluded.resolution,
+                        resolved_at=excluded.resolved_at""",
+                    (
+                        graph_id, request_id, str(record.get("taskId") or ""),
+                        record.get("attemptId"), str(record.get("question") or ""),
+                        str(record.get("reason") or ""), str(record.get("recommendation") or ""),
+                        str(record.get("status") or "pending"), str(record.get("answer") or ""),
+                        str(record.get("resolution") or ""), float(record.get("createdAt") or 0.0),
+                        float(record["resolvedAt"]) if record.get("resolvedAt") is not None else None,
+                    ),
+                )
+                conn.execute("COMMIT")
+            except Exception:
+                conn.execute("ROLLBACK")
+                raise
+        finally:
+            conn.close()
+
+    def list_parent_inputs(self, graph_id: str) -> list[dict[str, Any]]:
+        """Return parent-input requests recorded for one graph (ordered)."""
+        conn = self._connect(write=False)
+        try:
+            rows = conn.execute(
+                """SELECT * FROM parent_input_requests WHERE graph_id = ?
+                   ORDER BY created_at, request_id""",
+                (graph_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+        return [
+            {
+                "graphId": row["graph_id"], "requestId": row["request_id"],
+                "taskId": row["task_id"], "attemptId": row["attempt_id"],
+                "question": row["question"], "reason": row["reason"],
+                "recommendation": row["recommendation"], "status": row["status"],
+                "answer": row["answer"], "resolution": row["resolution"],
+                "createdAt": row["created_at"], "resolvedAt": row["resolved_at"],
+            }
+            for row in rows
+        ]
 
     def list_graphs(self) -> list[dict[str, Any]]:
         conn = self._connect(write=False)
@@ -456,12 +603,57 @@ class TaskGraphStore:
                                  else bool(item["report_verified"])),
                 retry_disposition=(item["retry_disposition"]
                                    if "retry_disposition" in item.keys() else None),
+                external_effects=tuple(
+                    json.loads(item["external_effects_json"])
+                    if "external_effects_json" in item.keys() and item["external_effects_json"]
+                    else ()
+                ),
+                requested_model=(item["requested_model"]
+                                 if "requested_model" in item.keys() else None),
+                effective_model=(item["effective_model"]
+                                 if "effective_model" in item.keys() else None),
+                model_source=(item["model_source"]
+                              if "model_source" in item.keys() and item["model_source"]
+                              else "session_default"),
+                retry_after=(item["retry_after"]
+                             if "retry_after" in item.keys() else None),
             ))
+        resolution_rows = conn.execute(
+            "SELECT * FROM task_resolutions WHERE graph_id = ? ORDER BY created_at, resolution_id",
+            (graph_id,),
+        ).fetchall() if conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name='task_resolutions'"
+        ).fetchone() else []
+        resolutions = tuple(
+            TaskResolution(
+                resolution_id=item["resolution_id"], graph_id=graph_id,
+                task_id=item["task_id"], attempt_id=item["attempt_id"],
+                decision=item["decision"], author=item["author"],
+                evidence=item["evidence"], created_at=item["created_at"],
+            )
+            for item in resolution_rows
+        )
         return TaskGraph(
             graph_id=graph_id, session_id=row["session_id"], title=row["title"],
             revision=int(row["revision"]), created_at=row["created_at"],
             updated_at=row["updated_at"], tasks=tuple(tasks),
             dependencies=tuple(deps), attempts=tuple(attempts),
+            resolutions=resolutions,
+            auto_execute=(None if "auto_execute" not in row.keys() or row["auto_execute"] is None
+                          else bool(row["auto_execute"])),
+            max_concurrent=(row["max_concurrent"]
+                            if "max_concurrent" in row.keys() and row["max_concurrent"] is not None
+                            else None),
+            base_commit=(row["base_commit"]
+                         if "base_commit" in row.keys() else None),
+            worktree_path=(row["worktree_path"]
+                           if "worktree_path" in row.keys() else None),
+            worktree_id=(row["worktree_id"]
+                         if "worktree_id" in row.keys() else None),
+            start_dirty=tuple(
+                json.loads(row["start_dirty_json"])
+                if "start_dirty_json" in row.keys() and row["start_dirty_json"] else ()
+            ),
         )
 
     def get_resume(self, graph_id: str, resume_id: str) -> dict[str, Any] | None:

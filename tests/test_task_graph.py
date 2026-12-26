@@ -274,3 +274,36 @@ def test_result_maps_goal_failure_to_known_and_admission_failure_to_none() -> No
         "ok": False, "error": "503", "errorType": "SubagentTransientError",
     })
     assert transient.external_state == "known"
+
+
+def test_t101_attempt_report_round_trip_and_replan_after_attempt_with_report() -> None:
+    """T101: report/reportErrors/reportVerified survive to_dict/from_dict and replan."""
+    from one.core.task_graph_executor import apply_replan
+
+    attempt = TaskAttempt("at-a1", "a", 1, status=TaskStatus.COMPLETED,
+                          report={"note": "x", "count": 1}, report_verified=True)
+    restored = TaskAttempt.from_dict(attempt.to_dict())
+    assert restored == attempt
+    assert restored.report == {"note": "x", "count": 1}
+    assert restored.report_verified is True
+    assert restored.report_status == "valid"
+
+    graph = build_graph("s", [
+        {"id": "a", "title": "A", "description": "a", "maxAttempts": 2},
+        {"id": "b", "title": "B", "description": "b", "maxAttempts": 2, "dependsOn": ["a"]},
+    ])
+    graph.tasks = tuple(
+        TaskNode.from_dict({**t.to_dict(), "status": "completed"}) if t.task_id == "a" else t
+        for t in graph.tasks
+    )
+    graph.attempts = (attempt,)
+    replanned = apply_replan(graph, add_tasks=[
+        {"id": "c", "title": "C", "description": "c", "dependsOn": ["b"]},
+    ])
+    assert [t.task_id for t in replanned.tasks] == ["a", "b", "c"]
+    assert replanned.revision == graph.revision + 1
+    assert replanned.attempt("at-a1") == attempt
+
+    # Real rewrites of attempt history are still refused.
+    with pytest.raises(Exception, match="cannot update active or completed task a"):
+        apply_replan(graph, update_tasks=[{"id": "a", "title": "A2"}])

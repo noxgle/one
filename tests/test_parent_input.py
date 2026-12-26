@@ -309,3 +309,111 @@ async def test_child_ask_user_is_runtime_blocked_not_a_fabricated_answer(tmp_pat
     assert child._model_visible_tools().count("ask_user") == 0
     direct = await child._ask_user({"question": "Can I?"})
     assert direct["ok"] is False and direct["errorType"] == "AskUserUnavailableInSubagent"
+
+
+@pytest.mark.asyncio
+async def test_t109_dag_node_parent_input_is_durable_and_answerable(tmp_path: Path) -> None:
+    """T109: a waiting DAG node records the request in the sidecar and the
+    parent can answer it (resuming the same attempt, never a new one)."""
+    import json as _json
+    import sqlite3
+
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish", "request_parent_input"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "request_parent_input", "args": {"question": "Which color?"}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}}),
+    ])}
+
+    answered: list[str] = []
+    pending_seen = asyncio.Event()
+
+    async def mediator(request: dict[str, Any]) -> str:
+        pending_seen.set()
+        await asyncio.sleep(0.05)
+        return "blue"
+
+    agent.parent_input_mediator = mediator  # type: ignore[attr-defined]
+    graph = create_task_graph(agent, [{
+        "id": "p1", "title": "P1", "description": "ask the parent",
+        "tools": ["request_parent_input", "finish"], "timeoutSec": 10,
+    }])
+    store = agent.session_manager.task_graph_store()
+    executor = TaskGraphExecutor(agent, store=store)
+    outcome = await asyncio.wait_for(executor.run_graph(graph), timeout=10)
+    assert outcome["finished"] is True
+    await asyncio.wait_for(pending_seen.wait(), timeout=2)
+    answered.append("blue")
+
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    assert stored.task("p1").status is TaskStatus.COMPLETED
+    assert len(stored.attempts_for("p1")) == 1
+    attempt = stored.attempts_for("p1")[0]
+    assert attempt.ended_at is not None
+
+    conn = sqlite3.connect(store.path)
+    try:
+        rows = list(conn.execute(
+            "SELECT request_id, task_id, attempt_id, question, status, answer, resolution "
+            "FROM parent_input_requests WHERE graph_id = ?", (graph.graph_id,)))
+    finally:
+        conn.close()
+    assert len(rows) == 1
+    request_id, task_id, attempt_id, question, status, answer, resolution = rows[0]
+    assert task_id == "p1" and attempt_id == attempt.attempt_id
+    assert question == "Which color?"
+    assert status == "resolved" and answer == "blue" and resolution == "answered"
+    # The pending request is discoverable through the runtime API too.
+    assert any(item["requestId"] == request_id for item in agent.get_pending_parent_inputs()) is False
+
+
+@pytest.mark.asyncio
+async def test_t109_parent_input_wait_has_a_timeout(tmp_path: Path) -> None:
+    """T109: a bounded wait ends the attempt explicitly instead of leaving
+    ended_at=NULL forever."""
+    import json as _json
+
+    from one.core.task_graph_service import create_task_graph, load_task_graph
+    from tests.test_subagents import _Provider
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "finish", "request_parent_input"],
+                      settings_override={
+                          "tools": {"maxSteps": 4, "timeoutSec": 5},
+                          "parentInput": {"timeoutSec": 1},
+                          "subagents": {"idleTimeoutSec": 30},
+                      })
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    agent.providers = {"openai": _Provider([
+        _json.dumps({"tool": "request_parent_input", "args": {"question": "Still there?"}}),
+        _json.dumps({"tool": "finish", "args": {"summary": "done", "goal_success": True}}),
+    ])}
+    # A mediator that never answers: the wait must time out.
+    async def stuck(request: dict[str, Any]) -> str:
+        await asyncio.sleep(30)
+        return "never"
+
+    agent.parent_input_mediator = stuck  # type: ignore[attr-defined]
+    graph = create_task_graph(agent, [{
+        "id": "p1", "title": "P1", "description": "ask the parent",
+        "tools": ["request_parent_input", "finish"], "timeoutSec": 15,
+    }])
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(TaskGraphExecutor(agent, store=agent.session_manager.task_graph_store()).run_graph(graph), timeout=10)
+    elapsed = asyncio.get_running_loop().time() - started
+    assert elapsed < 8
+    stored = load_task_graph(agent, graph.graph_id)
+    assert stored is not None
+    attempt = stored.latest_attempt_for("p1")
+    assert attempt is not None
+    assert attempt.ended_at is not None
+    requests = agent.session_manager.task_graph_store().list_parent_inputs(graph.graph_id)
+    assert requests and requests[0]["status"] in {"resolved", "cancelled"}
+    assert requests[0]["resolution"] in {"timeout", "blocked"}

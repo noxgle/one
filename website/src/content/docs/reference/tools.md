@@ -157,7 +157,7 @@ Overwrite one complete file. path and content must be explicit strings; content:
 
 Default list: yes.
 
-Prompt syntax: `{path, content, progress_summary?}  # content must be an explicit string; overwrites the entire file and content:'' deliberately empties it. Never use writeContentOmitted or '[omitted from model context]' history metadata as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. If bash is available and JSON serialization is difficult, use <<'ONE_EOF' with a delimiter absent as a standalone body line, quote the destination, preserve literal $/backticks/backslashes, and verify the resulting file (the JSON command string must still be valid).`
+Prompt syntax: `{path, content, progress_summary?}  # content must be an explicit string; overwrites the file and content:'' deliberately empties it. Never pass writeContentOmitted or '[omitted from model context]' as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. In bash, <<'ONE_EOF' with a unique delimiter preserves literal text; verify the file.`
 
 ```json
 {
@@ -339,7 +339,7 @@ Ask the human necessary decisions and wait for their answer, then continue the s
 
 Default list: yes.
 
-Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3, recommended_option, recommendation_reason}], timeoutSec?}  # 1-8 grouped decisions; runtime adds a 'custom' free-text choice per question and shared additional_text; questions never approve tools`
+Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3, recommended_option, recommendation_reason}], timeoutSec?}  # 1-8 grouped decisions; runtime adds a 'custom' choice and shared additional_text; questions never approve tools`
 
 ```json
 {
@@ -489,7 +489,7 @@ Delegate a subtask to an isolated subagent. For smaller/less capable models, pre
 
 Default list: yes.
 
-Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional mcp_servers is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout (0 selects the configured idle timeout, never disables it); numeric temperature overrides temperatureMode, otherwise inherits parent`
+Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. mcp_servers: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout (0=configured idle timeout, never disables); temperature overrides temperatureMode, else inherits parent`
 
 ```json
 {
@@ -564,12 +564,12 @@ Apply an OpenCode patch-format patch, NOT a standard ---/+++ unified diff. patch
 
 Default list: yes.
 
-Prompt syntax: `{patchText, progress_summary?}  # non-empty string in OpenCode patch format, NOT ---/+++ unified diff. Exact Update example: *** Begin Patch
+Prompt syntax: `{patchText, progress_summary?}  # OpenCode patch format, NOT ---/+++ unified diff. Example: *** Begin Patch
 *** Update File: file.txt
 @@
 -old
 +new
-*** End Patch. For updates, prefix unchanged context lines with a space; read the current file first. Matches are exact; ambiguous hunks fail and there is no fuzzy matching. On mismatch re-read and rebuild the patch. Supports Add/Update/Delete/Move; Add/Move targets must be absent; conflicts and symlinks rejected; staged backup/rollback-protected`
+*** End Patch. For updates, prefix unchanged context lines with a space; read the file first. Matches are exact; ambiguous hunks fail, no fuzzy matching; On mismatch re-read and rebuild the patch. Add/Update/Delete/Move; conflicts and symlinks rejected`
 
 ```json
 {
@@ -621,11 +621,11 @@ Prompt syntax: `{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text`
 
 ## task_graph_create
 
-Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true). Returns bounded task results and the persisted graphId/revision.
+Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true), optional maxConcurrent, optional worktree (default false: create an isolated git worktree for this graph). Returns bounded task results and the persisted graphId/revision.
 
 Default list: yes.
 
-Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # condition is success|completed|failed (failed enables cleanup tasks); dependencies[].dependsOn accepts one id or a list # Create a durable Task DAG plan and run it through the existing subagent lifecycle (Main Agent only); execute=false only persists it. Use for multi-step work with explicit dependencies, unrelated to the session parent/child tree`
+Prompt syntax: `{title?, execute?, maxConcurrent?, worktree?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # condition is success|completed|failed; dependsOn is one id or a list # Create and run a durable Task DAG (Main Agent only); execute=false only persists it. Use for multi-step work with dependencies, unrelated to the session parent/child tree`
 
 ```json
 {
@@ -635,6 +635,13 @@ Prompt syntax: `{title?, execute?, tasks:[{id, title, description, dependsOn?, m
       "type": "string"
     },
     "execute": {
+      "type": "boolean"
+    },
+    "maxConcurrent": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "worktree": {
       "type": "boolean"
     },
     "tasks": {
@@ -797,13 +804,13 @@ Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: d
 }
 ```
 
-## task_graph_replan
+## task_graph_resolve
 
-Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
+Durably resolve a task attempt whose external_state is unknown (Main Agent only). Closed decisions: confirmed_no_effects, effects_verified, compensated, still_unknown. Arguments: graphId, taskId, attemptId, decision; optional evidence, resolutionId. It never dispatches a new attempt or consumes maxAttempts; resume/retry is a separate operation.
 
 Default list: yes.
 
-Prompt syntax: `{graphId, addTasks?, updateTasks?, removeTasks?, dependencies?}  # Controlled replan with DAG validation; running/completed tasks are immutable (Main Agent only)`
+Prompt syntax: `{graphId, taskId, attemptId, decision: confirmed_no_effects|effects_verified|compensated|still_unknown, evidence?, resolutionId?}  # resolve an unknown external_state attempt (Main Agent only); no dispatch, no retry budget`
 
 ```json
 {
@@ -812,6 +819,99 @@ Prompt syntax: `{graphId, addTasks?, updateTasks?, removeTasks?, dependencies?} 
     "graphId": {
       "type": "string",
       "minLength": 1
+    },
+    "taskId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "attemptId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "decision": {
+      "type": "string",
+      "enum": [
+        "confirmed_no_effects",
+        "effects_verified",
+        "compensated",
+        "still_unknown"
+      ]
+    },
+    "evidence": {
+      "type": "string"
+    },
+    "resolutionId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "graphId",
+    "taskId",
+    "attemptId",
+    "decision"
+  ],
+  "additionalProperties": false
+}
+```
+
+## task_graph_resume
+
+Idempotently resume a safely-terminated Task DAG task (failed/interrupted with known external state) through the same service as RPC resume_task (Main Agent only). Arguments: graphId, taskId, optional resumeId (runtime generates one when omitted). A repeated resumeId never starts a second attempt; a task with external_state=unknown is refused.
+
+Default list: yes.
+
+Prompt syntax: `{graphId, taskId, resumeId?}  # idempotent resume of a safely-terminated task (Main Agent only)`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "graphId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "taskId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "resumeId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    }
+  },
+  "required": [
+    "graphId",
+    "taskId"
+  ],
+  "additionalProperties": false
+}
+```
+
+## task_graph_replan
+
+Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
+
+Default list: yes.
+
+Prompt syntax: `{graphId, execute?, maxConcurrent?, addTasks?, updateTasks?, removeTasks?, dependencies?}  # Controlled replan; active/completed tasks are immutable (Main Agent only); execute omitted inherits graph mode`
+
+```json
+{
+  "type": "object",
+  "properties": {
+    "graphId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "execute": {
+      "type": "boolean"
+    },
+    "maxConcurrent": {
+      "type": "integer",
+      "minimum": 1
     },
     "addTasks": {
       "type": "array",

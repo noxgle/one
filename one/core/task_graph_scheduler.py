@@ -10,9 +10,14 @@ from typing import Any
 
 from one.core.subagent_policy import SubagentPolicy
 from one.core.task_graph import (
+    MAX_TEXT_CHARS,
+    MODEL_PROVENANCE_SOURCES,
+    RESOLUTION_DECISIONS,
+    RESOLUTION_EVIDENCE_REQUIRED,
     TaskAttempt,
     TaskGraph,
     TaskNode,
+    TaskResolution,
     TaskResult,
     TaskStatus,
     attempt_counters,
@@ -20,6 +25,40 @@ from one.core.task_graph import (
     classify_retry_disposition,
 )
 from one.core.task_graph_validator import derived_states, graph_is_finished
+
+
+def record_model_provenance(
+    graph: TaskGraph,
+    attempt_id: str,
+    *,
+    requested_model: str | None,
+    effective_model: str | None,
+    model_source: str,
+    now: float | None = None,
+) -> bool:
+    """T120/D-009: attach requested/effective model + source to one attempt.
+
+    Never mutates the task history semantics: only the attempt row gains the
+    three provenance fields.  Returns False when the attempt is unknown.
+    """
+    if model_source not in MODEL_PROVENANCE_SOURCES:
+        model_source = "session_default"
+    updated = None
+    for attempt in graph.attempts:
+        if attempt.attempt_id == attempt_id:
+            updated = TaskAttempt.from_dict({
+                **attempt.to_dict(),
+                "requestedModel": requested_model,
+                "effectiveModel": effective_model,
+                "modelSource": model_source,
+            })
+            break
+    if updated is None:
+        return False
+    graph.attempts = tuple(updated if item.attempt_id == attempt_id else item
+                           for item in graph.attempts)
+    graph.touch(now)
+    return True
 
 
 class GraphScheduler:
@@ -195,6 +234,9 @@ class GraphScheduler:
         run_node_id: str | None = None,
         session_id: str | None = None,
         now: float | None = None,
+        requested_model: str | None = None,
+        effective_model: str | None = None,
+        model_source: str = "session_default",
     ) -> TaskAttempt:
         if not isinstance(attempt_id, str) or not attempt_id:
             raise ValueError("attempt_id must be a non-empty string")
@@ -215,6 +257,8 @@ class GraphScheduler:
             number=self.next_attempt_number(graph, task_id),
             status=TaskStatus.RUNNING, started_at=timestamp,
             run_node_id=run_node_id, session_id=session_id,
+            requested_model=requested_model, effective_model=effective_model,
+            model_source=model_source,
         )
         graph.attempts = (*graph.attempts, attempt)
         updated = TaskNode.from_dict({**node.to_dict(), "status": TaskStatus.RUNNING.value,
@@ -222,6 +266,23 @@ class GraphScheduler:
         graph.tasks = tuple(updated if item.task_id == task_id else item for item in graph.tasks)
         graph.touch(timestamp)
         return attempt
+
+    def record_model_provenance(
+        self,
+        graph: TaskGraph,
+        attempt_id: str,
+        *,
+        requested_model: str | None,
+        effective_model: str | None,
+        model_source: str,
+        now: float | None = None,
+    ) -> None:
+        """T120/D-009: record resolved model provenance on a running attempt."""
+        record_model_provenance(
+            graph, attempt_id, requested_model=requested_model,
+            effective_model=effective_model, model_source=model_source,
+            now=self._now(now),
+        )
 
     def apply_result(
         self,
@@ -259,7 +320,12 @@ class GraphScheduler:
             error_type=result.error_type,
             external_state=result.external_state,
         )
-        retry_available = False
+        retry_available = (
+            not result.ok
+            and not result.cancelled
+            and disposition == "retryable"
+            and attempt.number < node.max_attempts
+        )
         if result.cancelled:
             attempt_status = TaskStatus.CANCELLED
             task_status = TaskStatus.CANCELLED
@@ -267,13 +333,12 @@ class GraphScheduler:
             attempt_status = TaskStatus.COMPLETED
             task_status = TaskStatus.COMPLETED
         elif result.timed_out:
+            # T116/D-004: a timeout with no started external effect is
+            # retryable up to maxAttempts; with started effects (or missing
+            # evidence) it stays interrupted/unknown and never auto-retries.
             attempt_status = TaskStatus.INTERRUPTED
-            task_status = TaskStatus.INTERRUPTED
+            task_status = TaskStatus.PENDING if retry_available else TaskStatus.INTERRUPTED
         else:
-            retry_available = (
-                disposition == "retryable"
-                and attempt.number < node.max_attempts
-            )
             attempt_status = TaskStatus.FAILED
             task_status = TaskStatus.PENDING if retry_available else TaskStatus.FAILED
         finalized = TaskAttempt.from_dict({
@@ -292,6 +357,8 @@ class GraphScheduler:
             "externalState": result.external_state if not result.ok else "none",
             "timedOut": result.timed_out,
             "retryDisposition": disposition,
+            "retryAfterSec": result.retry_after,
+            "externalEffects": [dict(item) for item in result.external_effects],
             "report": result.report,
             "reportErrors": list(result.report_errors),
             "reportVerified": result.report_verified,
@@ -303,8 +370,11 @@ class GraphScheduler:
             "errorSummary": "" if result.ok else (result.error_summary or node.error_summary),
             "externalState": result.external_state if not result.ok else "none",
             "retryNotBefore": (
-                timestamp + node.retry_backoff_sec
-                if (retry_available and node.retry_backoff_sec)
+                timestamp + max(
+                    float(node.retry_backoff_sec or 0),
+                    float(result.retry_after or 0),
+                )
+                if retry_available and (node.retry_backoff_sec or result.retry_after)
                 else None
             ),
         })
@@ -366,6 +436,98 @@ class GraphScheduler:
         return {"applied": True, "idempotent": False, "attemptId": attempt_id,
                 "taskId": attempt.task_id, "status": updated.status.value}
 
+    def resolve_task(
+        self,
+        graph: TaskGraph,
+        task_id: str,
+        attempt_id: str,
+        decision: str,
+        *,
+        author: str = "main",
+        evidence: str = "",
+        resolution_id: str | None = None,
+        now: float | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly resolve an attempt with unknown external state (T113/D-001).
+
+        Decisions have distinct, explicit consequences (review fix):
+        ``confirmed_no_effects`` marks the state known and allows a later
+        explicit resume; ``compensated`` requires evidence and then allows a
+        later explicit resume; ``effects_verified`` requires evidence and
+        CLOSES the task as a verified success (status completed, never
+        re-executed, no resume); ``still_unknown`` leaves the task blocked.
+        No variant dispatches an attempt or consumes ``maxAttempts``.
+        """
+        if decision not in RESOLUTION_DECISIONS:
+            allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
+            raise ValueError(f"decision must be one of: {allowed}")
+        if decision in RESOLUTION_EVIDENCE_REQUIRED and not (evidence or "").strip():
+            raise ValueError(
+                f"evidence is required for resolution decision {decision}"
+            )
+        node = graph.task(task_id)
+        attempt = next((item for item in graph.attempts if item.attempt_id == attempt_id), None)
+        if attempt is None:
+            return {"applied": False, "reason": "unknown_attempt", "taskId": task_id,
+                    "attemptId": attempt_id}
+        if attempt.task_id != task_id:
+            return {"applied": False, "reason": "attempt_task_mismatch", "taskId": task_id,
+                    "attemptId": attempt_id}
+        if attempt.external_state != "unknown" and node.external_state != "unknown":
+            return {"applied": False, "reason": "not_unknown_state", "taskId": task_id,
+                    "attemptId": attempt_id}
+        timestamp = self._now(now)
+        if resolution_id is None:
+            resolution_id = f"{graph.graph_id}-{task_id}-{attempt_id}-{decision}"[:128]
+        if any(item.resolution_id == resolution_id for item in graph.resolutions):
+            return {"applied": False, "idempotent": True, "reason": "already_recorded",
+                    "taskId": task_id, "attemptId": attempt_id,
+                    "resolutionId": resolution_id}
+        resolution = TaskResolution(
+            resolution_id=resolution_id, graph_id=graph.graph_id, task_id=task_id,
+            attempt_id=attempt_id, decision=decision, author=author,
+            evidence=evidence, created_at=timestamp,
+        )
+        graph.resolutions = (*graph.resolutions, resolution)
+        closed_task = False
+        if resolution.closes_task:
+            # effects_verified: the attempt's effects are verified, so the
+            # task is closed as a verified success WITHOUT any re-execution.
+            # The attempt row keeps its original failure audit; the task
+            # status becomes completed and resume is refused.
+            closed_task = True
+            updated = TaskNode.from_dict({
+                **node.to_dict(), "externalState": "known", "updatedAt": timestamp,
+                "status": TaskStatus.COMPLETED.value,
+                "errorSummary": "",
+                "resultSummary": (
+                    f"verified by task_graph_resolve: {resolution.evidence}"
+                )[:MAX_TEXT_CHARS],
+            })
+            graph.tasks = tuple(updated if item.task_id == task_id else item
+                                for item in graph.tasks)
+            finalized = TaskAttempt.from_dict({
+                **attempt.to_dict(), "externalState": "known",
+            })
+            graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item
+                                   for item in graph.attempts)
+        elif resolution.unblocks:
+            updated = TaskNode.from_dict({
+                **node.to_dict(), "externalState": "known", "updatedAt": timestamp,
+            })
+            graph.tasks = tuple(updated if item.task_id == task_id else item
+                                for item in graph.tasks)
+            finalized = TaskAttempt.from_dict({
+                **attempt.to_dict(), "externalState": "known",
+            })
+            graph.attempts = tuple(finalized if item.attempt_id == attempt_id else item
+                                   for item in graph.attempts)
+        graph.touch(timestamp)
+        return {"applied": True, "idempotent": False, "taskId": task_id,
+                "attemptId": attempt_id, "resolutionId": resolution_id,
+                "decision": decision, "unblocks": resolution.unblocks,
+                "closedTask": closed_task, "resumable": resolution.allows_resume}
+
     def resume_task(
         self,
         graph: TaskGraph,
@@ -384,6 +546,22 @@ class GraphScheduler:
         extended by one up to ``MAX_ATTEMPTS_PER_TASK``.
         """
         node = graph.task(task_id)
+        latest_resolution = next(
+            (item for item in reversed(graph.resolutions) if item.task_id == task_id),
+            None,
+        )
+        if latest_resolution is not None:
+            if latest_resolution.decision == "effects_verified":
+                return {
+                    "applied": False, "idempotent": False, "taskId": task_id,
+                    "status": node.status.value, "reason": "effects_verified_closed",
+                }
+            if (latest_resolution.decision == "compensated"
+                    and not (latest_resolution.evidence or "").strip()):
+                return {
+                    "applied": False, "idempotent": False, "taskId": task_id,
+                    "status": node.status.value, "reason": "compensation_evidence_required",
+                }
         if node.status not in (TaskStatus.FAILED, TaskStatus.INTERRUPTED):
             return {
                 "applied": False, "idempotent": True, "taskId": task_id,

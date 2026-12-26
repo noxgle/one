@@ -22,6 +22,8 @@ from .request_parent_input import request_parent_input_tool
 from .spawn_subagent import spawn_subagent_tool
 from .task_graph_create import task_graph_create_tool
 from .task_graph_replan import task_graph_replan_tool
+from .task_graph_resolve import task_graph_resolve_tool
+from .task_graph_resume import task_graph_resume_tool
 from .task_graph_status import task_graph_status_tool
 from .web_connect import web_connect_tool
 from .write import write_tool
@@ -93,7 +95,7 @@ def native_tool_definitions(
 DEFAULT_TOOL_NAMES: list[str] = [
     "read", "read_image", "bash", "edit", "write", "grep", "find", "ls", "web_connect", "evidence_read",
     "finish", "plan", "spawn_subagent", "task_graph_create",
-    "task_graph_status", "task_graph_replan", "ask_user", "apply_patch",
+    "task_graph_status", "task_graph_replan", "task_graph_resolve", "task_graph_resume", "ask_user", "apply_patch",
 ]
 
 all_tools: dict[str, ToolDef] = {
@@ -194,11 +196,13 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_create": ToolDef(
         "task_graph_create",
-        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true). Returns bounded task results and the persisted graphId/revision.",
+        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true), optional maxConcurrent, optional worktree (default false: create an isolated git worktree for this graph). Returns bounded task results and the persisted graphId/revision.",
         task_graph_create_tool,
         {"type":"object","properties":{
             "title":{"type":"string"},
             "execute":{"type":"boolean"},
+            "maxConcurrent":{"type":"integer","minimum":1},
+            "worktree":{"type":"boolean"},
             "tasks":{"type":"array","minItems":1,"maxItems":64,"items":{"type":"object","properties":{
                 "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
                 "description":{"type":"string","minLength":1},
@@ -229,12 +233,37 @@ all_tools: dict[str, ToolDef] = {
             "limit":{"type":"integer","minimum":1,"maximum":50}
         },"additionalProperties":False},
     ),
+    "task_graph_resolve": ToolDef(
+        "task_graph_resolve",
+        "Durably resolve a task attempt whose external_state is unknown (Main Agent only). Closed decisions: confirmed_no_effects, effects_verified, compensated, still_unknown. Arguments: graphId, taskId, attemptId, decision; optional evidence, resolutionId. It never dispatches a new attempt or consumes maxAttempts; resume/retry is a separate operation.",
+        task_graph_resolve_tool,
+        {"type":"object","properties":{
+            "graphId":{"type":"string","minLength":1},
+            "taskId":{"type":"string","minLength":1},
+            "attemptId":{"type":"string","minLength":1},
+            "decision":{"type":"string","enum":["confirmed_no_effects","effects_verified","compensated","still_unknown"]},
+            "evidence":{"type":"string"},
+            "resolutionId":{"type":"string","minLength":1,"maxLength":128}
+        },"required":["graphId","taskId","attemptId","decision"],"additionalProperties":False},
+    ),
+    "task_graph_resume": ToolDef(
+        "task_graph_resume",
+        "Idempotently resume a safely-terminated Task DAG task (failed/interrupted with known external state) through the same service as RPC resume_task (Main Agent only). Arguments: graphId, taskId, optional resumeId (runtime generates one when omitted). A repeated resumeId never starts a second attempt; a task with external_state=unknown is refused.",
+        task_graph_resume_tool,
+        {"type":"object","properties":{
+            "graphId":{"type":"string","minLength":1},
+            "taskId":{"type":"string","minLength":1},
+            "resumeId":{"type":"string","minLength":1,"maxLength":128}
+        },"required":["graphId","taskId"],"additionalProperties":False},
+    ),
     "task_graph_replan": ToolDef(
         "task_graph_replan",
-        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
+        "Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).",
         task_graph_replan_tool,
         {"type":"object","properties":{
             "graphId":{"type":"string","minLength":1},
+            "execute":{"type":"boolean"},
+            "maxConcurrent":{"type":"integer","minimum":1},
             "addTasks":{"type":"array","items":{"type":"object","properties":{
                 "id":{"type":"string","minLength":1},"title":{"type":"string","minLength":1},
                 "description":{"type":"string","minLength":1},

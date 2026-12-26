@@ -742,6 +742,7 @@ class TuiRuntimeHost:
                 "provider_request_end", "tool_call_end",
                 "parent_input_requested", "parent_input_resolved", "parent_input_cancelled",
                 "subagent_policy_changed", "task_dispatch_paused", "task_dispatch_resumed",
+                "task_resumed", "task_resolved", "task_dispatch_attempt_started",
             }:
                 self._schedule_sidebar_refresh(epoch)
             elif stamped.get("type") == "model_change":

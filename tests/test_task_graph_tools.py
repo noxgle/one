@@ -494,10 +494,14 @@ async def test_task_graph_status_text_shortens_task_list_explicitly_when_oversiz
     assert len(text) <= 8000
     doc = _json.loads(text)
     assert doc["totalTasks"] == 40
-    assert "tasksOmitted" in doc and doc["tasksOmitted"] >= 1
-    assert doc["firstOmittedTaskId"] in {f"b{i}" for i in range(40)}
+    # T104: the page stays valid JSON and bounded; either it fits after
+    # shrinking per-row heavy fields, or omitted rows are counted and named.
     assert doc["tasks"], "at least one task row must remain visible"
-    assert "textTruncated" not in doc
+    assert doc.get("textTruncated") is True
+    if "tasksOmitted" in doc:
+        assert doc["tasksOmitted"] >= 1
+        assert doc["firstOmittedTaskId"] in {f"b{i}" for i in range(40)}
+    assert doc["hasMore"] is False and doc["truncated"] is False
 
 
 @pytest.mark.asyncio
@@ -523,3 +527,303 @@ async def test_task_graph_replan_text_carries_execution_contract(tmp_path: Path)
     for key in ("graphId", "revision", "statusCounts", "scheduled", "dispatched",
                 "readyCount", "finished", "executionState", "reason"):
         assert key in doc, key
+
+
+def _status_page(n: int = 64, *, heavy: bool = False) -> dict:
+    tasks = []
+    for i in range(n):
+        row = {"taskId": f"t{i}", "title": f"Task {i}", "status": "pending", "derived": "ready",
+               "attempts": [{"attemptId": "a" * 60, "taskId": f"t{i}", "number": 1, "status": "failed"}]}
+        if heavy:
+            row.update(resultSummary="x" * 300, errorSummary="y" * 300,
+                       tools=[f"tool_{k}" * 10 for k in range(30)],
+                       mcpServers=[f"srv_{k}" * 10 for k in range(30)])
+        tasks.append(row)
+    return {"available": True, "graphId": "g1", "revision": 3, "totalTasks": n, "offset": 0,
+            "limit": n, "nextOffset": None, "hasMore": False, "statusCounts": {"pending": n},
+            "tasks": tasks,
+            "states": {f"t{i}": {"derived": "ready", "reason": None, "status": "pending"} for i in range(n)},
+            "dependencies": [{"taskId": f"t{i}", "dependsOn": "t0", "condition": "success"}
+                             for i in range(1, n)],
+            "totalDependencies": n - 1, "dependenciesTruncated": False}
+
+
+def test_t104_status_text_is_always_valid_bounded_json() -> None:
+    """T104: 64 tasks/63 deps and heavy rows never produce sliced JSON."""
+    from one.core.agent_session import _bounded_graph_status_text, _bounded_graph_summary_text
+
+    for page in (_status_page(64), _status_page(64, heavy=True), _status_page(8, heavy=True)):
+        text = _bounded_graph_status_text(page)
+        assert len(text) <= 8000
+        doc = json.loads(text)
+        assert doc["ok"] is True
+        assert doc["totalTasks"] == page["totalTasks"]
+        # textTruncated (size cap) and truncated/hasMore (page) are disjoint concepts.
+        assert doc["hasMore"] is False and doc["truncated"] is False
+        assert doc.get("textTruncated") is True
+        assert "tasks" in doc
+
+    # Header-only fallback is still valid JSON and explicit about the cap.
+    page = _status_page(2)
+    page["graphId"] = "g" * 9000
+    text = _bounded_graph_status_text(page, limit=200)
+    doc = json.loads(text)
+    assert len(text) <= 200 and doc.get("textTruncated") is True
+
+    # The summary fallback for oversize payloads is also valid JSON.
+    fallback = json.loads(_bounded_graph_summary_text({"ok": True, "graphId": "g1", "tasks": [{"x": "y" * 9000}]}, limit=500))
+    assert fallback["textTruncated"] is True
+
+
+@pytest.mark.asyncio
+async def test_t103_max_attempts_boundaries_identical_in_create_and_replan(tmp_path: Path) -> None:
+    """T103: maxAttempts 1..5 accepted, invalid values rejected identically."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    for value, ok in ((1, True), (5, True), (0, False), (6, False), (9, False), (5.0, False),
+                      ("5", False), (True, False)):
+        created = await agent._execute_tool_by_name("task_graph_create", {
+            "execute": False,
+            "tasks": [{"id": "a", "title": "A", "description": "a", "maxAttempts": value}],
+        })
+        assert created["ok"] is ok, (value, created)
+        if not ok:
+            assert "task max_attempts must be an integer between 1 and 5" in created["error"]
+
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    assert created["ok"] is True
+    from one.core.task_graph_service import load_task_graph
+
+    graph = load_task_graph(agent, created["graphId"])
+    assert graph is not None and graph.task("a").max_attempts == 1
+    for value, ok in ((5, True), (6, False), (0, False), ("5", False)):
+        replan = await agent._execute_tool_by_name("task_graph_replan", {
+            "graphId": created["graphId"], "execute": False,
+            "updateTasks": [{"id": "a", "maxAttempts": value}],
+        })
+        assert replan["ok"] is ok, (value, replan)
+        if not ok:
+            assert "task max_attempts must be an integer between 1 and 5" in replan["error"]
+
+
+@pytest.mark.asyncio
+async def test_t122_replan_addtasks_preflight_matches_create_for_every_static_error(tmp_path: Path) -> None:
+    """T122/D-011: addTasks gets exactly the same preflight as task_graph_create."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a", "tools": ["bash"]}],
+    })
+    assert created["ok"] is True
+    graph_id = created["graphId"]
+
+    cases = [
+        ({"id": "b", "title": "B"}, "non-empty description"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": ["nope"]}, "Unknown tools: nope"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": ["read"]}, "outside the parent tool set"),
+        ({"id": "b", "title": "B", "description": "do b", "tools": []}, "must not be empty"),
+        ({"id": "b", "title": "B", "description": "do b", "preset": "missing-preset"}, "Invalid preset"),
+        ({"id": "b", "title": "B", "description": "do b", "model": "missing-slash"}, "Model is invalid"),
+        ({"id": "b", "title": "B", "description": "do b", "mcpServers": ["ghost"]}, "Unknown MCP servers: ghost"),
+    ]
+    for spec, expected in cases:
+        outcome = await agent._execute_tool_by_name("task_graph_replan", {
+            "graphId": graph_id, "execute": False, "addTasks": [spec],
+        })
+        assert outcome["ok"] is False, (spec, outcome)
+        assert outcome["errorType"] == "InvalidTaskGraphReplan"
+        assert expected in outcome["error"], (spec, outcome["error"])
+        stored = load_task_graph(agent, graph_id)
+        assert stored is not None and stored.revision == created["revision"]
+        assert [t.task_id for t in stored.tasks] == ["a"]
+    # The same specs fail create with the same messages (no weaker path exists).
+    for spec, expected in cases:
+        outcome = await agent._execute_tool_by_name("task_graph_create", {
+            "execute": False, "tasks": [spec],
+        })
+        assert outcome["ok"] is False and outcome["errorType"] == "InvalidTaskGraph"
+        assert expected in outcome["error"], (spec, outcome["error"])
+
+
+@pytest.mark.asyncio
+async def test_t122_replan_update_tasks_is_preflighted_and_history_is_protected(tmp_path: Path) -> None:
+    """T122/D-011: updateTasks validation and the per-task history guard."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "bash", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b", "dependsOn": ["a"]},
+        ],
+    })
+    graph_id = created["graphId"]
+
+    bad_tools = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "tools": ["nope"]}],
+    })
+    assert bad_tools["ok"] is False and "Unknown tools: nope" in bad_tools["error"]
+    bad_desc = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "description": "   "}],
+    })
+    assert bad_desc["ok"] is False and "non-empty description" in bad_desc["error"]
+
+    # Pending task without attempt history: updating it is allowed.
+    allowed = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "description": "do b revised"}],
+    })
+    assert allowed["ok"] is True, allowed
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None and stored.revision == allowed["revision"]
+    assert stored.task("b").description == "do b revised"
+
+    # Task with attempt history: rewriting its dependsOn is rejected (and a
+    # task without attempts may still change it).
+    import pytest as _pytest
+
+    from one.core.task_graph import TaskAttempt, TaskGraph, TaskNode
+    from one.core.task_graph_validator import GraphValidationError, validate_replan
+
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.FAILED.value,
+                            "externalState": "known"})
+        if task.task_id == "b" else task
+        for task in stored.tasks
+    )
+    stored.attempts = (*stored.attempts, TaskAttempt(
+        "at-b1", "b", 1, status=TaskStatus.FAILED, external_state="known"))
+    agent.session_manager.task_graph_store().save_graph(stored)
+    tracked = TaskGraph.from_dict({
+        **stored.to_dict(),
+        "revision": stored.revision + 1,
+        "dependencies": [],
+    })
+    with _pytest.raises(GraphValidationError, match="attempt history"):
+        validate_replan(stored, tracked)
+    # Same dependency removal on a task without attempt history is accepted.
+    untracked = TaskGraph.from_dict({**stored.to_dict(), "attempts": [],
+                                     "tasks": [
+                                         TaskNode.from_dict({**task.to_dict(),
+                                                             "status": TaskStatus.PENDING.value}).to_dict()
+                                         for task in stored.tasks
+                                     ]})
+    validate_replan(untracked, tracked)
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_unknown_top_level_arguments_rejected_not_silent_noop(tmp_path: Path) -> None:
+    """Quickcheck fix: unsupported top-level args fail before any write/revision."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    gid = created["graphId"]
+    rev = created["revision"]
+
+    bad_create = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "titleIdFormat_override": "x",
+        "tasks": [{"id": "b", "title": "B", "description": "b"}],
+    })
+    assert bad_create["ok"] is False and bad_create["errorType"] == "InvalidTaskGraph"
+    assert "Unsupported arguments for task_graph_create: titleIdFormat_override" in bad_create["error"]
+
+    bad_replan = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "tasks": "[{\"id\": \"x\"}]",
+    })
+    assert bad_replan["ok"] is False and bad_replan["errorType"] == "InvalidTaskGraphReplan"
+    assert "Unsupported arguments for task_graph_replan: tasks" in bad_replan["error"]
+    stored = await agent._execute_tool_by_name("task_graph_status", {"graphId": gid})
+    assert stored["page"]["revision"] == rev
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_duplicate_dependency_and_history_removal_have_clear_errors(tmp_path: Path) -> None:
+    """Quickcheck fixes: duplicate (task, dependency) pairs are rejected and
+    removing a task with attempt history explains the real reason."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskAttempt, TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    gid = created["graphId"]
+    duplicate = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "execute": False,
+        "addTasks": [{"id": "b", "title": "B", "description": "b"}],
+        "dependencies": [
+            {"taskId": "b", "dependsOn": "a", "condition": "success"},
+            {"taskId": "b", "dependsOn": "a", "condition": "failed"},
+        ],
+    })
+    assert duplicate["ok"] is False and duplicate["errorType"] == "InvalidTaskGraphReplan"
+    assert "duplicate dependency edge: b -> a" in duplicate["error"]
+
+    stored = load_task_graph(agent, gid)
+    assert stored is not None
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.INTERRUPTED.value,
+                            "externalState": "known"}) if task.task_id == "a" else task
+        for task in stored.tasks
+    )
+    stored.attempts = (*stored.attempts, TaskAttempt(
+        "at-a1", "a", 1, status=TaskStatus.INTERRUPTED, external_state="known"))
+    agent.session_manager.task_graph_store().save_graph(stored)
+    removed = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": gid, "execute": False, "removeTasks": ["a"],
+    })
+    assert removed["ok"] is False and removed["errorType"] == "InvalidTaskGraphReplan"
+    assert "cannot remove task a: it has attempt history" in removed["error"]
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_status_text_carries_capacity_and_diagnostics(tmp_path: Path) -> None:
+    """Quickcheck fix: model-visible status text includes capacity + key metrics."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "a"}],
+    })
+    page = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"]})
+    doc = _json.loads(page["content"][0]["text"])
+    assert isinstance(doc.get("capacity"), dict)
+    assert "effectiveMaxConcurrent" in doc["capacity"]
+    assert "reloadContract" in doc["capacity"]
+    assert isinstance(doc.get("metrics"), dict)
+    for key in ("outcome", "attemptCount", "retryCount", "readyCount"):
+        assert key in doc["metrics"]

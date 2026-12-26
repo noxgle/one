@@ -106,6 +106,7 @@ REFUSAL_RETRY_ERROR_TYPES = frozenset({"subagents_disabled", "RunCapacityExceede
 # A transient provider/API failure that exhausted (or had disabled) in-child
 # retries; the graph-level retry budget applies with retryBackoffSec.
 TRANSIENT_RETRY_ERROR_TYPES = frozenset({"SubagentTransientError"})
+MODEL_PROVENANCE_SOURCES = frozenset({"task", "preset", "session_default"})
 
 
 def attempt_counts_toward_budget(attempt: TaskAttempt) -> bool:
@@ -150,8 +151,12 @@ def classify_retry_disposition(
         return "not_applicable"
     if error_type in REFUSAL_RETRY_ERROR_TYPES:
         return "not_applicable"
-    if timed_out or cancelled or external_state == "unknown":
+    if cancelled or external_state == "unknown":
         return "unknown_external_state"
+    if timed_out:
+        # T116: a timeout with no started external effects is retryable; a
+        # timeout after an effecting tool remains unknown_external_state.
+        return "retryable" if external_state == "known" else "unknown_external_state"
     if error_type in PERMANENT_RETRY_ERROR_TYPES:
         return "permanent"
     # Both transient provider errors and unclassified runtime failures are
@@ -516,6 +521,13 @@ class TaskAttempt:
     report_errors: tuple[str, ...] = ()
     report_verified: bool | None = None
     retry_disposition: str | None = None
+    external_effects: tuple[dict[str, Any], ...] = ()
+    # T106: provider-requested delay (seconds) before the next attempt.
+    retry_after: float | None = None
+    # T120/D-009 model provenance (derived, never mandatory)
+    requested_model: str | None = None
+    effective_model: str | None = None
+    model_source: str = "session_default"
 
     @property
     def report_status(self) -> str:
@@ -568,9 +580,24 @@ class TaskAttempt:
             self.report_errors = tuple(errors)[:MAX_REPORT_ERRORS]
         if self.report_verified not in (None, True, False):
             raise ValueError("attempt report_verified must be a bool or None")
+        if self.retry_after is not None:
+            if isinstance(self.retry_after, bool) or not isinstance(self.retry_after, (int, float)) or self.retry_after < 0:
+                raise ValueError("attempt retry_after must be a non-negative number or None")
+            self.retry_after = float(self.retry_after)
         if self.retry_disposition is not None and self.retry_disposition not in RETRY_DISPOSITIONS:
             raise ValueError("attempt retry_disposition must be one of: "
                              + ", ".join(sorted(RETRY_DISPOSITIONS)))
+        self.external_effects = tuple(
+            {"tool": str(item.get("tool") or ""), "status": str(item.get("status") or "started")}
+            for item in (self.external_effects or ()) if isinstance(item, dict)
+        )[:64]
+        for field in ("requested_model", "effective_model"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or len(value) > 256):
+                raise ValueError(f"attempt {field} must be a string of at most 256 chars or None")
+        if self.model_source not in MODEL_PROVENANCE_SOURCES:
+            raise ValueError("attempt model_source must be one of: "
+                             + ", ".join(sorted(MODEL_PROVENANCE_SOURCES)))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -581,7 +608,16 @@ class TaskAttempt:
             "artifacts": [item.to_dict() for item in self.artifacts],
             "externalState": self.external_state, "timedOut": self.timed_out,
             "retryDisposition": self.retry_disposition,
+            "externalEffects": [dict(item) for item in self.external_effects],
+            "retryAfterSec": self.retry_after,
+            "requestedModel": self.requested_model,
+            "effectiveModel": self.effective_model,
+            "modelSource": self.model_source,
             "reportStatus": self.report_status, "reportErrors": list(self.report_errors),
+            # T101: the report itself must survive the round trip; without it
+            # apply_replan() rebuilds attempts without the payload and every
+            # replan fails with "replan cannot rewrite attempt ...".
+            "report": self.report, "reportVerified": self.report_verified,
         }
 
     @classmethod
@@ -610,6 +646,14 @@ class TaskAttempt:
             report_errors=tuple(raw.get("reportErrors") or ()),
             report_verified=raw.get("reportVerified"),
             retry_disposition=raw.get("retryDisposition", raw.get("retry_disposition")),
+            external_effects=tuple(
+                item for item in (raw.get("externalEffects") or []) if isinstance(item, dict)
+            ),
+            retry_after=raw.get("retryAfterSec", raw.get("retry_after")),
+            requested_model=raw.get("requestedModel", raw.get("requested_model")),
+            effective_model=raw.get("effectiveModel", raw.get("effective_model")),
+            model_source=str(raw.get("modelSource", raw.get("model_source", "session_default"))
+                             or "session_default"),
         )
 
 
@@ -630,6 +674,10 @@ class TaskResult:
     report: dict[str, Any] | None = None
     report_errors: tuple[str, ...] = ()
     report_verified: bool | None = None
+    # T116: runtime record of external-side-effect tool calls in this attempt.
+    external_effects: tuple[dict[str, Any], ...] = ()
+    # T106: provider-requested delay (seconds) before the next attempt.
+    retry_after: float | None = None
 
     @property
     def report_status(self) -> str:
@@ -643,6 +691,16 @@ class TaskResult:
         return "valid"
 
     def __post_init__(self) -> None:
+        effects = tuple(
+            {"tool": str(item.get("tool") or ""), "status": str(item.get("status") or "started")}
+            for item in (self.external_effects or ()) if isinstance(item, dict)
+        )[:64]
+        object.__setattr__(self, "external_effects", effects)
+        if self.retry_after is not None:
+            if (isinstance(self.retry_after, bool) or not isinstance(self.retry_after, (int, float))
+                    or self.retry_after < 0):
+                raise ValueError("TaskResult.retry_after must be a non-negative number or None")
+            object.__setattr__(self, "retry_after", float(self.retry_after))
         if self.report is not None:
             if not isinstance(self.report, dict):
                 raise ValueError("TaskResult.report must be a dict or None")
@@ -678,8 +736,10 @@ class TaskResult:
             "sessionId": self.session_id, "runNodeId": self.run_node_id,
             "externalState": self.external_state, "timedOut": self.timed_out,
             "cancelled": self.cancelled,
+            "retryAfterSec": self.retry_after,
             "reportStatus": self.report_status,
             "reportErrors": list(self.report_errors),
+            "externalEffects": [dict(item) for item in self.external_effects],
         }
 
     @classmethod
@@ -721,8 +781,23 @@ class TaskResult:
                 external = "unknown"
         timed_out = bool(payload.get("timedOut")) or error_type in {"SubagentIdleTimeout", "SubagentMaxDuration", "SubagentTimeout"}
         cancelled = bool(payload.get("cancelled")) or error_type in {"SubagentCancelled", "CancelledError"}
+        raw_retry_after = payload.get("retryAfterSec")
+        retry_after: float | None = None
+        if (isinstance(raw_retry_after, (int, float)) and not isinstance(raw_retry_after, bool)
+                and raw_retry_after > 0):
+            retry_after = float(raw_retry_after)
+        raw_effects = payload.get("externalEffects")
+        effects = tuple(item for item in raw_effects if isinstance(item, dict)) \
+            if isinstance(raw_effects, list) else ()
+        # T116: classification from runtime evidence, never from model text.
+        # An empty effect list together with a timeout/incomplete outcome means
+        # no external side effect was started -> known state and retryable;
+        # a started effect (or missing evidence) stays unknown.
         if timed_out:
-            external = "unknown"
+            external = "known" if isinstance(raw_effects, list) and not effects else "unknown"
+        if (error_type == "IncompleteExecution" and not timed_out and not cancelled
+                and isinstance(raw_effects, list) and not effects):
+            external = "known"
         # L3/T094: an older/over-broad "unknown" from the child lifecycle must
         # not hide a cleanly classified outcome: a finished goal-failure or a
         # transient provider error is known and inspectable.
@@ -751,6 +826,88 @@ class TaskResult:
             report_errors=tuple(validate_task_report(report)) if report is not None else (),
             report_verified=payload.get("reportVerified")
             if payload.get("reportVerified") in (None, True, False) else None,
+            external_effects=effects,
+            retry_after=retry_after,
+        )
+
+
+# T113 (D-001): closed set of explicit resolutions for external_state=unknown.
+RESOLUTION_DECISIONS = frozenset({
+    "confirmed_no_effects", "effects_verified", "compensated", "still_unknown",
+})
+RESOLUTION_UNBLOCKING = frozenset({
+    "confirmed_no_effects", "effects_verified", "compensated",
+})
+#: Decisions that leave the task resumable by an explicit resume operation.
+#: ``effects_verified`` closes the task instead and must never re-execute it.
+RESOLUTION_RESUMABLE = frozenset({"confirmed_no_effects", "compensated"})
+#: Decisions that require non-empty evidence before they are accepted.
+RESOLUTION_EVIDENCE_REQUIRED = frozenset({"effects_verified", "compensated"})
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResolution:
+    """One auditable resolution of an attempt with unknown external state."""
+
+    resolution_id: str
+    graph_id: str
+    task_id: str
+    attempt_id: str
+    decision: str
+    author: str = "main"
+    evidence: str = ""
+    created_at: float = 0.0
+
+    def __post_init__(self) -> None:
+        if not self.graph_id or len(self.graph_id) > MAX_ID_CHARS:
+            raise ValueError("resolution graph_id must be a non-empty string")
+        object.__setattr__(self, "task_id",
+                           validate_task_id(self.task_id, field_name="resolution task_id"))
+        if not isinstance(self.attempt_id, str) or not self.attempt_id:
+            raise ValueError("resolution attempt_id must be a non-empty string")
+        if self.decision not in RESOLUTION_DECISIONS:
+            allowed = ", ".join(sorted(RESOLUTION_DECISIONS))
+            raise ValueError(f"resolution decision must be one of: {allowed}")
+        object.__setattr__(self, "author", bounded_redacted(self.author, 128) or "main")
+        object.__setattr__(self, "evidence", bounded_redacted(self.evidence, MAX_TEXT_CHARS))
+        if self.decision in RESOLUTION_EVIDENCE_REQUIRED and not self.evidence.strip():
+            raise ValueError(
+                f"evidence is required for resolution decision {self.decision}"
+            )
+
+    @property
+    def unblocks(self) -> bool:
+        return self.decision in RESOLUTION_UNBLOCKING
+
+    @property
+    def closes_task(self) -> bool:
+        """``effects_verified`` closes the task as verified success (no re-run)."""
+        return self.decision == "effects_verified"
+
+    @property
+    def allows_resume(self) -> bool:
+        """Only no-effects and compensated resolutions permit a later resume."""
+        return self.decision in RESOLUTION_RESUMABLE
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resolutionId": self.resolution_id, "graphId": self.graph_id,
+            "taskId": self.task_id, "attemptId": self.attempt_id,
+            "decision": self.decision, "author": self.author,
+            "evidence": self.evidence, "createdAt": self.created_at,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> TaskResolution:
+        return cls(
+            resolution_id=str(raw.get("resolutionId", raw.get("resolution_id", ""))),
+            graph_id=str(raw.get("graphId", raw.get("graph_id", ""))),
+            task_id=str(raw.get("taskId", raw.get("task_id", ""))),
+            attempt_id=str(raw.get("attemptId", raw.get("attempt_id", ""))),
+            decision=str(raw.get("decision", "")),
+            author=str(raw.get("author", "main") or "main"),
+            evidence=str(raw.get("evidence", "") or ""),
+            created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
         )
 
 
@@ -765,6 +922,20 @@ class TaskGraph:
     tasks: tuple[TaskNode, ...] = ()
     dependencies: tuple[TaskDependency, ...] = ()
     attempts: tuple[TaskAttempt, ...] = ()
+    # T113: auditable resolutions of external_state=unknown attempts.
+    resolutions: tuple[TaskResolution, ...] = ()
+    # T115/D-003: execute mode of the graph (None = unknown/legacy; False =
+    # created with execute=false and never dispatched; True = may execute).
+    auto_execute: bool | None = None
+    # T121/D-010: optional lower per-graph concurrency limit (OQ-06).
+    max_concurrent: int | None = None
+    # T119/D-008 (OQ-03): opt-in git worktree isolation.  When worktree_path
+    # is set, children of this graph execute with that directory as their cwd;
+    # base_commit/start_dirty record how the isolated start state was made.
+    base_commit: str | None = None
+    worktree_path: str | None = None
+    worktree_id: str | None = None
+    start_dirty: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.graph_id, str) or not self.graph_id.strip() or len(self.graph_id) > MAX_ID_CHARS:
@@ -793,6 +964,26 @@ class TaskGraph:
         self.attempts = tuple(self.attempts)
         if len({item.attempt_id for item in self.attempts}) != len(self.attempts):
             raise ValueError("attempt_id values must be unique within a graph")
+        if not isinstance(self.resolutions, (list, tuple)):
+            raise ValueError("graph resolutions must be a list")
+        if not all(isinstance(item, TaskResolution) for item in self.resolutions):
+            raise ValueError("graph resolutions must be TaskResolution instances")
+        self.resolutions = tuple(self.resolutions)
+        if len({item.resolution_id for item in self.resolutions}) != len(self.resolutions):
+            raise ValueError("resolution_id values must be unique within a graph")
+        if self.max_concurrent is not None and (
+            type(self.max_concurrent) is not int or self.max_concurrent < 1
+        ):
+            raise ValueError("graph maxConcurrent must be a positive integer or None")
+        for field in ("base_commit", "worktree_path", "worktree_id"):
+            value = getattr(self, field)
+            if value is not None and (not isinstance(value, str) or len(value) > 4096):
+                raise ValueError(f"graph {field} must be a string of at most 4096 chars or None")
+        if not isinstance(self.start_dirty, (list, tuple)) or not all(
+            isinstance(item, str) for item in self.start_dirty
+        ):
+            raise ValueError("graph start_dirty must be a list of strings")
+        self.start_dirty = tuple(self.start_dirty)[:64]
 
     @property
     def task_map(self) -> dict[str, TaskNode]:
@@ -853,6 +1044,13 @@ class TaskGraph:
             "tasks": [task.to_dict() for task in self.tasks],
             "dependencies": [dep.to_dict() for dep in self.dependencies],
             "attempts": [attempt.to_dict() for attempt in self.attempts],
+            "resolutions": [item.to_dict() for item in self.resolutions],
+            "autoExecute": self.auto_execute,
+            "maxConcurrent": self.max_concurrent,
+            "baseCommit": self.base_commit,
+            "worktreePath": self.worktree_path,
+            "worktreeId": self.worktree_id,
+            "startDirty": list(self.start_dirty),
         }
 
     def to_summary(self) -> dict[str, Any]:
@@ -864,6 +1062,12 @@ class TaskGraph:
             "revision": self.revision, "createdAt": self.created_at, "updatedAt": self.updated_at,
             "taskCount": len(self.tasks), "dependencyCount": len(self.dependencies),
             "statusCounts": counts,
+            "maxConcurrent": self.max_concurrent,
+            "baseCommit": self.base_commit,
+            "worktreePath": self.worktree_path,
+            "worktreeId": self.worktree_id,
+            "startDirty": list(self.start_dirty),
+            "startDirtyCount": len(self.start_dirty),
         }
 
     @classmethod
@@ -881,6 +1085,7 @@ class TaskGraph:
         tasks = tuple(TaskNode.from_dict(item) for item in _entries("tasks"))
         dependencies = tuple(TaskDependency.from_dict(item) for item in _entries("dependencies"))
         attempts = tuple(TaskAttempt.from_dict(item) for item in _entries("attempts"))
+        resolutions = tuple(TaskResolution.from_dict(item) for item in _entries("resolutions"))
         return cls(
             graph_id=str(raw.get("graphId", raw.get("graph_id", ""))),
             session_id=str(raw.get("sessionId", raw.get("session_id", ""))),
@@ -888,7 +1093,13 @@ class TaskGraph:
             revision=raw.get("revision", 0),
             created_at=float(raw.get("createdAt", raw.get("created_at", 0.0)) or 0.0),
             updated_at=float(raw.get("updatedAt", raw.get("updated_at", 0.0)) or 0.0),
-            tasks=tasks, dependencies=dependencies, attempts=attempts,
+            tasks=tasks, dependencies=dependencies, attempts=attempts, resolutions=resolutions,
+            auto_execute=raw.get("autoExecute", raw.get("auto_execute")),
+            max_concurrent=raw.get("maxConcurrent", raw.get("max_concurrent")),
+            base_commit=raw.get("baseCommit", raw.get("base_commit")),
+            worktree_path=raw.get("worktreePath", raw.get("worktree_path")),
+            worktree_id=raw.get("worktreeId", raw.get("worktree_id")),
+            start_dirty=tuple(raw.get("startDirty", raw.get("start_dirty")) or ()),
         )
 
 
@@ -904,6 +1115,12 @@ def build_graph(
     title: str = "",
     graph_id: str | None = None,
     dependencies: list[dict[str, Any]] | None = None,
+    auto_execute: bool | None = None,
+    max_concurrent: int | None = None,
+    base_commit: str | None = None,
+    worktree_path: str | None = None,
+    worktree_id: str | None = None,
+    start_dirty: tuple[str, ...] = (),
 ) -> TaskGraph:
     """Build a validated graph from the compact tool/RPC specification."""
     from uuid import uuid4
@@ -966,6 +1183,12 @@ def build_graph(
         updated_at=now,
         tasks=tuple(nodes),
         dependencies=tuple(deps),
+        auto_execute=auto_execute,
+        max_concurrent=max_concurrent,
+        base_commit=base_commit,
+        worktree_path=worktree_path,
+        worktree_id=worktree_id,
+        start_dirty=start_dirty,
     )
     from one.core.task_graph_validator import validate_graph
 
@@ -978,7 +1201,8 @@ __all__ = [
     "ACTIVE_TASK_STATUSES", "ArtifactRef", "DEPENDENCY_CONDITIONS", "MAX_ARTIFACTS_PER_ATTEMPT", "MAX_ATTEMPT_ID_CHARS", "MAX_DEPENDENCIES",
     "MAX_DESCRIPTION_CHARS", "MAX_ID_CHARS", "MAX_TASKS", "MAX_TEXT_CHARS", "MAX_TITLE_CHARS",
     "TERMINAL_TASK_STATUSES", "TaskAttempt", "TaskDependency", "TaskGraph", "TaskNode",
-    "TaskResult", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
+    "RESOLUTION_DECISIONS", "RESOLUTION_UNBLOCKING",
+    "TaskResult", "TaskResolution", "TaskStatus", "RETRY_DISPOSITIONS", "TRANSIENT_RETRY_ERROR_TYPES",
     "attempt_counts_toward_budget", "attempt_counters", "bounded_redacted", "build_graph",
     "classify_retry_disposition", "new_task_node", "validate_task_id",
 ]

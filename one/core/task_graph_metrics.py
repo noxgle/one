@@ -9,7 +9,7 @@ from collections import Counter
 from typing import Any
 
 from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
-from one.core.task_graph_validator import derived_states, graph_is_finished
+from one.core.task_graph_validator import derived_states, graph_is_finished, graph_outcome
 
 
 def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
@@ -55,6 +55,8 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
     )
     # T095: one shared definition, shared with GraphScheduler.is_finished().
     finished = graph_is_finished(graph, states=states)
+    # T114: terminal outcome is separate from finished.
+    outcome = graph_outcome(graph, states=states)
     overlap_events: list[tuple[float, int]] = []
     known_intervals = 0
     for attempt in graph.attempts:
@@ -81,6 +83,7 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         "retryBackoffActive": retry_backoff_active,
         "readyCount": ready_now,
         "finished": finished,
+        "outcome": outcome,
         "statusCounts": {
             status.value: count for status, count in Counter(task.status for task in graph.tasks).items()
         },
@@ -237,9 +240,34 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
             stack.extend(incoming.get(current, []))
         if not any("verify" in ancestor.lower() for ancestor in closure):
             unverified_reports.append(task.task_id)
+    # T105/T111: attempts that left observable side effects (artifacts and/or
+    # effecting tool calls) without a confirmed successful closure.  They stay
+    # visible in diagnostics and are never shown as confirmed success.
+    unclosed_with_effects: list[dict[str, Any]] = []
+    failed_with_effects: list[str] = []
+    for attempt in graph.attempts:
+        has_artifacts = bool(attempt.artifacts)
+        has_effects = bool(attempt.external_effects)
+        if attempt.status is TaskStatus.COMPLETED or not (has_artifacts or has_effects):
+            continue
+        unclosed_with_effects.append({
+            "taskId": attempt.task_id, "attemptId": attempt.attempt_id,
+            "status": attempt.status.value,
+            "errorType": attempt.error_type,
+            "artifactCount": len(attempt.artifacts),
+            "artifacts": [item.to_dict() for item in attempt.artifacts],
+            "externalEffects": [dict(item) for item in attempt.external_effects],
+            "hasSideEffects": True,
+            "unclosed": True,
+        })
+        if attempt.status is TaskStatus.FAILED:
+            failed_with_effects.append(attempt.attempt_id)
     return {
         **graph_metrics(graph, states=states),
         "unverifiedReports": unverified_reports,
+        "attemptsWithSideEffects": unclosed_with_effects,
+        "failedAttemptsWithSideEffects": failed_with_effects,
+        "partialArtifactCount": sum(item["artifactCount"] for item in unclosed_with_effects),
         # Additive: both block classes are visible, with reason and predecessor.
         # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
         # integer counts; these keys are the matching detail lists.
@@ -251,5 +279,9 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         "hint": (
             "Unknown external state is never auto-retried; reconcile explicitly with a new attempt."
             if unknown else None
+        ),
+        "sideEffectsHint": (
+            "Attempts with side effects did not close successfully; inspect them before any manual retry."
+            if unclosed_with_effects else None
         ),
     }

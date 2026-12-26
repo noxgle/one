@@ -42,6 +42,7 @@ _DISPLAY_TEXT_FIELDS = frozenset({
 _TASK_EVENT_TYPES = frozenset({
     "task_ready", "task_started", "task_progress", "task_completed",
     "task_failed", "task_blocked", "task_interrupted",
+    "task_resumed", "task_resolved", "task_dispatch_attempt_started",
     "task_dispatch_paused", "task_dispatch_resumed",
 })
 _PARENT_INPUT_EVENT_TYPES = frozenset({

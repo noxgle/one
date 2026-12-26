@@ -61,6 +61,10 @@ class SpawnSpec:
     preset: PresetDefinition | None
     mcp_server_ceiling: frozenset[str] | None
     unavailable_error: str | None = None
+    # T120/D-009: model provenance (never a requirement to set model explicitly)
+    requested_model: str | None = None
+    effective_model: str | None = None
+    model_source: str = "session_default"
 
 
 def _delegated_servers(parent: Any, requested: frozenset[str] | None) -> frozenset[str] | None:
@@ -75,6 +79,16 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
     have identical meaning for both paths.
     """
     SubagentPolicy.from_session(parent).require()
+    if timeout_sec is None and args.get("timeout") is not None:
+        # T108: task_spawn_args() carries node.timeoutSec as args["timeout"].
+        # Without this the per-task timeout was silently dropped and an attempt
+        # could outlive its timeoutSec indefinitely.
+        raw_timeout = args.get("timeout")
+        if isinstance(raw_timeout, bool) or not isinstance(raw_timeout, (int, float)):
+            raise RuntimeError("'timeout' must be a non-negative integer number of seconds")
+        if raw_timeout < 0 or raw_timeout > 86400:
+            raise RuntimeError("'timeout' must be between 0 and 86400 seconds")
+        timeout_sec = int(raw_timeout)
     task = str(args.get("task") or "").strip()
     tasks = args.get("tasks")
     if tasks is not None:
@@ -165,6 +179,7 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
 
     sub_model = parent.model
     requested_model = model_spec or (preset.model if preset else None)
+    model_source = "task" if model_spec else ("preset" if preset and preset.model else "session_default")
     if requested_model:
         try:
             if model_spec and "/" not in model_spec:
@@ -223,8 +238,13 @@ def resolve_spawn(parent: Any, args: dict[str, Any], timeout_sec: int | None = N
         from dataclasses import replace
 
         preset = replace(preset or parent._preset, tools=tuple(sub_tools))  # noqa: SLF001
-    return SpawnSpec(tasks, task, sub_model, sub_tools, depth, child_temperature,
-                     child_temperature_source, child_thinking, timeout_sec, preset, child_servers)
+    return SpawnSpec(
+        tasks, task, sub_model, sub_tools, depth, child_temperature,
+        child_temperature_source, child_thinking, timeout_sec, preset, child_servers,
+        requested_model=requested_model,
+        effective_model=(f"{sub_model.provider}/{sub_model.id}" if sub_model is not None else None),
+        model_source=model_source,
+    )
 
 
 def create_child_session(
@@ -471,6 +491,116 @@ def validate_task_spec(parent: Any, task: Any, *, index: int | None = None) -> N
                     raise ValueError(f"{label} ({task.task_id}): Model is invalid: {task.model}: {exc}") from exc
 
 
+def resolve_model_key(parent: Any, graph: Any, node: Any) -> tuple[str, str]:
+    """T106: (provider, model) a task will use, for shared rate-limit keys.
+
+    Mirrors ``resolve_spawn`` model selection without allocating a child or
+    touching a provider: explicit task model, else preset model, else the
+    parent session's default model.  Unparseable selections fall back to the
+    raw requested string so a cooldown still applies to the same request.
+    """
+    requested = getattr(node, "model", None)
+    preset_id = getattr(node, "preset", None)
+    if preset_id:
+        try:
+            from one.core.presets import apply_preset_overrides, discover_presets
+
+            preset = apply_preset_overrides(
+                discover_presets(getattr(parent.resource_loader, "agent_dir", None))[preset_id],
+                parent.settings_manager,
+            )
+            if not requested and preset.model:
+                requested = preset.model
+        except Exception:
+            pass
+    if not requested:
+        default = getattr(parent, "model", None)
+        return (str(getattr(default, "provider", "unknown") or "unknown"),
+                str(getattr(default, "id", "unknown") or "unknown"))
+    text = str(requested)
+    if "/" not in text:
+        default = getattr(parent, "model", None)
+        provider = str(getattr(default, "provider", "unknown") or "unknown")
+        return provider, text
+    provider, _, model_id = text.partition("/")
+    return provider or "unknown", model_id or "unknown"
+
+
+class SessionGraphAdmission:
+    """T121/D-010: single session-wide admission counter for all children.
+
+    Shared by every ``TaskGraphExecutor`` and by direct ``spawn_subagent``
+    calls of the same session, so ``subagents.maxConcurrent`` is enforced
+    across both.  Each active child holds one slot from dispatch until its
+    result/cancel/exception path releases it.  There is no second limiter:
+    the limit itself always comes from ``TaskDispatcher.capacity_limit()``.
+    """
+
+    def __init__(self) -> None:
+        self._active: dict[str, str] = {}
+        self._event: asyncio.Event | None = None
+
+    def acquire(self, token: str, owner: str) -> None:
+        self._active[token] = owner
+
+    def release(self, token: str) -> None:
+        if self._active.pop(token, None) is not None and self._event is not None:
+            self._event.set()
+            self._event = None
+
+    def active_count(self, owner: str | None = None) -> int:
+        if owner is None:
+            return len(self._active)
+        return sum(1 for item in self._active.values() if item == owner)
+
+    async def wait_for_slot(self, limit: int, *, timeout: float | None = None) -> bool:
+        """Wait until the session-wide counter is below *limit* (or timeout)."""
+        import time as _time
+
+        deadline = None if timeout is None else _time.monotonic() + max(0.0, timeout)
+        while self.active_count() >= max(1, int(limit)):
+            if deadline is not None and _time.monotonic() >= deadline:
+                return False
+            event = self._event
+            if event is None:
+                event = asyncio.Event()
+                self._event = event
+            try:
+                remaining = None if deadline is None else max(0.0, deadline - _time.monotonic())
+                await asyncio.wait_for(event.wait(), timeout=remaining if remaining is not None else 0.05)
+            except TimeoutError:
+                pass
+            if self._event is event:
+                self._event = None
+        return True
+
+
+def session_admission(session: Any) -> SessionGraphAdmission:
+    """Return the session-wide child admission counter (lazily created).
+
+    A subagent session resolves to its root/parent session so direct
+    ``spawn_subagent`` calls and Task DAG executors at any depth share ONE
+    counter for the whole human-facing session.
+    """
+    root = session
+    seen: set[int] = set()
+    while id(root) not in seen:
+        seen.add(id(root))
+        parent = getattr(root, "_parent_session_ref", None)
+        if parent is None:
+            break
+        root = parent
+    existing = getattr(root, "_task_graph_admission", None)
+    if isinstance(existing, SessionGraphAdmission):
+        return existing
+    admission = SessionGraphAdmission()
+    try:
+        root._task_graph_admission = admission  # noqa: SLF001
+    except (AttributeError, TypeError):
+        pass
+    return admission
+
+
 class TaskDispatcher:
     """Execute DAG tasks through the existing subagent lifecycle."""
 
@@ -614,6 +744,7 @@ class TaskDispatcher:
         graph: Any = None,
         cancel_registry: dict[str, asyncio.Task[Any]] | None = None,
         emit_events: bool = True,
+        cwd: str | None = None,
     ) -> TaskResult:
         """Dispatch one already-marked-running attempt through _run_subagent.
 
@@ -622,7 +753,7 @@ class TaskDispatcher:
         """
         attempt_id = attempt_id or uuid.uuid4().hex
         manager = SessionManager(
-            self.parent.session_manager.cwd,
+            cwd or self.parent.session_manager.cwd,
             self.parent.session_manager.session_dir,
             None,
             self.parent.session_manager.session_file is not None,
@@ -702,6 +833,19 @@ class TaskDispatcher:
             )
             emit_refused(refused)
             return refused
+        if graph is not None and attempt_id:
+            try:
+                from one.core.task_graph_scheduler import record_model_provenance
+
+                if record_model_provenance(
+                    graph, attempt_id,
+                    requested_model=spec.requested_model,
+                    effective_model=spec.effective_model,
+                    model_source=spec.model_source,
+                ):
+                    self.persist(store, graph)
+            except Exception:
+                pass
         emit_started()
         try:
             if spec.unavailable_error:
@@ -741,10 +885,41 @@ class TaskDispatcher:
                         context.cancel_tasks_subtree(run_node_id, "user_cancelled")
                     except Exception:
                         pass
+                # T116: a cancelled attempt is classified from the effect
+                # evidence actually recorded by the child.  Only an explicit
+                # empty effect list means "no external effects"; missing
+                # evidence keeps external_state=unknown.
+                evidence = {}
+                try:
+                    store_evidence = getattr(
+                        self.parent, "_cancelled_subagent_evidence", {}
+                    )
+                    evidence = store_evidence.pop(manager.session_id, {}) or {}
+                except Exception:
+                    evidence = {}
+                raw_effects = evidence.get("externalEffects")
+                effects = tuple(
+                    item for item in raw_effects if isinstance(item, dict)
+                ) if isinstance(raw_effects, list) else ()
+                artifacts_raw = evidence.get("artifacts")
+                artifacts: list[Any] = []
+                if isinstance(artifacts_raw, list):
+                    from one.core.task_graph import ArtifactRef
+
+                    for item in artifacts_raw:
+                        try:
+                            artifacts.append(ArtifactRef.from_dict(item)
+                                             if isinstance(item, dict) else item)
+                        except Exception:
+                            continue
+                known_empty = isinstance(raw_effects, list) and not effects
                 cancelled = TaskResult(
                     ok=False, summary="", error_summary="Task cancelled",
                     error_type="CancelledError", session_id=manager.session_id,
-                    run_node_id=run_node_id, external_state="unknown", cancelled=True,
+                    run_node_id=run_node_id,
+                    external_state="known" if known_empty else "unknown",
+                    cancelled=True, artifacts=tuple(artifacts),
+                    external_effects=effects,
                 )
                 emit_terminal(cancelled)
                 return cancelled
@@ -786,7 +961,7 @@ def capacity_diagnostics(session: Any) -> dict[str, Any]:
 
 
 __all__ = [
-    "MAX_TASK_PROMPT_CHARS", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
-    "create_child_session", "fanin_context", "resolve_spawn", "task_spawn_args",
-    "validate_task_spec",
+    "MAX_TASK_PROMPT_CHARS", "SessionGraphAdmission", "SpawnSpec", "TaskDispatcher", "capacity_diagnostics",
+    "create_child_session", "fanin_context", "resolve_model_key", "resolve_spawn", "session_admission",
+    "task_spawn_args", "validate_task_spec",
 ]

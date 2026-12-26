@@ -8,6 +8,80 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG repair plan (T100–T122, 2026-12-25)** — the 8-phase repair of the
+  real-DAG test findings and the review follow-ups, additive and user-visible:
+  - **`task_graph_resolve` / RPC `resolve_task` (T113).** Durable, auditable
+    resolution of an `external_state=unknown` attempt with the closed set
+    `confirmed_no_effects` | `effects_verified` | `compensated` |
+    `still_unknown`, bound to `graphId`/`taskId`/`attemptId` with author,
+    evidence and runtime timestamp in `task_resolutions`; it never dispatches
+    and never consumes `maxAttempts`. `still_unknown` keeps the task blocked.
+  - **`finished` is separate from `outcome` (T114).** Additive graph `outcome`
+    (`success` | `partial` | `failed` | `blocked` | `in_progress`) shared by
+    metrics, status, RPC and TUI; a blocked graph can be `finished: true` with
+    `outcome: blocked`, never `success`. Changing `dependsOn` is rejected for a
+    task with attempt history and allowed for a task without attempts.
+  - **Replan `execute` contract (T115/T110).** `task_graph_replan` accepts
+    `execute`; when omitted it inherits the graph mode, so a graph created with
+    `execute: false` is not dispatched by replan unless `execute: true` is
+    passed explicitly. `scheduled`, `dispatched`, `readyCount`, `finished`,
+    `executionState` and `reason` keep their separate meanings.
+  - **Effect-evidence retry classification (T116).** The runtime records
+    effecting tools started per attempt (`externalEffects`); an
+    `IncompleteExecution` or timeout with no started effect is `retryable`,
+    while a started effect keeps `unknown_external_state` (no auto-retry). The
+    effect registry is persisted per attempt (sidecar schema v8).
+  - **`task_graph_resume` and `task_dispatch_attempt_started` (T117/T118).**
+    Main Agent resume uses the same idempotent `resumeId` service as RPC/TUI;
+    `task_resumed` marks acceptance and the new
+    `task_dispatch_attempt_started` event (`graphId`, `taskId`, `attemptId`,
+    `resumeId`) is emitted only when a new attempt actually starts.
+  - **Model provenance (T120).** Every attempt records `requestedModel`,
+    `effectiveModel` and `modelSource` (`task` | `preset` |
+    `session_default`); omitting `model` on a task still inherits the session
+    model. Persisted in sidecar schema v9.
+  - **Session-wide concurrency (T121).** `subagents.maxConcurrent` is one
+    session-wide limit shared by every Task DAG run; a graph may set a lower
+    `maxConcurrent` on `task_graph_create`/`task_graph_replan` (persisted,
+    schema v10). Limits are frozen per run (configuration changes apply from
+    the next run), and `capacity` diagnostics expose `graphMaxConcurrent`,
+    `activeChildren` and `effectiveGraphMaxConcurrent`.
+  - **Worktree isolation (T119).** Opt-in `worktree: true` creates a detached
+    git worktree per graph from the recorded `baseCommit`, persists
+    `worktreePath`/`worktreeId` and the bounded dirty start state (schema v11),
+    and runs that graph's children with the worktree as cwd.
+  - **Partial results and side effects (T105/T111).** Files left by an
+    incomplete or failed attempt stay visible and bound to `attemptId`
+    (`attemptsWithSideEffects`, `failedAttemptsWithSideEffects`,
+    `partialArtifactCount`, `sideEffectsHint`, status digest `sideEffects`),
+    are never shown as confirmed success and never change `attemptsUsed`.
+    Subagent instructions make `finish()` (or `request_parent_input`) the
+    required end.
+  - **Provider rate limits (T106).** A 429-type transient failure records a
+    session-scoped per provider/model cooldown honouring `Retry-After` /
+    "retry in Ns" (`retryAfterSec`, sidecar schema v12); other providers are
+    not blocked and permanent errors never cool down.
+  - **UTC timestamps (T107).** Attempt/artifact times use ISO 8601 UTC
+    (`startedAtUtc`, `endedAtUtc`, `observedAtUtc`); subagent instructions
+    require UTC timestamps and make runtime times authoritative.
+  - **Replan preflight tests (T122).** `addTasks`/`updateTasks` use the same
+    static preflight as `task_graph_create` (description, tools, presets,
+    model, MCP) and the attempt-history dependency guard is covered.
+  - **Code-review corrections (PR #78 review).** `effects_verified` now closes
+    the task as a verified success (resume refused); `compensated` and
+    `effects_verified` require non-empty evidence; `confirmed_no_effects`
+    still allows an explicit resume. Worktree isolation always creates its
+    directory outside the main tree and git dir; a dirty start tree or a
+    failing `git status` aborts creation, and the graph plus all tasks are
+    validated before a worktree is created (no orphan on validation or save
+    failure). Direct Main Agent `spawn_subagent` children share the
+    session-wide `subagents.maxConcurrent` admission counter with Task DAG
+    attempts and wait for a free slot instead of failing or consuming retry
+    budget; nested subagent spawns keep the RunContext tree limit.
+    `externalEffects` is always an explicit list (started/completed/failed
+    records; missing evidence is unknown and never retried), and a graph
+    deadline preserves each attempt's real effect state.
+
 - **Task DAG live-test fixes (2026-12-24)** — found by the real 7-node DAG run on
   `openrouter/openrouter/free`:
   - **`task_graph_status` no longer drops tasks in the model-visible text.** The
