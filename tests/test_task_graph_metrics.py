@@ -185,3 +185,56 @@ def test_diagnostics_root_cause_follows_blocked_chain() -> None:
     assert rows["report"]["rootCauseTaskId"] == "bench"
     assert rows["verify"]["predecessorTaskId"] == "report"
     assert rows["verify"]["rootCauseTaskId"] == "bench"
+
+
+def test_completed_attempt_without_captured_effects_is_reported_as_unverified() -> None:
+    """Mirror of T105: success with nothing observable is an inspect-me signal.
+
+    Live Task DAG test: a review node closed as `completed` claiming it wrote
+    `out/06-audit.md`, while the runtime captured no artifact and no effecting
+    tool call.  Nothing in the payload said so.
+    """
+    from one.core.task_graph import ArtifactRef
+
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(
+            TaskNode("impl", "Impl", status=TaskStatus.COMPLETED),
+            TaskNode("audit", "Audit", status=TaskStatus.COMPLETED),
+        ),
+        attempts=(
+            TaskAttempt("a1", "impl", 1, status=TaskStatus.COMPLETED,
+                        artifacts=(ArtifactRef("file", "out/02-impl.md"),),
+                        external_effects=({"tool": "write", "status": "completed"},)),
+            TaskAttempt("a2", "audit", 1, status=TaskStatus.COMPLETED,
+                        external_effects=({"tool": "bash", "status": "completed"},)),
+            TaskAttempt("a3", "audit", 2, status=TaskStatus.COMPLETED),
+            TaskAttempt("a4", "impl", 1, status=TaskStatus.FAILED,
+                        external_effects=({"tool": "write", "status": "completed"},)),
+        ),
+    )
+    diagnostics = graph_diagnostics(graph)
+    assert diagnostics["completedAttemptsWithoutCapturedEffectsCount"] == 1
+    assert diagnostics["completedAttemptsWithoutCapturedEffects"] == [
+        {"taskId": "audit", "attemptId": "a3"},
+    ]
+    assert "unverified" in (diagnostics["completedAttemptsWithoutCapturedEffectsHint"] or "")
+    # The existing classes stay exactly as before: effects without a closed
+    # success remain the side-effect list, never the new list.
+    assert [item["attemptId"] for item in diagnostics["attemptsWithSideEffects"]] == ["a4"]
+
+
+def test_completed_attempt_without_effects_hint_is_absent_when_everything_is_observed() -> None:
+    """No hint, no list: an observed success stays exactly as quiet as before."""
+    from one.core.task_graph import ArtifactRef
+
+    graph = TaskGraph(
+        "g", "s",
+        tasks=(TaskNode("impl", "Impl", status=TaskStatus.COMPLETED),),
+        attempts=(TaskAttempt("a1", "impl", 1, status=TaskStatus.COMPLETED,
+                              artifacts=(ArtifactRef("file", "out/a.md"),)),),
+    )
+    diagnostics = graph_diagnostics(graph)
+    assert diagnostics["completedAttemptsWithoutCapturedEffectsCount"] == 0
+    assert diagnostics["completedAttemptsWithoutCapturedEffects"] == []
+    assert diagnostics["completedAttemptsWithoutCapturedEffectsHint"] is None

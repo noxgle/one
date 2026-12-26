@@ -130,3 +130,22 @@ def test_transient_provider_failures_remain_retryable(message):
 def test_adapter_model_errors_are_permanent(message):
     from one.core.agent_session import AgentSession
     assert not AgentSession._is_retryable_error(message)
+
+
+def test_redact_provider_error_hides_provider_account_identifiers() -> None:
+    """Provider error bodies may echo account ids; they do not belong in task history.
+
+    Live Task DAG test: an OpenRouter 400 for a bad model id stored
+    ``"user_id":"user_2vx..."`` in the attempt error summary.
+    """
+    message = (
+        'openrouter API error 400: {"error":{"message":"x/y is not a valid model ID","code":400},'
+        '"user_id":"user_2vxCCPDPxsLofLLRMysl4pQ1Z6d"}'
+    )
+    redacted = AgentSession._redact_provider_error(message)
+    assert "x/y is not a valid model ID" in redacted
+    assert '"user_id":"REDACTED"' in redacted
+    assert "user_2vxCCPDPxsLofLLRMysl4pQ1Z6d" not in redacted
+
+    secret = AgentSession._redact_provider_error("Bearer abcdef1234567890 sk-abcdefghijklmnopqrst")
+    assert "REDACTED" in secret and "abcdef1234567890" not in secret and "sk-abcdefghijklmnopqrst" not in secret

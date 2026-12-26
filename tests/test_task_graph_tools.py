@@ -939,3 +939,145 @@ async def test_quickcheck_replan_rejects_duplicate_update_tasks_entries(tmp_path
     assert stored.revision == revision + 1
     assert {(dep.task_id, dep.depends_on) for dep in stored.dependencies} == {("b", "c")}
     assert stored.task("b").max_attempts == 3 and stored.task("c").title == "C2"
+
+
+@pytest.mark.asyncio
+async def test_replan_preflight_names_the_add_tasks_entry_the_caller_sent(tmp_path: Path) -> None:
+    """Live test fix: a one-element addTasks list must not report a merged index.
+
+    Before the fix the error read ``tasks[3] (probe2)`` for a graph that already
+    held three tasks, pointing at a position the caller never sent.
+    """
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a"},
+                  {"id": "b", "title": "B", "description": "do b"},
+                  {"id": "c", "title": "C", "description": "do c"}],
+    })
+    assert created["ok"] is True
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": created["graphId"], "execute": False,
+        "addTasks": [
+            {"id": "probe2", "title": "Probe", "description": "do probe", "tools": ["totally_fake_tool"]},
+            {"id": "fine", "title": "Fine", "description": "do fine"},
+        ],
+    })
+    assert outcome["ok"] is False and outcome["errorType"] == "InvalidTaskGraphReplan"
+    assert "addTasks[0] (probe2): Unknown tools: totally_fake_tool" in outcome["error"]
+    assert "tasks[3]" not in outcome["error"]
+    assert "fine" not in outcome["error"]  # only the failing entry is named
+
+
+@pytest.mark.asyncio
+async def test_replan_preflight_names_the_update_tasks_entry_the_caller_sent(tmp_path: Path) -> None:
+    """An updated pending task is named as updateTasks[i], not as a merged index."""
+    from one.core.session_manager import SessionManager
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [{"id": "a", "title": "A", "description": "do a"},
+                  {"id": "b", "title": "B", "description": "do b"}],
+    })
+    assert created["ok"] is True
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": created["graphId"], "execute": False,
+        "updateTasks": [{"id": "b", "tools": ["not_a_real_tool"]}],
+    })
+    assert outcome["ok"] is False and outcome["errorType"] == "InvalidTaskGraphReplan"
+    assert "updateTasks[0] (b): Unknown tools: not_a_real_tool" in outcome["error"]
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_reports_a_graph_max_concurrent_that_was_clamped(tmp_path: Path) -> None:
+    """The session child limit overrides a graph ceiling; the response says so."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_dispatcher import capacity_diagnostics
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    effective = capacity_diagnostics(agent)["effectiveMaxConcurrent"]
+    assert effective >= 1
+
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "maxConcurrent": effective + 7,
+        "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    assert created["ok"] is True
+    capacity = created["capacity"]
+    assert capacity["requestedMaxConcurrent"] == effective + 7
+    assert capacity["effectiveMaxConcurrent"] == effective
+    assert "clamped" in capacity["note"]
+    assert capacity["reloadContract"] == "next_session_or_run"
+
+    honoured = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "maxConcurrent": 1,
+        "tasks": [{"id": "b", "title": "B", "description": "do b"}],
+    })
+    assert honoured["ok"] is True
+    assert "capacity" not in honoured  # nothing to explain
+
+
+@pytest.mark.asyncio
+async def test_task_graph_replan_reports_a_clamped_graph_max_concurrent(tmp_path: Path) -> None:
+    """A replan that raises the graph ceiling past the session limit is explicit too."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_dispatcher import capacity_diagnostics
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    effective = capacity_diagnostics(agent)["effectiveMaxConcurrent"]
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False, "tasks": [{"id": "a", "title": "A", "description": "do a"}],
+    })
+    assert created["ok"] is True and "capacity" not in created
+
+    outcome = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": created["graphId"], "execute": False, "maxConcurrent": effective + 4,
+    })
+    assert outcome["ok"] is True
+    assert outcome["capacity"]["requestedMaxConcurrent"] == effective + 4
+    assert outcome["capacity"]["effectiveMaxConcurrent"] == effective
+
+
+def test_graph_task_row_text_marks_a_completion_with_no_captured_effect() -> None:
+    """``artifactCount: 0`` is stated; silence used to read as 'unknown'."""
+    from one.core.agent_session import _graph_task_row_text
+
+    silent = _graph_task_row_text({
+        "taskId": "audit", "status": "completed", "resultSummary": "wrote the audit file",
+        "attempts": [{"number": 1, "status": "completed", "artifacts": [], "externalEffects": []}],
+    })
+    assert silent["lastAttempt"]["artifactCount"] == 0
+    assert silent["lastAttempt"]["effectCount"] == 0
+    assert silent["lastAttempt"]["noCapturedEffects"] is True
+
+    verified = _graph_task_row_text({
+        "taskId": "impl", "status": "completed",
+        "attempts": [{"number": 1, "status": "completed",
+                      "artifacts": [{"kind": "file", "ref": "out/02.md"}],
+                      "externalEffects": [{"tool": "write", "status": "completed"}]}],
+    })
+    assert verified["lastAttempt"]["artifactCount"] == 1
+    assert verified["lastAttempt"].get("noCapturedEffects") is None
+
+    running = _graph_task_row_text({
+        "taskId": "any", "status": "running",
+        "attempts": [{"number": 1, "status": "running", "artifacts": [], "externalEffects": []}],
+    })
+    # An unfinished attempt has no verdict yet: no zero counts, no flag.
+    assert running["lastAttempt"].get("artifactCount") is None
+    assert running["lastAttempt"].get("noCapturedEffects") is None

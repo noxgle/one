@@ -502,6 +502,15 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
             digest["artifactCount"] = len(artifacts)
         if isinstance(effects, list) and effects:
             digest["effectCount"] = len(effects)
+        # A completed attempt with neither a captured artifact nor an effecting
+        # tool call has nothing verifiable.  Omitting the counts read as
+        # "unknown" (live Task DAG test: a node that claimed a file it never
+        # wrote looked identical to one that captured nothing).
+        if latest.get("status") == "completed" and isinstance(artifacts, list) and isinstance(effects, list):
+            digest.setdefault("artifactCount", 0)
+            digest.setdefault("effectCount", 0)
+            if not artifacts and not effects:
+                digest["noCapturedEffects"] = True
         if (artifacts or effects) and latest.get("status") != "completed":
             digest["sideEffects"] = True
             digest["unclosed"] = True
@@ -552,6 +561,8 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
                 "blockedByFailure", "blockedByCondition", "unknownExternalState",
                 "retryDispositionCounts", "attemptsWithSideEffects",
                 "sideEffectsHint",
+                "completedAttemptsWithoutCapturedEffectsCount",
+                "completedAttemptsWithoutCapturedEffectsHint",
             ) if key in metrics
         }
     states = page.get("states")
@@ -668,6 +679,9 @@ def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
                         "nextOffset", "hasMore", "offset", "limit", "pageInstruction",
                         "finished", "outcome",
                         "scheduled", "dispatched", "readyCount", "executionState", "reason")
+        # A clamped graph maxConcurrent is part of the contract the agent must
+        # act on, so it survives the compact fallback too.
+        compact_keys = compact_keys + ("capacity",)
         compact = {key: value[key] for key in compact_keys if key in value}
         compact["textTruncated"] = True
         return json.dumps(compact, ensure_ascii=False)[:limit]
@@ -4081,6 +4095,30 @@ class AgentSession:
             return False
         return not getattr(self, "_task_attempt_run", False)
 
+    def _task_graph_capacity_note(self, requested: Any) -> dict[str, Any] | None:
+        """Report a graph ceiling that the session limit silently overrides.
+
+        ``maxConcurrent`` on a graph is a per-run ceiling, never a way to exceed
+        the session child-concurrency limit (T121/D-010).  A caller who asked
+        for 3 and silently ran 2 must see the clamp in the same response, not
+        only later in ``task_graph_status``.  Returns None when there is nothing
+        to explain (no requested ceiling, or the ceiling was honoured).
+        """
+        if type(requested) is not int or requested < 1:
+            return None
+        from one.core.task_dispatcher import capacity_diagnostics
+
+        diagnostics = capacity_diagnostics(self)
+        effective = diagnostics.get("effectiveMaxConcurrent")
+        if not isinstance(effective, int) or requested <= effective:
+            return None
+        return {
+            "requestedMaxConcurrent": requested,
+            "effectiveMaxConcurrent": effective,
+            "note": "the graph maxConcurrent ceiling was clamped to the session child-concurrency limit",
+            "reloadContract": diagnostics.get("reloadContract"),
+        }
+
     async def _task_graph_create(self, args: dict[str, Any]) -> dict[str, Any]:
         if not self._task_graph_caller_is_main_agent():
             return {"ok": False, "error": "Only the Main Agent may create a task graph",
@@ -4130,11 +4168,14 @@ class AgentSession:
         except ValueError as exc:
             return {"ok": False, "error": str(exc), "errorType": "InvalidTaskGraph"}
         execute = args.get("execute", True)
+        capacity_note = self._task_graph_capacity_note(max_concurrent)
         if execute is False:
             summary = {
                 "ok": True, "graphId": graph.graph_id, "revision": graph.revision,
                 "executed": False, "statusCounts": graph.to_summary()["statusCounts"],
             }
+            if capacity_note is not None:
+                summary["capacity"] = capacity_note
             summary["content"] = [{"type": "text", "text": _bounded_graph_summary_text(summary)}]
             return summary
         if self._run_context is None:
@@ -4151,6 +4192,8 @@ class AgentSession:
         else:
             # Main Agent task graph runs inside the current run context.
             summary = await self._run_task_graph(graph)
+        if capacity_note is not None:
+            summary.setdefault("capacity", capacity_note)
         summary.setdefault("content", [{"type": "text", "text": _bounded_graph_summary_text(summary)}])
         return summary
 
@@ -4296,14 +4339,37 @@ class AgentSession:
             from one.core.task_dispatcher import validate_task_spec
 
             previous_nodes = graph.task_map
-            for index, task in enumerate(replanned.tasks):
+
+            def request_indexes(raw: Any) -> dict[str, int]:
+                """Position of each task id inside the caller's own array."""
+                indexes: dict[str, int] = {}
+                for position, item in enumerate(raw if isinstance(raw, list) else []):
+                    if not isinstance(item, dict):
+                        continue
+                    task_id = item.get("id") or item.get("taskId")
+                    if isinstance(task_id, str) and task_id and task_id not in indexes:
+                        indexes[task_id] = position
+                return indexes
+
+            added_indexes = request_indexes(args.get("addTasks"))
+            updated_indexes = request_indexes(args.get("updateTasks"))
+            for task in replanned.tasks:
                 before = previous_nodes.get(task.task_id)
                 if before is None or before.to_dict() != task.to_dict():
                     if before is not None and before.status is not TaskStatus.PENDING:
                         # Completed/running tasks keep their historical
                         # specification; a replan cannot rewrite them.
                         continue
-                    validate_task_spec(self, task, index=index)
+                    # Name the entry the caller actually sent.  The merged-graph
+                    # position read as a phantom entry (live test: a one-element
+                    # addTasks list reported ``tasks[3]``).
+                    if before is None and task.task_id in added_indexes:
+                        label = f"addTasks[{added_indexes[task.task_id]}]"
+                    elif before is not None and task.task_id in updated_indexes:
+                        label = f"updateTasks[{updated_indexes[task.task_id]}]"
+                    else:
+                        label = None
+                    validate_task_spec(self, task, label=label)
             if "maxConcurrent" in args and args.get("maxConcurrent") is not None:
                 limit_value = args.get("maxConcurrent")
                 if type(limit_value) is not int or limit_value < 1:
@@ -4347,6 +4413,11 @@ class AgentSession:
                    "scheduled": bool(execution.get("scheduled")),
                    "dispatched": bool(execution.get("dispatched")),
                    "reason": execution.get("reason")}
+        capacity_note = self._task_graph_capacity_note(
+            args.get("maxConcurrent") if "maxConcurrent" in args else replanned.max_concurrent
+        )
+        if capacity_note is not None:
+            payload["capacity"] = capacity_note
         # The model reads the text content; it must carry the same execution
         # contract as the structured fields (scheduled/dispatched/readyCount/…).
         payload["content"] = [{"type": "text", "text": _bounded_graph_summary_text(payload)}]
@@ -4523,7 +4594,22 @@ class AgentSession:
 
     @staticmethod
     def _redact_provider_error(error: str) -> str:
-        return re.sub(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)", "REDACTED", error)[:512]
+        """Bound a provider error and strip secrets and account identifiers.
+
+        Provider error bodies echo account-scoped identifiers (OpenRouter adds
+        ``user_id``).  They are not credentials, but a task history that keeps
+        repeating them is a leak of its own (AGENTS.md: redact credentials in
+        diagnostics and RPC output).  Keys are kept so the message stays
+        readable; only the values are replaced.
+        """
+        text = re.sub(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)", "REDACTED", str(error))
+        text = re.sub(
+            r"\"(user_id|account_id|organization_id|subscription_id|request_id|trace_id)\"\s*:\s*\"[^\"]*\"",
+            lambda match: f"\"{match.group(1)}\":\"REDACTED\"",
+            text,
+        )
+        text = re.sub(r"\b(?:user|org|acct)_[A-Za-z0-9]{8,}\b", "REDACTED", text)
+        return text[:512]
 
     @classmethod
     def _subagent_unavailable_result(cls, error: str) -> dict[str, Any]:

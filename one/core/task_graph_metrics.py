@@ -262,12 +262,25 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         })
         if attempt.status is TaskStatus.FAILED:
             failed_with_effects.append(attempt.attempt_id)
+    # Live Task DAG test finding: the mirror case of T105 was invisible.  A
+    # completed attempt that captured no artifact and made no effecting tool
+    # call has nothing that can be checked against reality - only the child's
+    # own prose.  A review node may legitimately be artifact-free, so this is
+    # reported as an inspect-me signal, never as a failure.
+    completed_without_effects: list[dict[str, Any]] = [
+        {"taskId": attempt.task_id, "attemptId": attempt.attempt_id}
+        for attempt in graph.attempts
+        if attempt.status is TaskStatus.COMPLETED
+        and not attempt.artifacts and not attempt.external_effects
+    ]
     return {
         **graph_metrics(graph, states=states),
         "unverifiedReports": unverified_reports,
         "attemptsWithSideEffects": unclosed_with_effects,
         "failedAttemptsWithSideEffects": failed_with_effects,
         "partialArtifactCount": sum(item["artifactCount"] for item in unclosed_with_effects),
+        "completedAttemptsWithoutCapturedEffects": completed_without_effects,
+        "completedAttemptsWithoutCapturedEffectsCount": len(completed_without_effects),
         # Additive: both block classes are visible, with reason and predecessor.
         # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
         # integer counts; these keys are the matching detail lists.
@@ -283,5 +296,11 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         "sideEffectsHint": (
             "Attempts with side effects did not close successfully; inspect them before any manual retry."
             if unclosed_with_effects else None
+        ),
+        "completedAttemptsWithoutCapturedEffectsHint": (
+            "Completed attempts listed here captured no artifact and made no effecting tool call: their "
+            "resultSummary is the child's own unverified prose. Confirm the expected files or changes "
+            "exist before consuming them; a read-only node can legitimately be artifact-free."
+            if completed_without_effects else None
         ),
     }
