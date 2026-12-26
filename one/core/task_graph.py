@@ -87,6 +87,17 @@ def validate_task_id(value: Any, *, field_name: str = "task_id") -> str:
     return value
 
 
+def validate_max_attempts(value: Any) -> int:
+    """One attempt-budget boundary for every path (live Task DAG test follow-up).
+
+    Construction, ``dataclasses.replace`` and a plain in-place mutation all pass
+    here, so internal code cannot reach a ``max_attempts`` the tool path rejects.
+    """
+    if type(value) is not int or not 1 <= value <= MAX_ATTEMPTS_PER_TASK:
+        raise ValueError(f"task max_attempts must be an integer between 1 and {MAX_ATTEMPTS_PER_TASK}")
+    return value
+
+
 DEPENDENCY_CONDITIONS = frozenset({"success", "completed", "failed"})
 
 # T094: explicit runtime retry classification, independent of external_state.
@@ -376,6 +387,17 @@ class TaskNode:
     retry_backoff_sec: int = 0
     retry_not_before: float | None = None
 
+    def __setattr__(self, name: str, value: Any) -> None:
+        """Validate the attempt budget on assignment, not only at construction.
+
+        ``TaskNode`` is a mutable dataclass: without this guard a mutation such
+        as ``node.max_attempts = 9`` reached graphs and sidecars with a value the
+        tool path rejects with ``task max_attempts must be an integer between 1 and 5``.
+        """
+        if name == "max_attempts":
+            value = validate_max_attempts(value)
+        object.__setattr__(self, name, value)
+
     def __post_init__(self) -> None:
         self.task_id = validate_task_id(self.task_id)
         if not isinstance(self.title, str) or not self.title.strip():
@@ -388,8 +410,7 @@ class TaskNode:
             self.status = TaskStatus(str(self.status))
         if type(self.priority) is not int or not -1_000_000 <= self.priority <= 1_000_000:
             raise ValueError("task priority must be an integer within bounds")
-        if type(self.max_attempts) is not int or not 1 <= self.max_attempts <= MAX_ATTEMPTS_PER_TASK:
-            raise ValueError(f"task max_attempts must be an integer between 1 and {MAX_ATTEMPTS_PER_TASK}")
+        validate_max_attempts(self.max_attempts)
         if self.preset is not None and (not isinstance(self.preset, str) or not self.preset.strip() or len(self.preset) > 128):
             raise ValueError("task preset must be a non-empty string of at most 128 chars or None")
         if self.model is not None and (not isinstance(self.model, str) or not self.model.strip() or len(self.model) > 256):
@@ -519,6 +540,9 @@ class TaskAttempt:
     timed_out: bool = False
     report: dict[str, Any] | None = None
     report_errors: tuple[str, ...] = ()
+    # Reserved: the runtime never computes a verdict on a child's own
+    # report.  `report` + `reportErrors` are the structured-report validation
+    # result; `None` here means "no verification performed", never "failed".
     report_verified: bool | None = None
     retry_disposition: str | None = None
     external_effects: tuple[dict[str, Any], ...] = ()
@@ -673,6 +697,7 @@ class TaskResult:
     cancelled: bool = False
     report: dict[str, Any] | None = None
     report_errors: tuple[str, ...] = ()
+    # Reserved: pass-through of a caller-supplied value only.
     report_verified: bool | None = None
     # T116: runtime record of external-side-effect tool calls in this attempt.
     external_effects: tuple[dict[str, Any], ...] = ()

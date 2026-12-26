@@ -55,6 +55,14 @@ set an optional lower per-graph `maxConcurrent` (an argument on
 `task_graph_create` / `task_graph_replan`, persisted on the graph); it can only
 lower, never raise, the session limit.
 
+When a requested `maxConcurrent` is above the session limit, the graph keeps the
+requested value as its own ceiling while the run uses the smaller session limit,
+and `task_graph_create` / `task_graph_replan` answer with an additive `capacity`
+object: `requestedMaxConcurrent`, `effectiveMaxConcurrent`, a `note` saying the
+ceiling was clamped, and `reloadContract`. Without that reply a caller could read
+the persisted graph limit (for example `max_concurrent = 3` in the session sidecar)
+as the number of children that actually ran.
+
 `subagents.maxConcurrent` is read from the settings manager loaded when the
 session starts. Writing it from another process (for example `one config`)
 does **not** refresh a live session, and `runBudget.maxActiveSubagents` is
@@ -136,6 +144,29 @@ or failed attempt stay visible and bound to that attempt (`attemptsWithSideEffec
 `failedAttemptsWithSideEffects`, `partialArtifactCount`, `sideEffectsHint` in
 diagnostics and `sideEffects: true` in the status digest); they are never
 reported as a confirmed success and never change `attemptsUsed`.
+
+**A completed attempt can still have proved nothing.** The mirror case is
+reported too: a `completed` attempt with no captured artifact and no effecting
+tool call appears in diagnostics as `completedAttemptsWithoutCapturedEffects`
+(plus `completedAttemptsWithoutCapturedEffectsCount` and a
+`completedAttemptsWithoutCapturedEffectsHint`), and its status digest states
+`artifactCount: 0`, `effectCount: 0` and `noCapturedEffects: true`. Such an
+attempt's `resultSummary` is the child's own unverified prose — in a live test a
+review node closed as success claiming a file it never wrote. Confirm the expected
+files or changes exist before consuming a fan-in result. A read-only node can
+legitimately finish with no artifacts, so this is a signal to inspect, never an
+automatic failure.
+
+There is no per-node output contract: nothing in a task spec declares "this node
+must produce this file", so the runtime cannot close an attempt whose claim did
+not happen. What it does check is structural only — a child's structured `finish`
+`report` is validated for counter/list consistency into `reportErrors`, and
+`reportVerified` is a reserved field the runtime never computes (`null` means no
+verification was performed, never "verification failed"). Numbers a child reports
+are equally unverified: a task description that asks for a measurement has to name
+the method and its limits (for example that a process peak RSS is not a per-call
+measurement), because the runtime verifies files and effecting tool calls, not the
+child's arithmetic.
 
 **Rate limits and `Retry-After` (T106).** A rate-limit signal in a transient
 provider failure (HTTP 429 / "rate limit" / "too many requests") records a
@@ -359,6 +390,9 @@ bad plan never leaves a persisted revision that can only fail at dispatch:
   concurrency and transient API failures remain dispatch-time checks in
   `resolve_spawn`, and the runtime re-checks the tool set at dispatch, so a
   change between create and execution is still enforced.
+- A preflight error names the entry the caller actually sent: `tasks[i]` on
+  `task_graph_create`, `addTasks[i]` / `updateTasks[i]` on `task_graph_replan`,
+  never a position in the merged graph that no request ever had.
 
 `dependsOn` has a single contract everywhere: a task id or a list of ids, both
 in `tasks[].dependsOn` and in `dependencies[].dependsOn`. A list is normalized

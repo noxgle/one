@@ -8,6 +8,31 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG live-test follow-up (2026-12-26).** A real 7-node DAG run (and the
+  error/replan/concurrency probes around it) turned into four fixes, all additive:
+  a `maxConcurrent` above the session child limit is now explicit - `maxConcurrent`
+  stays a per-graph ceiling clamped at dispatch, and `task_graph_create` /
+  `task_graph_replan` answer with `capacity: {requestedMaxConcurrent,
+  effectiveMaxConcurrent, note, reloadContract}` only when the request
+  was clamped, so a stored `max_concurrent` in the session sidecar cannot be read as
+  the number of children that ran; a preflight validation error names the entry the
+  caller sent (`addTasks[0] (id)` / `updateTasks[i] (id)` instead of an index in the
+  merged graph, e.g. `tasks[3]` for a one-element `addTasks`); diagnostics gained the
+  mirror of T105 - `completedAttemptsWithoutCapturedEffects` / `...Count` /
+  `...Hint` for a `completed` attempt that captured no artifact and no effecting tool
+  call - and the status digest row now states `artifactCount: 0`, `effectCount: 0`
+  and `noCapturedEffects: true` for such an attempt, whose `resultSummary` is the
+  child's own unverified prose; provider error text stored in attempt/task/child
+  records also redacts echoed account identifiers (`user_id`, `account_id`,
+  `organization_id`, `request_id`, `trace_id`, `user_…`/`org_…` ids) in addition to
+  keys and tokens. Two consistency gaps found while checking the report landed too:
+  the attempt budget is now validated on every `TaskNode` assignment (a mutation
+  such as `node.max_attempts = 9` no longer reaches a graph or the session sidecar
+  with a value `task_graph_create` rejects), and `reportVerified` is documented and
+  commented as reserved - the runtime never computes it, so `null` means no
+  verification performed, never "failed"; the docs also state that a child's
+  reported numbers are unverified and that a measurement task must name its method
+  and its limits.
 - **Task DAG quickcheck follow-up (2026-12-26).** `task_graph_replan.updateTasks`
   now accepts `dependsOn` for a pending task without attempt history, which the
   tool schema already advertised: the given ids replace that task's own
