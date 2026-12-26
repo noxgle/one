@@ -11,7 +11,7 @@ httpx==0.29.0
 idna==3.22
 linkify-it-py==2.2.2
 lxml==6.2.1
-markdown-it-py==4.3.0
+markdown-it-py==4.4.0
 markdownify==1.2.4
 mdit-py-plugins==0.7.0
 mdurl==0.1.2
