@@ -502,15 +502,18 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
             digest["artifactCount"] = len(artifacts)
         if isinstance(effects, list) and effects:
             digest["effectCount"] = len(effects)
-        # A completed attempt with neither a captured artifact nor an effecting
-        # tool call has nothing verifiable.  Omitting the counts read as
-        # "unknown" (live Task DAG test: a node that claimed a file it never
-        # wrote looked identical to one that captured nothing).
+        # A completed attempt states both counts even when they are zero: omitted
+        # counts read as "unknown" (live Task DAG test: a node that ran two `bash`
+        # calls, wrote no file, and still claimed it in its summary).  The artifact
+        # signal is independent of the effect signal - effects can be non-zero with
+        # nothing verifiable - and nothing here changes a status or a retry.
         if latest.get("status") == "completed" and isinstance(artifacts, list) and isinstance(effects, list):
-            digest.setdefault("artifactCount", 0)
-            digest.setdefault("effectCount", 0)
-            if not artifacts and not effects:
-                digest["noCapturedEffects"] = True
+            digest["artifactCount"] = len(artifacts)
+            digest["effectCount"] = len(effects)
+            if not artifacts:
+                digest["noCapturedArtifacts"] = True
+                if not effects:
+                    digest["noCapturedEffects"] = True
         if (artifacts or effects) and latest.get("status") != "completed":
             digest["sideEffects"] = True
             digest["unclosed"] = True
@@ -561,6 +564,8 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
                 "blockedByFailure", "blockedByCondition", "unknownExternalState",
                 "retryDispositionCounts", "attemptsWithSideEffects",
                 "sideEffectsHint",
+                "completedAttemptsWithoutArtifactsCount",
+                "completedAttemptsWithoutArtifactsHint",
                 "completedAttemptsWithoutCapturedEffectsCount",
                 "completedAttemptsWithoutCapturedEffectsHint",
             ) if key in metrics
@@ -663,32 +668,100 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
                        "textTruncated": True}, ensure_ascii=False)
 
 
+# Keys a Task DAG tool reply keeps even when the payload is oversized.  A clamped
+# graph maxConcurrent belongs here: it is part of the contract the agent has to
+# act on, not decoration.  Everything else may be shortened or dropped, and a
+# dropped key is stated in ``fieldsOmitted`` instead of vanishing silently.
+_GRAPH_SUMMARY_TEXT_CORE_KEYS = frozenset({
+    "ok", "graphId", "revision", "outcome", "finished", "capacity",
+    "error", "errorType", "scheduled", "dispatched", "reason",
+})
+
+
+def _shrink_json_value(value: Any, max_chars: int, *, max_entries: int = 12) -> Any:
+    """Shorten one JSON value in place: text is clipped, structure is preserved."""
+    if isinstance(value, str):
+        return value if len(value) <= max_chars else value[: max(0, max_chars - 1)] + "…"
+    if isinstance(value, list):
+        kept = [_shrink_json_value(item, max_chars, max_entries=max_entries) for item in value[:max_entries]]
+        if len(value) > max_entries:
+            kept.append(f"[{len(value) - max_entries} more entries omitted]")
+        return kept
+    if isinstance(value, dict):
+        items = list(value.items())[:max_entries]
+        shrunk = {str(key): _shrink_json_value(item, max_chars, max_entries=max_entries) for key, item in items}
+        if len(value) > max_entries:
+            shrunk["_omittedEntries"] = len(value) - max_entries
+        return shrunk
+    return value
+
+
+def _fit_graph_summary_document(document: dict[str, Any], limit: int) -> str:
+    """Serialize a document as complete JSON within ``limit`` by shrinking content.
+
+    A serialized JSON string is never sliced: ``text[:limit]`` produced text that
+    ``json.loads()`` rejected and could end inside a contract value (for example
+    ``capacity``).  Every step re-serializes, from least to most destructive -
+    shorten long values, drop optional keys (largest first), then a minimal
+    document - so the caller always receives parseable JSON and the core keys
+    survive with shortened text.
+    """
+    text = json.dumps(document, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    shrunk = dict(document)
+    for budget in (4000, 1200, 400, 160):
+        shrunk = {key: _shrink_json_value(value, budget) for key, value in shrunk.items()}
+        if len(json.dumps(shrunk, ensure_ascii=False)) <= limit:
+            shrunk["textTruncated"] = True
+            return json.dumps(shrunk, ensure_ascii=False)
+    dropped: list[str] = []
+    optional = sorted((key for key in shrunk if key not in _GRAPH_SUMMARY_TEXT_CORE_KEYS),
+                      key=lambda key: len(json.dumps(shrunk[key], ensure_ascii=False)), reverse=True)
+    for key in optional:
+        dropped.append(key)
+        shrunk.pop(key, None)
+        if len(json.dumps(shrunk, ensure_ascii=False)) <= limit:
+            break
+    shrunk["textTruncated"] = True
+    if dropped:
+        shrunk["fieldsOmitted"] = dropped[:12]
+    text = json.dumps(shrunk, ensure_ascii=False)
+    if len(text) <= limit:
+        return text
+    # Last resort: a minimal document built from short scalars.  Keys are dropped
+    # (never the text) so even a tiny limit still yields complete JSON.
+    minimal: dict[str, Any] = {
+        "ok": bool(document.get("ok")),
+        "graphId": str(document.get("graphId") or "")[:80],
+        "revision": document.get("revision") if type(document.get("revision")) is int else None,
+        "note": "payload exceeded the size limit; read the structured page or evidence_read",
+        "textTruncated": True,
+    }
+    for key in ("note", "revision", "graphId", "ok"):
+        if len(json.dumps(minimal, ensure_ascii=False)) <= limit:
+            return json.dumps(minimal, ensure_ascii=False)
+        minimal.pop(key, None)
+    return json.dumps({"textTruncated": True}, ensure_ascii=False)
+
+
 def _bounded_graph_summary_text(value: Any, limit: int = 8000) -> str:
     """Serialize a Task DAG tool payload as valid bounded JSON text.
 
-    The compact fallback keeps the fields the agent must act on (graph id,
-    revision, execution result, counts, pagination).  ``textTruncated`` marks
-    the size cap so it is never confused with the page's ``truncated``/``hasMore``.
+    Content is shortened before serialization, never after.  The compact fallback
+    keeps the fields the agent must act on (graph id, revision, execution result,
+    counts, pagination, ``capacity``), and ``textTruncated`` marks the size cap so
+    it is never confused with the page's ``truncated``/``hasMore``.
     """
-    if isinstance(value, dict):
-        text = json.dumps(value, ensure_ascii=False)
-        if len(text) <= limit:
-            return text
-        compact_keys = ("ok", "available", "graphId", "revision", "executed", "finished",
-                        "statusCounts", "error", "errorType", "stale", "totalTasks",
-                        "nextOffset", "hasMore", "offset", "limit", "pageInstruction",
-                        "finished", "outcome",
-                        "scheduled", "dispatched", "readyCount", "executionState", "reason")
-        # A clamped graph maxConcurrent is part of the contract the agent must
-        # act on, so it survives the compact fallback too.
-        compact_keys = compact_keys + ("capacity",)
-        compact = {key: value[key] for key in compact_keys if key in value}
-        compact["textTruncated"] = True
-        return json.dumps(compact, ensure_ascii=False)[:limit]
     text = json.dumps(value, ensure_ascii=False)
-    return text if len(text) <= limit else json.dumps(
-        {"textTruncated": True, "text": text[: limit - 64]}, ensure_ascii=False
-    )
+    if len(text) <= limit:
+        return text
+    if not isinstance(value, dict):
+        return json.dumps({"textTruncated": True,
+                           "text": _shrink_json_value(text, max(0, limit - 64))}, ensure_ascii=False)
+    # The whole payload is offered to the fitter, so every key it has to give up
+    # is reported instead of being filtered out by a hardcoded list.
+    return _fit_graph_summary_document(dict(value), limit)
 
 
 def _task_graph_node_state(summary: Any) -> NodeState:

@@ -9,7 +9,7 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 ## Unreleased
 
 - **Task DAG live-test follow-up (2026-12-26).** A real 7-node DAG run (and the
-  error/replan/concurrency probes around it) turned into four fixes, all additive:
+  error/replan/concurrency probes around it) turned into a set of additive fixes:
   a `maxConcurrent` above the session child limit is now explicit - `maxConcurrent`
   stays a per-graph ceiling clamped at dispatch, and `task_graph_create` /
   `task_graph_replan` answer with `capacity: {requestedMaxConcurrent,
@@ -18,12 +18,22 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   the number of children that ran; a preflight validation error names the entry the
   caller sent (`addTasks[0] (id)` / `updateTasks[i] (id)` instead of an index in the
   merged graph, e.g. `tasks[3]` for a one-element `addTasks`); diagnostics gained the
-  mirror of T105 - `completedAttemptsWithoutCapturedEffects` / `...Count` /
-  `...Hint` for a `completed` attempt that captured no artifact and no effecting tool
-  call - and the status digest row now states `artifactCount: 0`, `effectCount: 0`
-  and `noCapturedEffects: true` for such an attempt, whose `resultSummary` is the
-  child's own unverified prose; provider error text stored in attempt/task/child
-  records also redacts echoed account identifiers (`user_id`, `account_id`,
+  mirror of T105 in two classes - `completedAttemptsWithoutArtifacts` / `...Count` /
+  `...Hint` for any `completed` attempt that captured no artifact, reported
+  independently of `externalEffects` with its own `artifactCount: 0`, `effectCount`
+  and a bounded `effectTools` sample, and the stricter
+  `completedAttemptsWithoutCapturedEffects` / `...Count` / `...Hint` when nothing was
+  observable at all - while the status digest row states both counts for a completed
+  attempt (`artifactCount: 0`, `effectCount: 0`) plus `noCapturedArtifacts: true`
+  (`noCapturedEffects: true` when nothing happened either); the `resultSummary` of
+  such an attempt is the child's own unverified prose and nothing here changes a
+  status, a retry disposition, `attemptsUsed` or an outcome; an oversized
+  `task_graph_create` / `task_graph_replan` text reply is now shortened before
+  serialization instead of being sliced, so it is always parseable JSON that keeps
+  `ok`, `graphId`, `revision`, `outcome`, `finished`, `capacity` and `error`/
+  `errorType` and names whatever it dropped in `fieldsOmitted`; provider error text
+  stored in attempt, task and child records also
+  redacts echoed account identifiers (`user_id`, `account_id`,
   `organization_id`, `request_id`, `trace_id`, `user_…`/`org_…` ids) in addition to
   keys and tokens. Two consistency gaps found while checking the report landed too:
   the attempt budget is now validated on every `TaskNode` assignment (a mutation

@@ -146,16 +146,23 @@ diagnostics and `sideEffects: true` in the status digest); they are never
 reported as a confirmed success and never change `attemptsUsed`.
 
 **A completed attempt can still have proved nothing.** The mirror case is
-reported too: a `completed` attempt with no captured artifact and no effecting
-tool call appears in diagnostics as `completedAttemptsWithoutCapturedEffects`
-(plus `completedAttemptsWithoutCapturedEffectsCount` and a
-`completedAttemptsWithoutCapturedEffectsHint`), and its status digest states
-`artifactCount: 0`, `effectCount: 0` and `noCapturedEffects: true`. Such an
-attempt's `resultSummary` is the child's own unverified prose — in a live test a
-review node closed as success claiming a file it never wrote. Confirm the expected
-files or changes exist before consuming a fan-in result. A read-only node can
-legitimately finish with no artifacts, so this is a signal to inspect, never an
-automatic failure.
+reported too, in two classes. A `completed` attempt that captured no artifact is
+listed in `completedAttemptsWithoutArtifacts` (with `completedAttemptsWithoutArtifactsCount`
+and a `completedAttemptsWithoutArtifactsHint`), independently of whether it ran
+effecting tools: the entry states `artifactCount: 0` and a separate `effectCount`
+plus a bounded sample of `effectTools`, and `noEffectingToolCall` says whether any
+effecting call happened at all. The stricter class - no artifact and no effecting
+tool call - stays `completedAttemptsWithoutCapturedEffects` / `...Count` / `...Hint`.
+In the status digest a completed attempt states both numbers even when they are
+zero (`artifactCount: 0`, `effectCount: 0`) and adds `noCapturedArtifacts: true`
+when nothing was captured (`noCapturedEffects: true` additionally when nothing was
+observable at all). In a live test a review node ran two `bash` calls, wrote no
+file, and closed as success claiming a file it never wrote; the counts and the
+lists are what made that visible. Such an attempt's `resultSummary` is the child's
+own unverified prose. Confirm the expected files or changes exist before consuming
+a fan-in result. A read-only node can legitimately finish with no artifacts, so
+this is a signal to inspect: it never changes a task status, a retry disposition,
+`attemptsUsed` or an outcome.
 
 There is no per-node output contract: nothing in a task spec declares "this node
 must produce this file", so the runtime cannot close an attempt whose claim did
@@ -342,6 +349,13 @@ pages"; when the text itself had to be shortened the separate `textTruncated`
 marker is set. The `task_graph_replan` text content carries the same execution
 contract as its structured fields (`scheduled`, `dispatched`, `readyCount`,
 `finished`, `executionState`, `reason`).
+
+An oversized `task_graph_create` / `task_graph_replan` reply is shortened **before**
+serialization, never by slicing the serialized text: a slice produced text that
+`json.loads()` rejected and could end inside a contract value. Long values are
+shortened first, then the largest optional keys are dropped and named in
+`fieldsOmitted`; `ok`, `graphId`, `revision`, `outcome`, `finished`, `capacity` and
+`error`/`errorType` are kept, with shortened text if they are what does not fit.
 
 ### Lead time versus ready wait
 

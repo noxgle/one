@@ -11,6 +11,8 @@ from typing import Any
 from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
 from one.core.task_graph_validator import derived_states, graph_is_finished, graph_outcome
 
+MAX_DIAGNOSTIC_EFFECT_TOOLS = 8
+
 
 def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None = None) -> dict[str, Any]:
     """Return bounded, additive metrics for one Task DAG snapshot.
@@ -263,24 +265,42 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         if attempt.status is TaskStatus.FAILED:
             failed_with_effects.append(attempt.attempt_id)
     # Live Task DAG test finding: the mirror case of T105 was invisible.  A
-    # completed attempt that captured no artifact and made no effecting tool
-    # call has nothing that can be checked against reality - only the child's
-    # own prose.  A review node may legitimately be artifact-free, so this is
-    # reported as an inspect-me signal, never as a failure.
-    completed_without_effects: list[dict[str, Any]] = [
-        {"taskId": attempt.task_id, "attemptId": attempt.attempt_id}
-        for attempt in graph.attempts
-        if attempt.status is TaskStatus.COMPLETED
-        and not attempt.artifacts and not attempt.external_effects
-    ]
+    # completed attempt that captured no artifact has nothing that can be checked
+    # against reality - only the child's own prose - whether or not it ran
+    # effecting tools.  The live `audit` node executed two `bash` calls, wrote no
+    # file, and still closed as success, so the artifact signal is reported
+    # independently of `externalEffects` and the two counts are stated separately.
+    # Purely observational: no task status, retry disposition, `attemptsUsed` or
+    # concurrency limit changes here, and a read-only node may legitimately be
+    # artifact-free.
+    completed_without_artifacts: list[dict[str, Any]] = []
+    completed_without_anything: list[dict[str, Any]] = []
+    for attempt in graph.attempts:
+        if attempt.status is not TaskStatus.COMPLETED or attempt.artifacts:
+            continue
+        effect_count = len(attempt.external_effects)
+        completed_without_artifacts.append({
+            "taskId": attempt.task_id,
+            "attemptId": attempt.attempt_id,
+            "artifactCount": 0,
+            "effectCount": effect_count,
+            "effectTools": [str(item.get("tool") or "") for item in attempt.external_effects][:MAX_DIAGNOSTIC_EFFECT_TOOLS],
+            "noEffectingToolCall": effect_count == 0,
+        })
+        if effect_count == 0:
+            completed_without_anything.append({"taskId": attempt.task_id, "attemptId": attempt.attempt_id})
     return {
         **graph_metrics(graph, states=states),
         "unverifiedReports": unverified_reports,
         "attemptsWithSideEffects": unclosed_with_effects,
         "failedAttemptsWithSideEffects": failed_with_effects,
         "partialArtifactCount": sum(item["artifactCount"] for item in unclosed_with_effects),
-        "completedAttemptsWithoutCapturedEffects": completed_without_effects,
-        "completedAttemptsWithoutCapturedEffectsCount": len(completed_without_effects),
+        # Superset first (no artifact, effects or not), then the stricter class
+        # (no artifact and no effecting tool call at all).
+        "completedAttemptsWithoutArtifacts": completed_without_artifacts,
+        "completedAttemptsWithoutArtifactsCount": len(completed_without_artifacts),
+        "completedAttemptsWithoutCapturedEffects": completed_without_anything,
+        "completedAttemptsWithoutCapturedEffectsCount": len(completed_without_anything),
         # Additive: both block classes are visible, with reason and predecessor.
         # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
         # integer counts; these keys are the matching detail lists.
@@ -297,10 +317,16 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
             "Attempts with side effects did not close successfully; inspect them before any manual retry."
             if unclosed_with_effects else None
         ),
+        "completedAttemptsWithoutArtifactsHint": (
+            "Completed attempts listed here captured no artifact (effectCount is stated separately and may be "
+            "above zero): their resultSummary is the child's own unverified prose. Confirm the expected files or "
+            "changes exist before consuming them; a read-only node can legitimately be artifact-free."
+            if completed_without_artifacts else None
+        ),
         "completedAttemptsWithoutCapturedEffectsHint": (
             "Completed attempts listed here captured no artifact and made no effecting tool call: their "
             "resultSummary is the child's own unverified prose. Confirm the expected files or changes "
             "exist before consuming them; a read-only node can legitimately be artifact-free."
-            if completed_without_effects else None
+            if completed_without_anything else None
         ),
     }
