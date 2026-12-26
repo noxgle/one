@@ -827,3 +827,115 @@ async def test_quickcheck_status_text_carries_capacity_and_diagnostics(tmp_path:
     assert isinstance(doc.get("metrics"), dict)
     for key in ("outcome", "attemptCount", "retryCount", "readyCount"):
         assert key in doc["metrics"]
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_replan_update_tasks_depends_on_rewires_pending_task(tmp_path: Path) -> None:
+    """Quickcheck gap: the tool schema advertises ``updateTasks.dependsOn``; a
+    pending task without attempt history must be rewirable through it (D-002)
+    instead of failing as 'unsupported fields'."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskAttempt, TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b", "dependsOn": ["a"]},
+            {"id": "c", "title": "C", "description": "do c"},
+        ],
+    })
+    graph_id = created["graphId"]
+
+    rewired = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "maxAttempts": 3, "timeoutSec": 600, "dependsOn": ["c"]}],
+    })
+    assert rewired["ok"] is True, rewired
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    assert {(dep.task_id, dep.depends_on, dep.condition) for dep in stored.dependencies} == {("b", "c", "success")}
+    assert stored.task("b").max_attempts == 3 and stored.task("b").timeout_sec == 600
+
+    # The rewritten edges keep the same static rejection as ``dependencies`` and
+    # a rejection never persists a revision.
+    revision_after_rewire = load_task_graph(agent, graph_id).revision
+    bad_edge = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "dependsOn": ["nie-istnieje"]}],
+    })
+    assert bad_edge["ok"] is False and bad_edge["errorType"] == "InvalidTaskGraphReplan"
+    assert "unknown dependency reference: b -> nie-istnieje" in bad_edge["error"]
+    assert load_task_graph(agent, graph_id).revision == revision_after_rewire
+
+    # Rewiring a task that already ran fails with the history-protection reason.
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.INTERRUPTED.value,
+                            "externalState": "known"}) if task.task_id == "b" else task
+        for task in stored.tasks
+    )
+    stored.attempts = (*stored.attempts, TaskAttempt(
+        "at-b1", "b", 1, status=TaskStatus.INTERRUPTED, external_state="known"))
+    agent.session_manager.task_graph_store().save_graph(stored)
+    blocked = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "dependsOn": ["a"]}],
+    })
+    assert blocked["ok"] is False and blocked["errorType"] == "InvalidTaskGraphReplan"
+    assert "with attempt history" in blocked["error"] and "unsupported fields" not in blocked["error"]
+    assert load_task_graph(agent, graph_id).revision == revision_after_rewire
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_replan_rejects_duplicate_update_tasks_entries(tmp_path: Path) -> None:
+    """One ``updateTasks`` entry per task id: a repeated entry is refused with a
+    readable reason, persists no revision, and is never merged field-by-field."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "do a"},
+            {"id": "b", "title": "B", "description": "do b", "dependsOn": ["a"]},
+            {"id": "c", "title": "C", "description": "do c"},
+        ],
+    })
+    graph_id = created["graphId"]
+    revision = load_task_graph(agent, graph_id).revision
+
+    refused = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "maxAttempts": 3}, {"id": "b", "dependsOn": ["c"]}],
+    })
+    assert refused["ok"] is False and refused["errorType"] == "InvalidTaskGraphReplan"
+    assert "duplicate update_tasks entry for task b" in refused["error"]
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    assert stored.revision == revision
+    # Neither half was applied: no merge, no rewire, no new revision.
+    assert {(dep.task_id, dep.depends_on) for dep in stored.dependencies} == {("b", "a")}
+    assert stored.task("b").max_attempts == 1
+
+    # Distinct task ids in one call stay accepted, rewire and field update together.
+    accepted = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "updateTasks": [{"id": "b", "maxAttempts": 3, "dependsOn": ["c"]}, {"id": "c", "title": "C2"}],
+    })
+    assert accepted["ok"] is True, accepted
+    stored = load_task_graph(agent, graph_id)
+    assert stored is not None
+    assert stored.revision == revision + 1
+    assert {(dep.task_id, dep.depends_on) for dep in stored.dependencies} == {("b", "c")}
+    assert stored.task("b").max_attempts == 3 and stored.task("c").title == "C2"

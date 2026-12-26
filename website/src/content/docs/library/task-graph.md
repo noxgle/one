@@ -215,6 +215,23 @@ behavior on an omitted `execute`. `execute: false` persists the plan without
 starting any work. The store refuses to write a snapshot older than the stored
 revision, so an in-flight executor cannot erase a replan.
 
+`updateTasks` can also rewire a pending task's predecessors. `dependsOn` names
+the tasks a task waits for, so the given ids - the same single id or list of ids
+accepted everywhere else - replace that task's own incoming dependency edges
+(`taskId -> dependsOn`); the edges of tasks that depend on it are untouched and
+no other task's predecessors change. The replacement runs the same validation as
+the `dependencies` argument: unknown references, self-dependencies, cycles and a
+pair already present in the request are rejected. An empty list clears the task's
+predecessors. Only a task without attempt history can be rewired this way
+(D-002); once attempts exist the change fails with `cannot change dependencies of
+task <id> with attempt history`.
+
+`updateTasks` carries one entry per task id. A second entry for the same task is
+rejected with `duplicate update_tasks entry for task <id>`, the same way
+`addTasks` rejects a `duplicate task_id` and a repeated pair is rejected as a
+`duplicate dependency edge`: merging two entries silently would hide which
+`dependsOn` set was meant.
+
 ### Graph worktree and model provenance
 
 `worktree: true` creates an isolated per-graph git worktree (T119, see the
@@ -348,6 +365,8 @@ in `tasks[].dependsOn` and in `dependencies[].dependsOn`. A list is normalized
 by one shared helper (`dependency_edges`) into one `TaskDependency` per id for
 create, replan, RPC and TUI consumers; a malformed value produces an explicit
 message instead of an ID-validation error caused by casting a list to a string.
+`updateTasks.dependsOn` adds one form of its own: an empty list, which clears
+that task's predecessors.
 
 One edge per `(taskId, dependsOn)` pair: a duplicate pair inside one
 `dependencies` request is rejected (`duplicate dependency edge: b -> a`) in

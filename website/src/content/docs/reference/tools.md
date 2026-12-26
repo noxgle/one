@@ -892,7 +892,7 @@ Prompt syntax: `{graphId, taskId, resumeId?}  # idempotent resume of a safely-te
 
 ## task_graph_replan
 
-Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks?, removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
+Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks? (one entry per task id; dependsOn replaces that task's predecessors), removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
 
 Default list: yes.
 
@@ -1021,7 +1021,6 @@ Prompt syntax: `{graphId, execute?, maxConcurrent?, addTasks?, updateTasks?, rem
               },
               {
                 "type": "array",
-                "minItems": 1,
                 "items": {
                   "type": "string",
                   "minLength": 1
