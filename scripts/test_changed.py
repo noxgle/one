@@ -137,6 +137,14 @@ FONE_INTEGRATION_HINT = (
     "services/fone/scripts/docker_integration.sh (needs a reachable model backend)"
 )
 
+# The selector is stage 1 (development) validation. Printing the boundary keeps a
+# fast local run from being mistaken for the required pre-PR gate.
+STAGE_1_NOTE = (
+    "stage 1 (while editing): change-related tests only. Stage 2 (once, before a PR is "
+    "opened or marked ready) is the full suite plus lint and git diff --check; CI stays "
+    "the pre-merge gate."
+)
+
 
 @dataclass(frozen=True)
 class Rule:
@@ -870,6 +878,8 @@ def _report(selection: Selection, changed: list[str], base_desc: str) -> None:
         print(f"selection: {len(selection.tests)} test module(s)")
         for path in selection.tests:
             print(f"  {path}")
+    if selection.full or selection.tests:
+        print(STAGE_1_NOTE)
 
 
 def main(argv: list[str] | None = None) -> int:
