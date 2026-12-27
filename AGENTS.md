@@ -23,29 +23,49 @@
   `.venv/bin/python` when available and falls back to broader tests (ultimately
   the full suite) when a change cannot be mapped safely. `--dry-run` prints the
   selection and command without running pytest.
-- Validation order: (1) tests for the changed module, (2) related component and
-  contract tests selected by the script, (3) full suite in the situations below.
-  Do not run the full suite after every small edit, and do not treat
-  `scripts/test.sh quick` as sufficient validation of a change: it is only a
-  fast smoke baseline (`-m smoke`).
-- Focused suites: `scripts/test.sh tools -x`, `scripts/test.sh tui -k paste`,
-  or `scripts/test.sh --help` for all suites. These use `.venv/bin/python`
-  when available. `failed`/`last` uses `--lf` and can run everything without
-  a last-failure cache; `quick` is not a substitute for full verification.
-- The `scripts/test.sh` suites are hand-maintained lists, not a dependency
-  graph. A test missing from a suite must be named explicitly, or the full
-  suite must be used; new test modules should be added to the relevant suites.
-- Run the full `.venv/bin/python -m pytest -q` when: the user asks for it; the
+### Test validation tiers
+
+- Two stages only: fast, change-related tests while editing, and one full required
+  gate before a PR is opened or marked ready. Do not run the full suite after every
+  edit or after every completed subtask.
+- Stage 1, during development: `scripts/test-changed.sh --base origin/main`, or for
+  a small isolated change a single focused test or one focused component suite:
+  `scripts/test.sh tools -x`, `scripts/test.sh tui -k paste`, or
+  `.venv/bin/python -m pytest tests/test_event_snapshots.py::test_event_snapshot_abort_path`.
+  `scripts/test.sh --help` lists the suites; `failed`/`last` uses `--lf` and can run
+  everything when no last-failure cache exists.
+- Stage 2, once before opening or marking a PR ready, and before declaring a
+  multi-step task done, in order: `.venv/bin/python -m pytest -q`; `scripts/test.sh
+  fone` and `scripts/test.sh fone-rpc` when the change touches `services/fone/**`,
+  `one/core/**` or `one/modes/rpc_mode.py`; `.venv/bin/ruff check .` plus FONE lint
+  for FONE changes; `git diff --check`; then the packaging, Docker, image or docs
+  checks the changed area requires.
+- Run the full root suite earlier than stage 2 when: the user asks for it; the
   change touches cross-cutting/contract behavior (events, runtime boundary,
-  CLI, session integration); test infrastructure (`tests/conftest.py`,
-  fixtures, support, snapshots), CI, project configuration, dependencies or
-  packaging; or `scripts/test-changed.sh` reports a full-suite fallback.
-- Full verification before declaring a task done, in order:
-  `.venv/bin/python -m pytest -q`, `.venv/bin/ruff check .`, then
-  `git diff --check`.
+  CLI, session integration); test infrastructure (fixtures, support, snapshots),
+  CI, project configuration, dependencies or packaging; or
+  `scripts/test-changed.sh` reports a full-suite fallback. Report the fallback
+  reason; never silently downgrade coverage.
+- `scripts/test.sh quick` (`-m smoke`) is a smoke baseline only: it is not
+  validation of a change and never replaces stage 2.
+- Marker policy (`smoke`, `slow`, `snapshot` in `pyproject.toml`): `smoke` marks
+  fast, offline, subprocess-free tests that run in seconds; `slow` marks a test
+  whose runtime is dominated by an intentional wait, real subprocess supervision, a
+  real build, or a soak loop, assigned from `--durations` evidence — never mark a
+  test slow only because it sits in a broad suite; `snapshot` marks golden-file
+  rendering tests. `scripts/test.sh slow` runs the slow tier alone; slow tests are
+  never deselected from the full suite or the CI baseline.
+  `tests/test_test_suites.py` guards these rules and
+  `website/src/content/docs/maintainers/test_strategy.md` lists the marked tests.
+- The `scripts/test.sh` suites are hand-maintained lists, not a dependency graph.
+  Every test module is named in a suite unless it carries the `slow` marker, in
+  which case the `slow` tier and the full run cover it. A module covered by neither
+  is a bug: `tests/test_test_suites.py` fails. Add new test modules to the relevant
+  suite.
 - Local validation by the agent is separate from CI: CI must still run the full
   suite on the Linux/Python 3.12 baseline before merge, while the complete
-  OS/Python matrix runs nightly and before releases.
+  OS/Python matrix runs nightly and before releases. A stage-1 run is never a
+  substitute for that gate.
 - xdist is not a default. Do not add `-n auto` unless worker state isolation is
   confirmed and a measurable gain is demonstrated; see
   `website/src/content/docs/maintainers/test_strategy.md`.

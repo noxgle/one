@@ -8,6 +8,31 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Two-stage test validation and slow-tier audit (Issue #101, 2026-12-27).** The
+  contributor rules no longer contradict each other: `AGENTS.md`,
+  `services/fone/AGENTS.md`, `CONTRIBUTING.md` and
+  `website/src/content/docs/maintainers/test_strategy.md` now say the same thing —
+  stage 1 is change-related validation while editing (`scripts/test-changed.sh`, a
+  focused test, or one component suite), stage 2 is the full gate run once before a PR
+  is opened or marked ready, and CI keeps the full Linux/Python 3.12 suite as the
+  pre-merge gate. `scripts/test_changed.py` prints a `stage 1` line so a fast local run
+  cannot be read as the gate. `scripts/test.sh` gained a `slow` tier (`-m slow`), states
+  that `quick` is a smoke baseline only, and the six test modules that no suite named
+  are now named: every module belongs to a suite unless the whole module is `slow`-marked,
+  which `tests/test_test_suites.py` enforces along with the marker rules (a `smoke`
+  module stays offline and subprocess-free) and the docs that describe them. Recorded
+  baselines: ONE went from `4622 passed, 2 skipped in 1033.69 s` to
+  `4634 passed, 2 skipped in 716.72 s` (31 % faster, ten more tests, nothing removed);
+  FONE `546 passed, 14 deselected in 29–38 s` and `fone-rpc` `165 passed in 5.72 s`.
+  Measured optimizations, with unchanged assertions: the catalog
+  output-limit test builds one agent instead of 676 (33.5 s → 5.5 s), `tests/test_agent_tool_parsing.py`
+  no longer lets its scripted fake provider run dry into three auto-retry backoffs
+  (~141 s → 3.5 s), and the CLI subprocess tests share one `_cli_env()` helper that
+  disables retry backoff in the scratch settings (~62 s → ~14 s). Deliberately expensive
+  tests are now marked `slow`: the packaging wheel build, the two provider-deadline
+  regression tests, the steering provider-deadline test, and the sustained 80-tool TUI
+  workload. No test was deleted and no assertion was weakened.
+
 - **TUI favorite models (Issue #99, 2026-12-27).** Favorites are now a first-class
   model-picker and sidebar feature. `favoriteModels` is a new global
   `settings.json` list of sorted, de-duplicated `provider/model` identities (cap 24,

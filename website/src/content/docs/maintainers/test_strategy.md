@@ -3,21 +3,30 @@ title: Test strategy and change-aware selection
 ---
 
 ONE keeps the full test suite as the regression backstop, but it does not have
-to run after every small edit. This page documents the three validation levels,
-the change-aware selector, the CI layout, and the known constraints.
+to run after every small edit. This page documents the two validation stages, the
+change-aware selector, the marker tiers, the CI layout, and the measured durations.
 
-## Three validation levels
+## Two validation stages
 
-1. **Fast feedback after an edit** — `ruff check .` plus the tests directly
-   related to the changed files, selected with `scripts/test-changed.sh`.
-2. **Before finishing a task** — component and contract tests for the touched
-   area and its dependencies (providers, tools, agent loop, modes, sessions, MCP,
-   presets, compaction, runs). The selector picks these automatically.
-3. **Full verification** — `.venv/bin/python -m pytest -q`, `ruff check .`, and
-   `git diff --check`. Required before merge (CI baseline), nightly on the full
-   matrix, and before a release.
+1. **Stage 1 — while editing**, after an edit or a completed subtask: `ruff check .`
+   plus the tests related to the changed files — `scripts/test-changed.sh --base
+   origin/main`, one focused test, or one focused component suite. A documentation-only
+   change needs no Python test run. The selector prints the files it detected, the rules
+   it applied, the selected tests, and a `stage 1` line, so a fast run is never mistaken
+   for the gate below.
+2. **Stage 2 — once**, before a PR is opened or marked ready for review:
+   `.venv/bin/python -m pytest -q`, plus `scripts/test.sh fone` and
+   `scripts/test.sh fone-rpc` when the change touches `services/fone/**`,
+   `one/core/**` or `one/modes/rpc_mode.py`, then `ruff check .` and
+   `git diff --check`, and the packaging, Docker or docs checks the area requires.
+3. **CI stays authoritative** in both cases: the complete suite runs on the
+   Linux/Python 3.12 baseline for every PR, and the full OS/Python matrix runs nightly
+   and before a release. A stage-1 run never replaces that gate.
 
-Do not delete or weaken a test merely because it is slow. Optimize a test only
+`scripts/test.sh quick` is a `-m smoke` baseline only; it is not validation of a
+specific change, and it never replaces stage 2.
+
+Do not delete or weaken a test because it is slow. Optimize a test only
 when its contract stays intact.
 
 ## Change-aware selection
@@ -52,12 +61,14 @@ of a specific change.
 
 ### `scripts/test.sh` suites
 
-The suites (`quick`, `mcp`, `tui`, `providers`, `tools`, `auth`, `extensions`,
+The suites (`quick`, `slow`, `mcp`, `tui`, `providers`, `tools`, `auth`, `extensions`,
 `cli`, `rpc`, `core`, `sessions`, `presets`, `compaction`, `runs`, `doctor`,
 `fone`, `fone-rpc`, `failed`/`last`, `full`/`all`) are hand-maintained file
 lists. They are not a complete dependency graph; a test missing from a suite
 must be named explicitly or covered by the full run. `scripts/test.sh --help`
-lists the current set.
+lists the current set. The only exemption is a module whose whole file carries the
+`slow` marker: the `slow` tier and the full run cover it. A module in neither
+category is a coverage gap, and `tests/test_test_suites.py` fails when that happens.
 
 `fone` and `fone-rpc` are different from every other suite: they run the
 `services/fone` package in **its own virtualenv**
@@ -67,15 +78,36 @@ root suite never collects FONE tests and the FONE suite never imports `one`;
 the two packages are only connected through the RPC process boundary. Without a
 FONE venv these two suites exit with code 2 rather than silently passing.
 
-## Markers
+## Markers and tiers
 
-- `smoke` — fast local baseline (`scripts/test.sh quick`).
-- `slow` — intentionally long runtime; a candidate for explicit long-running
-  suites.
+Declared in `pyproject.toml`:
+
+- `smoke` — the fast, offline, subprocess-free baseline that `scripts/test.sh quick`
+  runs. A `smoke` module may not spawn a subprocess, open a socket, import an HTTP
+  client, or wait in real time; `tests/test_test_suites.py` enforces that by scanning
+  the marked modules.
+- `slow` — a test whose runtime is dominated by what the test is actually about: a
+  configured deadline it must wait out, a real `python -m build`, real subprocess
+  supervision, or a soak loop. `scripts/test.sh slow` runs that tier alone. Slow tests
+  are never deselected from the full suite or from the CI baseline: the tier exists for
+  targeted local work and honest duration reports, not to drop coverage.
 - `snapshot` — golden-file rendering regression tests.
 
-Markers describe the nature and cost of a test, not a way to silently drop
-coverage from CI.
+Assign a marker from a `--durations` report, never from a hunch, and never mark a test
+`slow` merely because it happens to sit in a broad suite.
+
+### Slow tier audit (2026-12-27)
+
+| Module | Marked | Why it is deliberately expensive |
+| --- | --- | --- |
+| `tests/test_packaging.py` | whole module (5 tests) | builds a real wheel with `python -m build` |
+| `tests/test_provider_timeout_regression.py` | `test_provider_timeout_emits_turn_end_and_resets_streaming`, `test_provider_timeout_setting_respected` | each waits out a configured ~10 s provider deadline |
+| `tests/test_agent_steering.py` | `test_terminal_provider_timeout_keeps_steering_queue` | the same deadline contract through the agent loop |
+| `tests/test_tui_sustained.py` | `test_sustained_80_tool_detached_workload_is_bounded` | deliberate 80-tool detached workload through the real TUI host |
+
+`snapshot` currently marks `tests/test_tui_snapshots.py` (6 tests). `smoke` marks
+`tests/test_settings.py` and `tests/test_sdk_smoke.py` (125 tests); widening that is a
+follow-up, not a licence to mark anything fast as smoke.
 
 ## CI layout (`.github/workflows/ci.yml`)
 
@@ -125,22 +157,51 @@ environment reports its 30 slowest tests. Review these to separate genuinely
 expensive tests from tests that wait unnecessarily, spawn subprocesses, or repeat
 fixture setup. Do not change a test only to lower a measured duration.
 
-### Observed local baseline
+### Measured baselines (2026-12-27, Linux / Python 3.12, one process)
 
-On Linux / Python 3.12 (2026-12-03) the complete suite was
-`3793 passed, 2 skipped in 779.83 s`. The 30 slowest entries were dominated by:
+- Before this change: ONE full suite `4622 passed, 2 skipped in 1033.69 s (17:13)`.
+- After this change and the optimization pass: ONE full suite
+  `4634 passed, 2 skipped in 716.72 s (11:56)` — 317 s (31 %) faster with ten more
+  tests, the same 4634-test collection minus the new ones, and no test removed.
+  Marker tiers in that run: `smoke` 125 tests, `snapshot` 6, `slow` 9 (the tier alone
+  takes 52.13 s via `scripts/test.sh slow`).
+- FONE full unit suite (`scripts/test.sh fone`): `546 passed, 14 deselected in 29–38 s`.
+  Its slowest test is 2.39 s (live RPC contract replay) and nothing else exceeds 0.8 s.
+  The FONE side is not the runtime problem; the root suite is.
+- Older baseline for comparison (2026-12-03): `3793 passed, 2 skipped in 779.83 s`.
 
-- real subprocess/CLI dispatch and TUI pilot tests (`test_tui_streaming`,
-  `test_auth_and_cli`, `test_intake`, `test_rpc_mode`, `test_skills`), which do
-  real work rather than idle;
-- deliberate timeout tests (`test_provider_timeout_regression`,
-  `test_agent_steering`) that must wait out a configured deadline;
-- multi-adapter persistence tests (`test_agent_tool_parsing`) replaying native
-  call/result pairs.
+### What the 2026-12-27 optimization pass changed
 
-These are candidates for careful fixture/subprocess reduction, not for deletion
-or weakened assertions. The two ~10 s timeout tests genuinely assert a timeout
-contract; they remain in the suite.
+| Before | After | Cause and what was changed |
+| --- | --- | --- |
+| 33.48 s `test_model_catalog.py::test_all_bundled_output_limits_reach_initial_status` | 4.48–6.99 s | 676 `AgentSession` constructions replaced by one session whose model is re-applied per catalog entry with `registry.catalog.apply(...)`, which is exactly what the constructor and `set_model` do. All 676 per-model assertions stay; a `checked > 100` guard fails the test if the loop stops covering the package. |
+| ~141 s in `tests/test_agent_tool_parsing.py` (four ~21.6 s and five ~10.8 s tests) | 3.46 s for the whole module | the scripted fake providers ran dry (`pop from empty list`), so every prompt sat through three auto-retry backoffs: 420 × `asyncio.sleep(0.025)` ≈ 10.5 s of pure waiting. Each scripted sequence now ends with a reply that carries no tool call. Payload, replay, and persistence assertions are unchanged. |
+| ~62 s of CLI subprocess tests across `test_auth_and_cli.py` and `test_intake.py` | ~14 s | 16 copies of the same three-line environment setup became one `_cli_env()` helper that disables retry backoff in the scratch settings. The asserted contract (dispatch reached, failure reported, exit code) is unchanged; retry behavior is asserted in `test_agent_retry_abort.py` and `test_tui_retry.py`. `test_cli_package_and_config_commands` 12.19 s → 7.90 s, `test_cli_run_accepts_flags` 13.50 s → 1.72 s. |
+
+One flaky host-state dependency surfaced during these runs and is worth knowing about:
+`tests/test_tools.py::test_execute_bash_default_timeout` asserts that no leftover
+`sleep 30` process exists by running a global `pgrep -f '[s]leep 30'`, so any unrelated
+host process whose command line contains `sleep 30` (for example a monitoring loop
+running `sleep 300`) makes the test fail. The test itself is correct and was not
+changed; runs that watch the suite with shell sleeps must avoid that pattern.
+
+### Still the slowest entries, in priority order
+
+`test_tui_streaming.py::test_tui_evidence_overlay_pilot_click_pages_unicode_and_invalidates_stale_requests`
+(27.78 s), `test_tui_sustained.py::test_sustained_80_tool_detached_workload_is_bounded`
+(15.77 s, now `slow`), `test_tui_retry.py::test_tui_thinking_batches_preserve_output_and_retry_boundary`
+(12.11 s), `test_rpc_mode.py::test_rpc_invoke_skill_success` (10.97 s),
+`test_skills.py::test_invoke_skill_valid_returns_trust_warning_and_metadata` (10.82 s),
+`test_spawn_subagent_errors.py::TestExceptionChild::test_error_is_sanitized_no_credentials`
+(10.79 s), the three provider-deadline tests (10.05 s each, now `slow`),
+`test_auth_and_cli.py::test_cli_package_and_config_commands` (7.90 s, twelve real CLI
+subprocesses) and `test_model_catalog.py::test_all_bundled_output_limits_reach_initial_status`
+(4.48 s). The three ~10.8 s skill/subagent entries look like the same accidental-wait
+pattern as the replay tests above and are the next measured candidates. They are not
+marked `slow`, because no deliberate deadline has been confirmed for them.
+
+None of these are deletion candidates: the two ~10 s provider-deadline tests genuinely
+assert a timeout contract and stay in the suite, now marked `slow`.
 
 ## xdist (experimental, not default)
 
