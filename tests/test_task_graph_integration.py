@@ -926,6 +926,7 @@ async def test_replan_executes_new_ready_work(tmp_path: Path) -> None:
     """T078/T079: a replan on a finished graph starts a new attempt and child session."""
     import json as _json
 
+    from one.core.task_graph_execution_manager import execution_manager
     from one.core.task_graph_service import load_task_graph
     from tests.test_subagents import _Provider
 
@@ -938,6 +939,11 @@ async def test_replan_executes_new_ready_work(tmp_path: Path) -> None:
         "execute": True, "tasks": [{"id": "a", "title": "A", "description": "a"}]})
     assert first["ok"] is True
     graph_id = first["graphId"]
+    # create(execute=true) schedules the run and returns immediately. Join the
+    # manager-owned run before asserting on its eventual completed state.
+    background = execution_manager(agent)._tasks.get(graph_id)
+    assert background is not None
+    await background
     before = load_task_graph(agent, graph_id)
     assert before is not None and before.task("a").status is TaskStatus.COMPLETED
     assert len(before.attempts_for("a")) == 1
