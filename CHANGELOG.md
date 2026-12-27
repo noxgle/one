@@ -38,8 +38,9 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `favoriteModelsTruncated`) and mutate them only through the audited
   `ui`/`set_model_favorite` operation, which replies with the normal snapshot and
   never reuses the model-change message. The sidebar `Keys` block was removed:
-  `Ctrl+F1` and the command-center **Keyboard shortcuts** entry render the same
-  list, and the freed vertical space belongs to the Favorites panel.
+  the command-center **Keyboard shortcuts** entry (`Ctrl+P`) renders the same
+  list the sidebar used to print, and the freed vertical space belongs to the
+  Favorites panel.
 
 - **Task DAG Issue #87 follow-up (2026-12-26).** The model-visible
   `task_graph_status` text now includes bounded `blockedByFailureTasks` and

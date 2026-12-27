@@ -7772,8 +7772,8 @@ if TEXTUAL_AVAILABLE:
                 mcp_block.append("\n".join(mcp_lines) + "\n")
 
             # Issue #99: the shortcut list left the sidebar.  The identical list is
-            # still rendered by Ctrl+F1 and the "Keyboard shortcuts" entry, and the
-            # Favorites panel below needs this vertical space.
+            # still rendered by the command center's "Keyboard shortcuts" entry, and
+            # the Favorites panel below needs this vertical space.
             sidebar = Text()
             sidebar.append_text(info_block)
             sidebar.append_text(plan_block)

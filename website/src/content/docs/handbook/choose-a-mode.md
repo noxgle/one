@@ -137,10 +137,11 @@ Use `/sidebar hide` or `/sidebar show` to hide or show the detailed sidebar;
 showing it selects the `wide` layout, while hiding it from `wide` returns to
 `compact`. The detailed sidebar is one framed column: the session Info and MCP
 sections on top and a clickable **Favorites** section (its own `Favorites`
-header) at the bottom. Shortcut keys
-are no longer printed in the sidebar; **Ctrl+F1** and the **Keyboard shortcuts**
-entry in the command center show the same list. The separate visual logo in the
-conversation window remains visible in every layout and is not transcript content.
+header) at the bottom. Shortcut keys are no longer printed in the sidebar; the
+**Keyboard shortcuts** entry in the command center (`Ctrl+P` → **Keyboard
+shortcuts**) shows the same list the sidebar used to print, while `Ctrl+F1`
+lists slash commands. The separate visual logo in the conversation window
+remains visible in every layout and is not transcript content.
 The top status panel explicitly shows `COOP: ON` or `COOP: OFF`.
 
 Current application shortcuts are:
