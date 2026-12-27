@@ -414,8 +414,30 @@ def test_interrupted_predecessor_has_distinct_block_state_and_root_cause() -> No
     # Explicit cleanup/after-completion dependencies retain their semantics.
     assert states["cleanup"]["derived"] == "ready"
     assert states["audit"]["derived"] == "ready"
-    assert graph_is_finished(graph, states=states) is True
-    assert graph_outcome(graph, states=states) == "blocked"
+    # Runnable cleanup/after-completion tasks keep the graph in progress.
+    assert graph_is_finished(graph, states=states) is False
+    assert graph_outcome(graph, states=states) == "in_progress"
+
+    # When no runnable cleanup branch remains, interrupted blocks are terminal.
+    terminal_graph = build_graph("interrupted-terminal-session", [
+        {"id": "merge", "title": "Merge", "description": "merge"},
+        {"id": "extra", "title": "Extra", "description": "extra"},
+        {"id": "tail", "title": "Tail", "description": "tail"},
+    ], dependencies=[
+        {"taskId": "extra", "dependsOn": "merge", "condition": "success"},
+        {"taskId": "tail", "dependsOn": "extra", "condition": "success"},
+    ])
+    terminal_graph.tasks = tuple(
+        TaskNode.from_dict({
+            **task.to_dict(),
+            "status": TaskStatus.INTERRUPTED.value,
+            "externalState": "unknown",
+        }) if task.task_id == "merge" else task
+        for task in terminal_graph.tasks
+    )
+    terminal_states = derived_states(terminal_graph)
+    assert graph_is_finished(terminal_graph, states=terminal_states) is True
+    assert graph_outcome(terminal_graph, states=terminal_states) == "blocked"
 
     metrics = graph_metrics(graph, states=states)
     assert metrics["blockedByInterrupted"] == 2
