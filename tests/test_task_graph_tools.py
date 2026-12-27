@@ -829,6 +829,153 @@ async def test_quickcheck_status_text_carries_capacity_and_diagnostics(tmp_path:
         assert key in doc["metrics"]
 
 
+def test_bounded_status_text_includes_block_details_and_sheds_them_before_metrics() -> None:
+    """Model-visible status keeps actionable block details unless the size cap forces shedding."""
+    import json
+
+    from one.core.agent_session import _bounded_graph_status_text
+
+    failure_row = {
+        "taskId": "report", "derived": "blocked_by_failure",
+        "reason": "dependency_failed:bench", "predecessorTaskId": "bench",
+        "rootCauseTaskId": "bench", "condition": "success",
+    }
+    condition_row = {
+        "taskId": "cleanup", "derived": "blocked_by_condition",
+        "reason": "condition_not_met:verify:success", "predecessorTaskId": "verify",
+        "rootCauseTaskId": "verify", "condition": "success",
+    }
+    compact = json.loads(_bounded_graph_status_text({
+        "graphId": "graph-1",
+        "metrics": {
+            "blockedByFailure": 1,
+            "blockedByCondition": 1,
+            "blockedByFailureTasks": [failure_row],
+            "blockedByConditionTasks": [condition_row],
+        },
+    }))
+    assert compact["metrics"]["blockedByFailureTasks"][0]["rootCauseTaskId"] == "bench"
+    assert compact["metrics"]["blockedByConditionTasks"][0]["predecessorTaskId"] == "verify"
+
+    long_rows = [{
+        "taskId": f"blocked-{index}-" + "t" * 60,
+        "derived": "blocked_by_failure",
+        "reason": "dependency_failed:" + "r" * 140,
+        "predecessorTaskId": "predecessor-" + "p" * 120,
+        "rootCauseTaskId": "root-" + "c" * 120,
+        "condition": "success",
+    } for index in range(8)]
+    oversized = json.loads(_bounded_graph_status_text({
+        "graphId": "graph-2",
+        "states": {"task": {"derived": "blocked_by_failure", "reason": "dependency_failed"}},
+        "dependencies": [{"taskId": "task", "dependsOn": "root", "condition": "success"}],
+        "metrics": {
+            "blockedByFailure": 8,
+            "blockedByCondition": 8,
+            "attemptCount": 16,
+            "blockedByFailureTasks": long_rows,
+            "blockedByConditionTasks": long_rows,
+        },
+    }, limit=1200))
+    assert oversized["textTruncated"] is True
+    assert oversized["blockedTaskDetailsOmittedForSize"] is True
+    assert oversized["metrics"]["blockedByFailure"] == 8
+    assert oversized["metrics"]["blockedByCondition"] == 8
+    assert "blockedByFailureTasks" not in oversized["metrics"]
+    assert "blockedByConditionTasks" not in oversized["metrics"]
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_status_text_exposes_block_predecessor_and_root_cause(tmp_path: Path) -> None:
+    """The actual task_graph_status tool text must carry block diagnostics to Main Agent."""
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "root", "title": "Root", "description": "root"},
+            {"id": "middle", "title": "Middle", "description": "middle", "dependsOn": ["root"]},
+            {"id": "leaf", "title": "Leaf", "description": "leaf", "dependsOn": ["middle"]},
+        ],
+    })
+    stored = load_task_graph(agent, created["graphId"])
+    assert stored is not None
+    stored.tasks = tuple(
+        TaskNode.from_dict({**task.to_dict(), "status": TaskStatus.FAILED.value})
+        if task.task_id == "root" else task
+        for task in stored.tasks
+    )
+    agent.session_manager.task_graph_store().save_graph(stored)
+
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"]})
+    document = _json.loads(status["content"][0]["text"])
+    failures = document["metrics"]["blockedByFailureTasks"]
+    middle = next(item for item in failures if item["taskId"] == "middle")
+    leaf = next(item for item in failures if item["taskId"] == "leaf")
+    assert middle["predecessorTaskId"] == "root"
+    assert middle["rootCauseTaskId"] == "root"
+    assert leaf["predecessorTaskId"] == "middle"
+    assert leaf["rootCauseTaskId"] == "root"
+
+
+@pytest.mark.asyncio
+async def test_quickcheck_replan_rejects_silent_persisted_dependency_condition_change(tmp_path: Path) -> None:
+    """Changing an existing edge condition is a visible refusal and persists no revision."""
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_replan", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "a", "title": "A", "description": "a"},
+            {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+        ],
+    })
+    graph_id = created["graphId"]
+    before = load_task_graph(agent, graph_id)
+    assert before is not None
+    revision = before.revision
+
+    repeated = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "dependencies": [{"taskId": "b", "dependsOn": "a", "condition": "success"}],
+    })
+    assert repeated["ok"] is True, repeated
+    after_repeated = load_task_graph(agent, graph_id)
+    assert after_repeated is not None
+    assert after_repeated.task("b") is not None
+    assert {(dep.task_id, dep.depends_on, dep.condition) for dep in after_repeated.dependencies} == {
+        ("b", "a", "success"),
+    }
+    revision = after_repeated.revision
+
+    refused = await agent._execute_tool_by_name("task_graph_replan", {
+        "graphId": graph_id, "execute": False,
+        "dependencies": [{"taskId": "b", "dependsOn": "a", "condition": "completed"}],
+    })
+    assert refused["ok"] is False
+    assert refused["errorType"] == "InvalidTaskGraphReplan"
+    assert "cannot change condition of existing dependency edge b -> a: success -> completed" in refused["error"]
+    after_refusal = load_task_graph(agent, graph_id)
+    assert after_refusal is not None
+    assert after_refusal.revision == revision
+    assert {(dep.task_id, dep.depends_on, dep.condition) for dep in after_refusal.dependencies} == {
+        ("b", "a", "success"),
+    }
+
+
 @pytest.mark.asyncio
 async def test_quickcheck_replan_update_tasks_depends_on_rewires_pending_task(tmp_path: Path) -> None:
     """Quickcheck gap: the tool schema advertises ``updateTasks.dependsOn``; a

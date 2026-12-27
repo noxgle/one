@@ -341,14 +341,19 @@ that actually failed/terminated at the end of a blocked chain) and
 list is kept for existing consumers (failed class only).
 
 The model-visible text of `task_graph_status` is a bounded JSON document that
-keeps the page metadata, a compact row per task (attempts collapse to a count
-plus a `lastAttempt` digest) and derived states; it fits the size cap by
-shedding detail in a fixed order (states → summaries → task tail with
-`tasksOmitted`/`firstOmittedTaskId`). `truncated`/`hasMore` always mean "more
-pages"; when the text itself had to be shortened the separate `textTruncated`
-marker is set. The `task_graph_replan` text content carries the same execution
-contract as its structured fields (`scheduled`, `dispatched`, `readyCount`,
-`finished`, `executionState`, `reason`).
+keeps page metadata, a compact row per task (attempts collapse to a count plus
+a `lastAttempt` digest), the key counters, and up to eight rows from each
+`blockedByFailureTasks` / `blockedByConditionTasks` diagnostics list. Those rows
+include the concrete predecessor and `rootCauseTaskId`, so the Main Agent does
+not need to reconstruct a blocked chain from the dependency page. If the size
+cap is reached, detail is shed in a fixed order (states → dependencies → blocked
+task diagnostics → metrics → capacity → task-row payload/tail); when the two
+blocked-task lists are shed, `blockedTaskDetailsOmittedForSize: true` is set
+while the counters are retained when possible. `truncated`/`hasMore` always
+mean "more pages"; when the text itself had to be shortened the separate
+`textTruncated` marker is set. The `task_graph_replan` text content carries the
+same execution contract as its structured fields (`scheduled`, `dispatched`,
+`readyCount`, `finished`, `executionState`, `reason`).
 
 An oversized `task_graph_create` / `task_graph_replan` reply is shortened **before**
 serialization, never by slicing the serialized text: a slice produced text that
@@ -418,7 +423,14 @@ that task's predecessors.
 
 One edge per `(taskId, dependsOn)` pair: a duplicate pair inside one
 `dependencies` request is rejected (`duplicate dependency edge: b -> a`) in
-create and replan alike; previously replan silently kept the last condition.
+create and replan alike. Re-declaring an already persisted pair with the same
+condition is idempotent; declaring that pair with a different condition is
+rejected with an explicit error and never rewrites the stored edge. To change a
+condition, first clear that task's predecessor set with
+`updateTasks: [{id, dependsOn: []}]`, then add the intended edge(s) with the
+desired condition in a separate `dependencies` replan. The second replan must
+include every predecessor the task should retain; both revisions remain subject
+to D-002 attempt-history protection.
 Unknown top-level arguments to `task_graph_create` / `task_graph_replan` are
 rejected with the allowed field list instead of being ignored (a no-op replan
 no longer bumps the revision). Removing a task that already has attempt history

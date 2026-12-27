@@ -365,6 +365,44 @@ def test_replan_update_tasks_can_rewire_pending_depends_on() -> None:
         apply_replan(graph, update_tasks=[{"id": "b", "status": "completed"}])
 
 
+
+def test_replan_dependencies_do_not_silently_change_persisted_edge_condition() -> None:
+    """A replan may repeat an existing edge, but cannot silently change its condition."""
+    from one.core.task_graph_executor import apply_replan
+
+    graph = build_graph("condition-guard", [
+        {"id": "a", "title": "A", "description": "a"},
+        {"id": "b", "title": "B", "description": "b", "dependsOn": ["a"]},
+    ])
+
+    # An identical declaration is idempotent and leaves the persisted condition intact.
+    repeated = apply_replan(graph, dependencies=[
+        {"taskId": "b", "dependsOn": "a", "condition": "success"},
+    ])
+    assert [(dep.task_id, dep.depends_on, dep.condition) for dep in repeated.dependencies] == [
+        ("b", "a", "success"),
+    ]
+
+    # A different condition must be an explicit, visible rejection.
+    with pytest.raises(
+        Exception,
+        match="cannot change condition of existing dependency edge b -> a: success -> completed",
+    ):
+        apply_replan(graph, dependencies=[
+            {"taskId": "b", "dependsOn": "a", "condition": "completed"},
+        ])
+
+    # A caller can create an explicit revision boundary by clearing the predecessor
+    # set first, then adding the edge with its new condition in a later replan.
+    cleared = apply_replan(graph, update_tasks=[{"id": "b", "dependsOn": []}])
+    changed = apply_replan(cleared, dependencies=[
+        {"taskId": "b", "dependsOn": "a", "condition": "completed"},
+    ])
+    assert [(dep.task_id, dep.depends_on, dep.condition) for dep in changed.dependencies] == [
+        ("b", "a", "completed"),
+    ]
+
+
 def test_replan_rejects_duplicate_update_tasks_entries_for_one_task() -> None:
     """``updateTasks`` carries one entry per task id: a repeated entry is a refusal,
     not a silent merge, exactly like `duplicate task_id` in addTasks and the
