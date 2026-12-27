@@ -333,14 +333,16 @@ truncation flag.
 
 `graph_is_finished()` is the single definition of "no further work can run
 without a replan", shared by `GraphScheduler.is_finished()`, `graph_metrics`,
-RPC and TUI. It treats both `blocked_by_failure` and `blocked_by_condition`
-(plus terminal statuses) as finished, so the metric and the scheduler can
-never disagree.
+RPC and TUI. It treats `blocked_by_failure`, `blocked_by_interrupted` and
+`blocked_by_condition` (plus terminal statuses) as finished, so the metric and
+the scheduler can never disagree.
 
 `finished` is not success. `graph_outcome()` derives an additive `outcome`
 alongside it from the same states: `success` (all tasks completed),
-`partial` (some completed, some failed/blocked), `failed` (nothing completed and
-a failure/block) or `blocked` (remaining work blocked by failure/condition).
+`partial` (some completed and at least one failed, interrupted or cancelled,
+with no remaining derived block), `failed` (nothing completed and no remaining
+derived block) or `blocked` (remaining work blocked by a failed, interrupted or
+condition-unreachable predecessor).
 A graph with blocks can be `finished: true` with `outcome: blocked` or
 `partial`, never `success`; a graph with non-terminal `pending` work is
 `finished: false`. A policy pause (`dispatchPaused` /
