@@ -947,3 +947,151 @@ def test_subagents_idle_timeout_guard_band_falls_back_to_default(raw, expected) 
 def test_subagents_max_duration_above_ceiling_falls_back_to_default() -> None:
     settings = SettingsManager.in_memory({"subagents": {"maxDurationSec": 1e18}})
     assert settings.get_subagents_max_duration_sec() == 0
+
+
+def test_favorite_models_default_is_empty_and_identity_helper_round_trips() -> None:
+    from one.core.settings_manager import model_identity, split_model_identity
+
+    settings = SettingsManager.in_memory()
+    assert settings.get_favorite_models() == []
+
+    assert model_identity("openai", "gpt-6.2-sol") == "openai/gpt-6.2-sol"
+    assert split_model_identity("openai/gpt-6.2-sol") == ("openai", "gpt-6.2-sol")
+    # Model IDs may contain ``/``: only the first separator splits the provider.
+    assert model_identity("ollama", "library/models:7b") == "ollama/library/models:7b"
+    assert split_model_identity("ollama/library/models:7b") == ("ollama", "library/models:7b")
+    assert split_model_identity(model_identity("ollama", "library/models:7b")) == ("ollama", "library/models:7b")
+
+    assert split_model_identity("no-separator") is None
+    assert split_model_identity("/only-id") is None
+    assert split_model_identity("provider/") is None
+    assert split_model_identity("  /  ") is None
+    assert split_model_identity(None) is None
+    assert split_model_identity(7) is None
+    assert model_identity("", "model") is None
+    assert model_identity("provider", "") is None
+    assert model_identity(None, "model") is None
+
+
+def test_favorite_models_getter_drops_malformed_stored_entries() -> None:
+    settings = SettingsManager.in_memory(
+        {"favoriteModels": ["openai/gpt-6.2-sol", "broken", "", "  /  ", None, 5, "openai/gpt-6.2-sol"]}
+    )
+    assert settings.get_favorite_models() == ["openai/gpt-6.2-sol"]
+
+    assert SettingsManager.in_memory({"favoriteModels": "not-a-list"}).get_favorite_models() == []
+    assert SettingsManager.in_memory({"favoriteModels": None}).get_favorite_models() == []
+
+
+def test_toggle_favorite_model_adds_then_removes_and_survives_a_new_manager(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    project_dir = tmp_path / "project"
+    agent_dir.mkdir()
+    project_dir.mkdir()
+
+    settings = SettingsManager(str(project_dir), str(agent_dir))
+    assert settings.get_favorite_models() == []
+
+    assert settings.toggle_favorite_model("openai", "gpt-6.2-sol") == ["openai/gpt-6.2-sol"]
+    # Stored globally only: the project layer stays untouched.
+    global_data = json.loads((agent_dir / "settings.json").read_text(encoding="utf-8"))
+    assert global_data["favoriteModels"] == ["openai/gpt-6.2-sol"]
+    assert not (project_dir / ".one").exists()
+
+    # Order is stored sorted and de-duplicated regardless of toggle order.
+    settings.toggle_favorite_model("anthropic", "claude-x")
+    settings.toggle_favorite_model("local", "a/b")
+    assert settings.get_favorite_models() == ["anthropic/claude-x", "local/a/b", "openai/gpt-6.2-sol"]
+
+    reloaded = SettingsManager(str(project_dir), str(agent_dir))
+    assert reloaded.get_favorite_models() == ["anthropic/claude-x", "local/a/b", "openai/gpt-6.2-sol"]
+
+    assert reloaded.toggle_favorite_model("openai", "gpt-6.2-sol") == ["anthropic/claude-x", "local/a/b"]
+    assert SettingsManager(str(project_dir), str(agent_dir)).get_favorite_models() == ["anthropic/claude-x", "local/a/b"]
+
+
+def test_favorite_model_toggle_writes_once_and_rejects_invalid_identity(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    settings = SettingsManager(str(tmp_path / "project"), str(agent_dir))
+
+    settings.toggle_favorite_model("openai", "gpt-6.2-sol")
+    written_once = (agent_dir / "settings.json").read_text(encoding="utf-8")
+    settings.toggle_favorite_model("openai", "gpt-6.2-sol")
+    written_twice = (agent_dir / "settings.json").read_text(encoding="utf-8")
+    assert json.loads(written_once)["favoriteModels"] == ["openai/gpt-6.2-sol"]
+    assert json.loads(written_twice)["favoriteModels"] == []
+
+    with pytest.raises(ValueError, match="Invalid favorite model identity"):
+        settings.toggle_favorite_model("", "model")
+    with pytest.raises(ValueError, match="Invalid favorite model identity"):
+        settings.toggle_favorite_model("provider", "   ")
+
+
+def test_favorite_model_limit_is_24_with_an_actionable_error() -> None:
+    from one.core.settings_manager import FAVORITE_MODEL_LIMIT
+
+    settings = SettingsManager.in_memory()
+    models = [f"provider/model-{index}" for index in range(FAVORITE_MODEL_LIMIT)]
+    assert FAVORITE_MODEL_LIMIT == 24
+    for identity in models[: FAVORITE_MODEL_LIMIT - 1]:
+        settings.toggle_favorite_model(*identity.split("/", 1))
+    settings.toggle_favorite_model("provider", "model-23")
+    assert len(settings.get_favorite_models()) == FAVORITE_MODEL_LIMIT
+
+    with pytest.raises(ValueError, match="Favorite model limit is 24; remove one first"):
+        settings.toggle_favorite_model("provider", "model-24")
+    assert len(settings.get_favorite_models()) == FAVORITE_MODEL_LIMIT
+
+    with pytest.raises(ValueError, match="Favorite model limit is 24; remove one first"):
+        settings.set_favorite_models(models + ["provider/model-24"])
+    assert settings.set_favorite_models(["z/z", "a/a", "a/a"]) == ["a/a", "z/z"]
+
+
+def test_favorite_models_survive_a_malformed_global_settings_file_without_writing(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    (agent_dir / "settings.json").write_text("{not json", encoding="utf-8")
+    settings = SettingsManager(str(tmp_path / "project"), str(agent_dir))
+
+    with pytest.raises(RuntimeError, match="global settings file is malformed"):
+        settings.toggle_favorite_model("openai", "gpt-6.2-sol")
+    with pytest.raises(RuntimeError, match="global settings file is malformed"):
+        settings.set_favorite_models(["openai/gpt-6.2-sol"])
+    assert (agent_dir / "settings.json").read_text(encoding="utf-8") == "{not json"
+
+
+def test_in_memory_and_read_only_favorite_toggles_do_not_write_files(tmp_path) -> None:
+    agent_dir = tmp_path / "agent"
+    agent_dir.mkdir()
+    (agent_dir / "settings.json").write_text(json.dumps({"theme": "hacker"}), encoding="utf-8")
+
+    read_only = SettingsManager.read_only(str(tmp_path / "project"), str(agent_dir))
+    assert read_only.toggle_favorite_model("openai", "gpt-6.2-sol") == ["openai/gpt-6.2-sol"]
+    assert read_only.get_favorite_models() == ["openai/gpt-6.2-sol"]
+    assert json.loads((agent_dir / "settings.json").read_text(encoding="utf-8")) == {"theme": "hacker"}
+
+    in_memory = SettingsManager.in_memory()
+    assert in_memory.toggle_favorite_model("openai", "gpt-6.2-sol") == ["openai/gpt-6.2-sol"]
+    assert in_memory.get_favorite_models() == ["openai/gpt-6.2-sol"]
+
+
+def test_favorite_models_are_not_read_from_the_project_layer_for_persistence(tmp_path) -> None:
+    """A repository cannot inject favorites into the user's persisted list."""
+    agent_dir = tmp_path / "agent"
+    project_dir = tmp_path / "project"
+    agent_dir.mkdir()
+    project_dir.mkdir()
+    (project_dir / ".one").mkdir()
+    (project_dir / ".one" / "settings.json").write_text(
+        json.dumps({"favoriteModels": ["project/model"]}), encoding="utf-8"
+    )
+
+    settings = SettingsManager(str(project_dir), str(agent_dir))
+    assert settings.get_favorite_models() == ["project/model"]
+    settings.toggle_favorite_model("openai", "gpt-6.2-sol")
+    global_data = json.loads((agent_dir / "settings.json").read_text(encoding="utf-8"))
+    assert global_data["favoriteModels"] == ["openai/gpt-6.2-sol", "project/model"]
+    assert json.loads((project_dir / ".one" / "settings.json").read_text(encoding="utf-8")) == {
+        "favoriteModels": ["project/model"]
+    }

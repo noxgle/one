@@ -442,6 +442,9 @@ async def test_tui_compact_to_wide_aligns_conversation_and_sidebar_frames(tmp_pa
         stream = app.query_one("#stream_container", VerticalScroll)
         conversation = app.query_one("#conversation", Vertical)
         sidebar = app.query_one("#sidebar", Static)
+        # Issue #99 moved the sidebar into a column that also holds the Favorites
+        # panel; the frame guard belongs to the framed column, not the text widget.
+        sidebar_column = app.query_one("#sidebar_column")
         input_widget = app.query_one("#input", TextArea)
         logo = app.query_one("#logo", Static)
 
@@ -456,10 +459,12 @@ async def test_tui_compact_to_wide_aligns_conversation_and_sidebar_frames(tmp_pa
         assert main.has_class("layout-wide")
         assert header.styles.display == "none"
         assert sidebar.styles.display != "none"
+        assert sidebar_column.styles.display != "none"
+        assert sidebar in sidebar_column.children
         assert conversation.styles.margin.top == 0
-        assert main.region.y == sidebar.region.y
-        assert main.region.height == sidebar.region.height
-        assert conversation.region.y == sidebar.region.y
+        assert main.region.y == sidebar_column.region.y
+        assert main.region.height == sidebar_column.region.height
+        assert conversation.region.y == sidebar_column.region.y
         assert input_widget.region.bottom == main.region.bottom
         assert "██████╗" in str(logo.content)
 
@@ -487,6 +492,8 @@ async def test_tui_narrow_compact_and_wide_frames_remain_aligned(tmp_path: Path)
         stream = app.query_one("#stream_container", VerticalScroll)
         conversation = app.query_one("#conversation", Vertical)
         sidebar = app.query_one("#sidebar", Static)
+        # Issue #99: the framed sidebar is now #sidebar_column (Info + Favorites).
+        sidebar_column = app.query_one("#sidebar_column")
         logo = app.query_one("#logo", Static)
 
         assert stream.region.y > header.region.bottom
@@ -495,14 +502,15 @@ async def test_tui_narrow_compact_and_wide_frames_remain_aligned(tmp_path: Path)
         await app._handle_command("/layout wide")
         await pilot.pause()
 
-        assert main.region.y == sidebar.region.y
-        assert main.region.height == sidebar.region.height
-        assert conversation.region.y == sidebar.region.y
+        assert main.region.y == sidebar_column.region.y
+        assert main.region.height == sidebar_column.region.height
+        assert conversation.region.y == sidebar_column.region.y
 
         await app._handle_command("/layout compact")
         await pilot.pause()
 
         assert sidebar.styles.display == "none"
+        assert sidebar_column.styles.display == "none"
         assert stream.region.y > header.region.bottom
 
 
@@ -601,7 +609,9 @@ async def test_tui_sidebar_renders_mcp_off_without_manager(tmp_path: Path) -> No
         s = str(sidebar.content)
         assert "MCP" in s
         assert "off" in s
-        assert s.index("MCP") < s.index("Keys")
+        # Issue #99 removed the sidebar Keys block; MCP is the last section now.
+        assert "Keys" not in s
+        assert s.rstrip().splitlines()[-1] == "off"
 
 
 @pytest.mark.asyncio
@@ -645,7 +655,9 @@ async def test_tui_sidebar_renders_mcp_clients_list(tmp_path: Path) -> None:
         assert "[ok] demo" in s
         assert "[!] web" in s
         assert "old" not in s.splitlines()
-        assert s.index("MCP") < s.index("Keys")
+        # Issue #99 removed the sidebar Keys block; the MCP rows end the sidebar text.
+        assert "Keys" not in s
+        assert s.rstrip().splitlines()[-1] == "[!] web"
 
 
 @pytest.mark.asyncio
@@ -1277,7 +1289,8 @@ async def test_tui_sidebar_info_markup_still_rendered(tmp_path: Path):
         # Section headers must be present.
         assert "Info" in sidebar.content
         assert "MCP" in sidebar.content
-        assert "Keys" in sidebar.content
+        # Issue #99: shortcut keys are no longer a sidebar section.
+        assert "Keys" not in sidebar.content
         assert "Plan" not in sidebar.content
 
 
