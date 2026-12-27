@@ -449,7 +449,7 @@ def test_interrupted_predecessor_has_distinct_block_state_and_root_cause() -> No
     assert rows["tail"]["predecessorTaskId"] == "extra"
     assert rows["tail"]["rootCauseTaskId"] == "merge"
 
-    events: list[dict[str, Any]] = []
+    events: list[dict[str, object]] = []
     event_executor = TaskGraphExecutor(
         object(), dispatcher=_GateDispatcher(), emit=events.append,  # type: ignore[arg-type]
     )
