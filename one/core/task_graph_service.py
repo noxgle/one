@@ -296,7 +296,7 @@ def execution_state(session: Any, graph: Any) -> dict[str, Any]:
     elif ready:
         state = "idle_with_ready_tasks"
     elif all(item["derived"] in ("completed", "failed", "cancelled", "interrupted",
-                                 "blocked_by_failure", "blocked_by_condition")
+                                 "blocked_by_failure", "blocked_by_interrupted", "blocked_by_condition")
              for item in states.values()):
         state = "finished"
     else:

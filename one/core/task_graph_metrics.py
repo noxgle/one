@@ -44,6 +44,7 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         if first_start is not None:
             ready_wait.append(max(0.0, first_start - created))
     blocked_by_failure = sum(1 for item in states.values() if item["derived"] == "blocked_by_failure")
+    blocked_by_interrupted = sum(1 for item in states.values() if item["derived"] == "blocked_by_interrupted")
     blocked_by_condition = sum(1 for item in states.values() if item["derived"] == "blocked_by_condition")
     retry_backoff_active = sum(
         1 for task in graph.tasks
@@ -81,6 +82,7 @@ def graph_metrics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | None 
         "attemptCount": len(graph.attempts),
         "retryCount": retries,
         "blockedByFailure": blocked_by_failure,
+        "blockedByInterrupted": blocked_by_interrupted,
         "blockedByCondition": blocked_by_condition,
         "retryBackoffActive": retry_backoff_active,
         "readyCount": ready_now,
@@ -148,9 +150,10 @@ def _blocked_entries(graph: TaskGraph, states: dict[str, dict[str, Any]],
                      derived: str) -> list[dict[str, Any]]:
     """One diagnostic row per task blocked for the given derived class (T095).
 
-    Rows keep the semantic difference: ``blocked_by_failure`` names the failed
-    predecessor chain, ``blocked_by_condition`` names the unsatisfied condition
-    and its predecessor. Neither is ever reported as a failed task.
+    Rows keep the semantic difference: ``blocked_by_failure`` names a failed or
+    cancelled predecessor, ``blocked_by_interrupted`` names an interrupted
+    predecessor, and ``blocked_by_condition`` names an unsatisfied condition.
+    A blocked dependent is never itself reported as failed.
     """
     incoming: dict[str, list[tuple[str, str]]] = {}
     for dep in graph.dependencies:
@@ -178,24 +181,32 @@ def _blocked_entries(graph: TaskGraph, states: dict[str, dict[str, Any]],
             deps = incoming.get(task.task_id, [])
             if derived == "blocked_by_failure":
                 failed = [dep for dep, _ in deps if states.get(dep, {}).get("derived") in (
-                    "failed", "interrupted", "cancelled", "blocked_by_failure")]
+                    "failed", "cancelled", "blocked_by_failure")]
                 predecessor = failed[0] if failed else (deps[0][0] if deps else None)
+            elif derived == "blocked_by_interrupted":
+                interrupted = [dep for dep, _ in deps if states.get(dep, {}).get("derived") in (
+                    "interrupted", "blocked_by_interrupted")]
+                predecessor = interrupted[0] if interrupted else (deps[0][0] if deps else None)
             elif derived == "blocked_by_condition":
                 predecessor = deps[0][0] if deps else None
         # Follow a blocked chain to the task that actually failed/terminated,
         # so `verify -> report -> bench(failed)` names bench, not only report.
         cause = predecessor
         seen: set[str] = set()
-        while cause is not None and cause not in seen and derived == "blocked_by_failure":
+        while cause is not None and cause not in seen and derived in (
+            "blocked_by_failure", "blocked_by_interrupted",
+        ):
             seen.add(cause)
             cause_state = states.get(cause, {})
-            if cause_state.get("derived") != "blocked_by_failure":
+            if cause_state.get("derived") not in ("blocked_by_failure", "blocked_by_interrupted"):
                 break
             nxt = None
             for dep, _ in incoming.get(cause, []):
                 dep_state = states.get(dep, {})
-                if dep_state.get("derived") in ("failed", "interrupted", "cancelled",
-                                                "blocked_by_failure"):
+                if dep_state.get("derived") in (
+                    "failed", "interrupted", "cancelled",
+                    "blocked_by_failure", "blocked_by_interrupted",
+                ):
                     nxt = dep
                     break
             if nxt is None:
@@ -216,6 +227,7 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
     """Small actionable diagnostics payload for TUI/tools/status."""
     states = states if states is not None else derived_states(graph)
     blocked_by_failure = _blocked_entries(graph, states, "blocked_by_failure")
+    blocked_by_interrupted = _blocked_entries(graph, states, "blocked_by_interrupted")
     blocked_by_condition = _blocked_entries(graph, states, "blocked_by_condition")
     blocked_with_failure = [
         {"taskId": item["taskId"], "reason": item["reason"]}
@@ -305,6 +317,7 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
         # integer counts; these keys are the matching detail lists.
         "blockedByFailureTasks": blocked_by_failure,
+        "blockedByInterruptedTasks": blocked_by_interrupted,
         "blockedByConditionTasks": blocked_by_condition,
         # Legacy list kept for existing consumers (failed-class only).
         "blocked": blocked_with_failure,
@@ -312,6 +325,11 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         "hint": (
             "Unknown external state is never auto-retried; reconcile explicitly with a new attempt."
             if unknown else None
+        ),
+        "blockedByInterruptedHint": (
+            "Tasks are pending because a predecessor was interrupted; inspect the root cause and use "
+            "task_graph_resume or task_graph_resolve on that predecessor before expecting downstream work."
+            if blocked_by_interrupted else None
         ),
         "sideEffectsHint": (
             "Attempts with side effects did not close successfully; inspect them before any manual retry."

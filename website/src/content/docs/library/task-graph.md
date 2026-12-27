@@ -16,8 +16,8 @@ subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
   (`MAX_TASKS`, `MAX_DEPENDENCIES`, per-task attempts/artifacts).
 - Persisted task statuses are `pending`, `running`, `completed`, `failed`,
   `cancelled`, `interrupted` and `waiting_for_parent_input`. `ready`, `blocked`,
-  `blocked_by_failure`, `blocked_by_condition` and `blocked_waiting_input` are
-  derived views, never stored.
+  `blocked_by_failure`, `blocked_by_interrupted`, `blocked_by_condition`
+  and `blocked_waiting_input` are derived views, never stored.
 - Dependency conditions are a closed set — `success` (predecessor completed),
   `completed` (any terminal predecessor) and `failed` (predecessor terminated
   without success). No free-form expressions are evaluated; `failed` enables
@@ -110,9 +110,14 @@ and concurrency limits, watchdogs and cleanup) through the same shared
 construction as `spawn_subagent`. `TaskGraphExecutor` reacts to each completed
 attempt immediately, so a fast branch does not wait for an unrelated slow one.
 
-Failure blocks only dependent tasks (`blocked_by_failure`); independent
-branches continue. A `failed`-condition dependency whose predecessor succeeded
-is `blocked_by_condition` (never runnable, but not a failed task). Retry is
+Failure/cancellation blocks only dependent success-edges
+(`blocked_by_failure`); interruption is reported separately as
+`blocked_by_interrupted`, with the direct predecessor and root cause exposed
+in `blockedByInterruptedTasks`. Independent branches continue. A dependency
+with condition `completed` or `failed` may still become ready after an
+interrupted predecessor because interruption is terminal and satisfies those
+conditions. A `failed`-condition dependency whose predecessor succeeded is
+`blocked_by_condition` (never runnable, but not a failed task). Retry is
 explicit and limited by `maxAttempts`: each retry gets a new `attempt_id` and
 preserves the previous trace. A task may set `retryBackoffSec` (0–3600); a
 failed attempt eligible for retry records `retryNotBefore` and is not
@@ -151,8 +156,11 @@ recorded as an interrupted admission refusal, the task stays `pending`, the
 executor pauses briefly and tries again — it is never mistaken for a task
 failure. `task_graph_status` and every task row/summary expose consistent
 `attemptsUsed`, `attemptsRemaining`, `maxAttempts` and `retryDisposition`;
-`graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
-`attemptBudgetExhaustedTasks`.
+`graph_metrics` adds `retryDispositionCounts`, `refusedAttempts`,
+`attemptBudgetExhaustedTasks` and the `blockedByInterrupted` count; diagnostics
+expose bounded `blockedByInterruptedTasks` rows with predecessor and root
+cause so the Main Agent can decide whether to resume or resolve the interrupted
+ancestor.
 
 A failed provider/child result with any captured `externalEffects` is
 classified as `external_state=unknown`, even when the provider error class

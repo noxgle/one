@@ -8,6 +8,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG #90 — distinguish tasks blocked by interrupted predecessors.**
+  Derived state now reports \`blocked_by_interrupted\` separately from
+  \`blocked_by_failure\`, propagates the interrupted root cause through
+  success-dependent chains, and includes a \`blockedByInterrupted\` count plus
+  bounded \`blockedByInterruptedTasks\` diagnostics in model-visible status.
+  \`completed\` and \`failed\` dependency conditions retain their terminal-state
+  semantics, so cleanup/after-completion branches can still run.
+
 - **Task DAG #89 — non-blocking graph creation.** \`task_graph_create(execute=true)\`
   now hands the persisted DAG to the per-session \`TaskGraphExecutionManager\`
   and returns its graph id and scheduling state instead of awaiting every
