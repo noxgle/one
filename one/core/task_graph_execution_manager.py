@@ -355,8 +355,8 @@ class TaskGraphExecutionManager:
         runtime._last_run_context = None  # noqa: SLF001
         runtime._task_graph_executor = None  # noqa: SLF001
         runtime._task_graph_execution_manager = self  # noqa: SLF001
-        from one.core.task_dispatcher import session_admission
         from one.core.provider_rate_limit import provider_rate_limiter
+        from one.core.task_dispatcher import session_admission
 
         runtime._task_graph_admission = session_admission(self.session)  # noqa: SLF001
         runtime._provider_rate_limiter = provider_rate_limiter(self.session)  # noqa: SLF001
