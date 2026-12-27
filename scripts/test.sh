@@ -91,7 +91,8 @@ case "$suite" in
             tests/test_tui_rendering.py tests/test_tui_responsiveness.py \
             tests/test_tui_retry.py tests/test_tui_run_tree.py \
             tests/test_tui_runtime_boundary.py tests/test_tui_session_browser.py \
-            tests/test_tui_session_browser_runtime.py tests/test_tui_snapshots.py \
+            tests/test_tui_session_browser_runtime.py tests/test_tui_sidebar_favorites.py \
+            tests/test_tui_snapshots.py \
             tests/test_tui_spinner_footer.py tests/test_tui_streaming.py \
             tests/test_tui_sustained.py tests/test_tui_transcript.py \
             tests/test_tui_transcript_journal.py tests/test_tui_long_session.py \

@@ -57,6 +57,7 @@ accept additional keys beyond this inventory.
   "generation": { "maxOutputTokens": 16384 },
   "defaultTemperature": 0.5,
   "enabledModels": [],
+  "favoriteModels": [],
   "compaction": {
     "enabled": true,
     "thresholdPercent": 80,
@@ -141,6 +142,13 @@ accept additional keys beyond this inventory.
   `ollama`, `llama.cpp`, `strata`, `gemini`, `chatgpt`, `openrouter`, `xai`, `deepseek`,
   `mistral`, `groq`, `ollama-cloud`).
 * `defaultModel` (string|null) — default model.
+* `favoriteModels` (array of `"provider/model"` strings) — models marked favorite
+  in the TUI model picker and sidebar Favorites panel. Stored in the **global**
+  settings layer only, always sorted and de-duplicated, capped at 24 entries
+  (`Favorite model limit is 24; remove one first`). It never affects
+  `defaultProvider`/`defaultModel`, and malformed stored entries are dropped when
+  read. A model ID may itself contain `/`: the provider is the part before the
+  first separator.
 * `defaultThinkingLevel` — `off|on|minimal|low|medium|high|xhigh` (default `medium`).
 * `defaultTemperature` — float, range `0.0..1.2`, rounded to tenths (absent =
   `0.5`). Presets: `coder` 0.2, `balanced` 0.5, `creative` 0.8, `experimental`
