@@ -556,6 +556,47 @@ def test_dry_run_cli_reports_selection_without_running(monkeypatch, capsys) -> N
     assert "command: python -m pytest -q tests/test_tools.py" in out
 
 
+def test_dry_run_labels_a_mapped_selection_as_stage_1_and_not_the_gate(monkeypatch, capsys) -> None:
+    """A fast selector run must never look like the pre-PR gate (issue #101)."""
+    from scripts import test_changed
+
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/tools/bash.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    monkeypatch.setattr(test_changed, "select_tests", lambda files: test_changed.Selection(
+        full=False, tests=("tests/test_tools.py",), rules=("tools (one/tools/bash.py)",)
+    ))
+    assert test_changed.main(["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "stage 1 (while editing" in out
+    assert "Stage 2" in out
+
+
+def test_dry_run_reports_the_reason_a_full_suite_is_selected(monkeypatch, capsys) -> None:
+    from scripts import test_changed
+
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/config.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    monkeypatch.setattr(test_changed, "select_tests", lambda files: test_changed.Selection(
+        full=True,
+        tests=(),
+        rules=("full-suite trigger: packaging and configuration",),
+        fallback_reason="one/config.py changes can affect any behavior",
+    ))
+    assert test_changed.main(["--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "fallback: FULL SUITE (one/config.py changes can affect any behavior)" in out
+    assert "stage 1 (while editing" in out
+    assert "Stage 2" in out
+
+
 def _env_entries(node: object, path: str) -> list[tuple[str, str, str]]:
     """Collect (file-path, variable, value) for every `env:` mapping in a workflow tree."""
     found: list[tuple[str, str, str]] = []
