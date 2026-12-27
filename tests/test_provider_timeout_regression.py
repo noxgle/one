@@ -318,6 +318,7 @@ async def test_retry_after_stream_idle_gets_a_fresh_window(tmp_path: Path) -> No
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow  # waits out a configured provider deadline on purpose
 async def test_provider_timeout_emits_turn_end_and_resets_streaming(
     tmp_path: Path,
 ) -> None:
@@ -450,6 +451,7 @@ async def test_fail_closed_resets_state_on_unexpected_error(
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow  # waits out a configured provider deadline on purpose
 async def test_provider_timeout_setting_respected(tmp_path: Path) -> None:
     """Provider timeout setting should be respected by the outer deadline."""
     agent = _mk_agent(

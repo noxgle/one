@@ -20,8 +20,11 @@ usage() {
 Usage: scripts/test.sh <suite> [pytest arguments...]
 
 Suites:
-  quick       Fast smoke baseline (-m smoke): settings and SDK smoke tests
+  quick       Smoke baseline only (-m smoke): settings and SDK smoke tests. It is
+              not validation of a change and never replaces the full pre-PR run
   smoke       Alias for quick
+  slow        Only the deliberately expensive tests (-m slow): a tier for targeted
+              local work. Slow tests still run in the full suite and in CI.
   mcp         MCP client, shutdown, collision, and integration tests
   tui         Textual TUI tests, including golden snapshots
   providers   Provider adapter, payload, timeout, and telemetry tests
@@ -53,9 +56,14 @@ services/fone/scripts/docker_integration.sh.
 These lists are maintained by hand and are not a complete dependency graph.
 A test missing from a suite must be named explicitly, or run the full suite.
 
+Every test module belongs to a suite list above, except a module that carries the
+`slow` marker, which the `slow` tier and the full run cover. A module in neither
+category is a gap: tests/test_test_suites.py fails when that happens.
+
 Examples:
   scripts/test.sh mcp -x
   scripts/test.sh tui -k paste
+  scripts/test.sh slow
   scripts/test.sh full
   scripts/test-changed.sh --base origin/main
 EOF
@@ -74,6 +82,9 @@ case "$suite" in
     quick|smoke)
         set -- -m smoke "$@"
         ;;
+    slow)
+        set -- -m slow "$@"
+        ;;
     mcp)
         set -- tests/test_mcp.py tests/test_mcp_shutdown.py tests/test_mcp_builtin_collision.py \
             tests/test_preset_mcp_diagnostics.py tests/test_preset_mcp_servers.py \
@@ -86,7 +97,8 @@ case "$suite" in
             tests/test_cooperation_activation.py \
             tests/test_tui_image_input.py tests/test_tui_input.py \
             tests/test_tui_local_provider_setup.py tests/test_tui_mcp_browser.py \
-            tests/test_tui_model_picker.py tests/test_tui_navigation.py \
+            tests/test_tui_model_picker.py tests/test_tui_models_screen.py \
+            tests/test_tui_navigation.py \
             tests/test_tui_picker_themes.py tests/test_tui_preset_shortcut.py \
             tests/test_tui_rendering.py tests/test_tui_responsiveness.py \
             tests/test_tui_retry.py tests/test_tui_run_tree.py \
@@ -106,12 +118,13 @@ case "$suite" in
             tests/test_provider_cache_telemetry.py tests/test_temperature.py \
             tests/test_sampling.py \
             tests/test_thinking_levels.py tests/test_model_catalog.py \
+            tests/test_models_manager.py tests/test_model_registry_suppression.py \
             tests/test_pricing_registry.py "$@"
         ;;
     tools)
         set -- tests/test_tools.py tests/test_apply_patch.py tests/test_plan_tool.py tests/test_ask_user.py \
             tests/test_approval.py tests/test_cooperation_activation.py tests/test_budget.py tests/test_tool_output_pruning.py \
-            tests/test_progress_summary.py \
+            tests/test_progress_summary.py tests/test_progress_summary_bench.py \
             tests/test_read_image_tool.py tests/test_unlimited_steps.py \
             tests/test_capability_error_policy.py tests/test_manual_command_policy.py \
             tests/test_tool_text_protocols.py tests/test_agent_tool_calls.py \
@@ -141,7 +154,7 @@ case "$suite" in
             tests/test_doctor_cli.py tests/test_interactive_mode.py \
             tests/test_python_source_attribution.py tests/test_landing_deploy.py \
             tests/test_generate_model_catalog.py tests/test_local_provider_setup.py \
-            tests/test_test_changed.py tests/test_sdk_smoke.py "$@"
+            tests/test_test_changed.py tests/test_test_suites.py tests/test_sdk_smoke.py "$@"
         ;;
     rpc)
         set -- tests/test_rpc_mode.py tests/test_rpc_snapshots.py tests/test_task_graph_rpc.py "$@"
@@ -197,7 +210,7 @@ case "$suite" in
             tests/test_task_graph_integration.py tests/test_task_graph_baseline.py \
             tests/test_task_dispatcher.py tests/test_task_graph_metrics.py \
             tests/test_task_graph_gate.py tests/test_task_graph_resolve.py \
-            tests/test_task_graph_outcome.py \
+            tests/test_task_graph_outcome.py tests/test_task_graph_review_fixes.py \
             tests/test_subagent_policy.py tests/test_parent_input.py "$@"
         ;;
     doctor)

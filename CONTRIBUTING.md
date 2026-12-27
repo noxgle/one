@@ -91,10 +91,10 @@ them: they may contain credentials, auth tokens, and session data.
 `pytest` is the primary gate (`testpaths = ["tests"]`, no conftest). `ruff` is the lint gate. CI runs both, plus
 packaging, Docker, and documentation checks on every PR.
 
-### Focused feedback while editing
+### Stage 1: focused feedback while editing
 
-The default local selector maps your edited files to the related tests and falls
-back to the full suite when a change cannot be mapped safely:
+Run this after an edit or a completed subtask. It is the default local validation and
+it is deliberately not the full suite:
 
 ```bash
 scripts/test-changed.sh --base origin/main
@@ -106,12 +106,16 @@ scripts/test.sh --help            # list every suite
 
 `scripts/test.sh` suites are hand-maintained lists, not a complete dependency
 graph: if a test is not in the relevant suite, name it explicitly or run the full
-suite. See `website/src/content/docs/maintainers/test_strategy.md` for the
+suite. Every test module belongs to a suite list, except a module marked `slow`,
+which the `slow` tier and the full run cover; `tests/test_test_suites.py` fails when
+a module belongs to neither, so a new test cannot drift out of the tiers. See
+`website/src/content/docs/maintainers/test_strategy.md` for the
 selector rules and CI layout.
 
 | Suite | Covers |
 | --- | --- |
 | `quick` | Fast `-m smoke` baseline: settings and SDK. Not a substitute for validating a change or the full suite. |
+| `slow` | Only the `slow`-marked tests: deliberate deadlines, real builds, soak runs. A tier for targeted local work; slow tests still run in the full suite and in CI. |
 | `mcp` | MCP client and shutdown tests |
 | `tui` | Textual TUI tests, including golden snapshots |
 | `providers` | Provider adapter and payload tests |
@@ -132,15 +136,22 @@ selector rules and CI layout.
 `scripts/test.sh` uses `.venv/bin/python` when available and otherwise falls back to `python`. Extra arguments are
 passed straight to pytest.
 
-### The full gate before committing or opening a PR
+### Stage 2: the full gate before opening a PR
+
+Run this once, before you open a PR or mark it ready for review — not after every
+edit, and not after every completed subtask:
 
 ```bash
 .venv/bin/python -m pytest -q
+scripts/test.sh fone
+scripts/test.sh fone-rpc   # when the change touches services/fone/**, one/core/** or one/modes/rpc_mode.py
 .venv/bin/ruff check .
 git diff --check
 ```
 
 Focused suites are encouraged during local edits; they do not replace the full command before commit or merge.
+CI runs the complete suite on the Linux/Python 3.12 baseline as the required pre-merge
+gate, so a stage-1 run is never a substitute for it.
 
 ### One test, or only the failures
 
@@ -156,8 +167,11 @@ Focused suites are encouraged during local edits; they do not replace the full c
   `agent.providers = {"openai": _Provider(...)}`, and stub MCP managers/clients.
 - Prefer in-memory state: `SettingsManager.in_memory()`, `AuthStorage.in_memory()`, `SessionManager.in_memory()`.
 - CLI subprocess tests need `PYTHONPATH` pointing at the repository and a scratch `ONE_CODING_AGENT_DIR`.
-- Markers: `smoke` for fast local baseline, `snapshot` for golden-rendering tests, `slow` only for deliberately
-  long-running tests — never just because a test sits in a broad suite.
+- Markers (`pyproject.toml`): `smoke` for the fast, offline, subprocess-free baseline (`scripts/test.sh
+  quick`), `snapshot` for golden-rendering tests, and `slow` only for a test whose runtime is dominated by an
+  intentional deadline, real subprocess supervision, a real build, or a soak loop — assign it from `--durations`
+  evidence, never just because a test sits in a broad suite. `scripts/test.sh slow` runs that tier alone; slow
+  tests are never deselected from the full suite or CI. `tests/test_test_suites.py` enforces these rules.
 - Event tests assert exact sequences and payloads (`tests/test_event_snapshots.py`, `tests/test_agent_*.py`). New
   events must be additive unless the contract is intentionally changed.
 - Runtime-boundary changes need `tests/test_tui_runtime_boundary.py` and `tests/test_agent_runtime_facade.py`.

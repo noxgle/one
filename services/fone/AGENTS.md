@@ -266,11 +266,37 @@ docker compose logs -f fone
 
 ## Testing
 
+Dwa poziomy, zgodnie z `AGENTS.md` w korzeniu repo: szybkie testy powiązane ze
+zmianą podczas pracy oraz jeden pełny wymagany gate przed otwarciem PR albo
+oznaczeniem go jako gotowy. Pełny suite jednostkowy FONE to ~40 s i należy do
+stage 2; nie uruchamiaj go po każdej drobnej edycji ani po każdym podzadaniu.
+Marker `integration` (realny backend modelu) pozostaje opcjonalny i nigdy nie jest
+bramą.
+
+### Stage 1 — podczas pracy
+
+```bash
+# Zmieniany moduł albo jedno zachowanie (bez sieci i providera):
+./.venv/bin/python -m pytest -q tests/test_worker_control.py
+./.venv/bin/python -m pytest -q -k "abort or steer"
+./.venv/bin/python -m pytest -q --lf
+./.venv/bin/python -m compileall -q fone tests
+```
+
+Zmiana po stronie ONE lub na granicy ONE–FONE: z korzenia repo
+`scripts/test-changed.sh --base origin/main` (wypisuje wykryte zmiany, zastosowane
+reguły, wybrane testy i powód fallbacku do pełnego suite) oraz
+`scripts/test.sh fone-rpc` (kontrakt RPC i pin wersji).
+
+### Stage 2 — przed otwarciem PR, oznaczeniem go jako gotowy albo releasem
+
 ```bash
 ./.venv/bin/python -m compileall -q fone tests
 ./.venv/bin/python -m pytest -q
+./.venv/bin/ruff check .
 
-# Kontrakt RPC i brama wersji (bez sieci i providera):
+# Kontrakt RPC i brama wersji (bez sieci i providera, uruchamiany też z korzenia
+# jako `scripts/test.sh fone-rpc`):
 ./.venv/bin/python -m pytest -q tests/test_rpc_contract.py tests/test_rpc_contract_commands.py \
   tests/test_one_version.py
 
@@ -290,7 +316,7 @@ bash scripts/docker_smoke.sh
 ```
 
 Konfiguracja pytest FONE (`[tool.pytest.ini_options]` w `pyproject.toml`) domyślnie
-deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzenia. Suite musi być zielony przed każdą zmianą zachowania. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Provider wybiera `FONE_TEST_PROVIDER` (`llama.cpp`/`strata`); klucze przekazuj przez `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`, a timeout wolnego modelu przez `FONE_TEST_PROMPT_TIMEOUT`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
+deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzenia. Pełny suite jednostkowy musi być zielony w stage 2 (przed otwarciem PR lub oznaczeniem go jako gotowy) i jest bramą CI w `fone.yml` (`fone-unit`, `fone-rpc-contract`, `fone-image`); podczas pracy wystarcza test zmienianego modułu, a przy zmianie granicy ONE–FONE również suite kontraktu RPC. Testy integracyjne uruchamiaj przez `scripts/docker_integration.sh`: skrypt buduje `Dockerfile.test`, generuje tymczasowy `one-home` i nie dotyka hostowego `~/.config/one`. Provider wybiera `FONE_TEST_PROVIDER` (`llama.cpp`/`strata`); klucze przekazuj przez `LLAMA_CPP_API_KEY`/`STRATA_API_KEY`, a timeout wolnego modelu przez `FONE_TEST_PROMPT_TIMEOUT`. Smoke Dockera montuje `tests/fake_one.py` i `scripts/smoke_one` jako `/smoke/one` — nie wymaga poświadczeń providera i kończy się `SMOKE OK`.
 
 ---
 
@@ -335,4 +361,7 @@ deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzen
   `one-agent==<pin>` z PyPI w `Dockerfile` — ONE jest procesem na `$PATH`.
 - Nie skaluj horyzontalnie: SQLite + wolumen = jedna replika.
 - Zachowaj kolejność warstw HTTP (rate limit → auth → hardening → request context) i nie loguj nagłówków `Authorization`.
-- Przed zmianą zachowania uruchom pełny suite; testy integracyjne tylko z realnym `one`.
+- Stage 1 (podczas pracy): test zmienianego modułu lub focused selekcja `-k`; stage 2
+  (przed otwarciem PR lub oznaczeniem go jako gotowy): pełny suite jednostkowy,
+  `./.venv/bin/ruff check .` i `scripts/test.sh fone-rpc` z korzenia. Testy
+  integracyjne tylko z realnym `one` i zawsze opcjonalne.
