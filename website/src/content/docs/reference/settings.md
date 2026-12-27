@@ -25,6 +25,7 @@ See [configuration and security](../guides/configuration-security.md).
   },
   "defaultTemperature": 0.5,
   "enabledModels": [],
+  "favoriteModels": [],
   "compaction": {
     "enabled": true,
     "thresholdPercent": 80,

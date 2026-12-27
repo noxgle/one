@@ -8,6 +8,39 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **TUI favorite models (Issue #99, 2026-12-27).** Favorites are now a first-class
+  model-picker and sidebar feature. `favoriteModels` is a new global
+  `settings.json` list of sorted, de-duplicated `provider/model` identities (cap 24,
+  actionable error when exceeded, malformed stored values are dropped rather than
+  raised) and it is independent of `defaultModel`: marking, unmarking, or clicking a
+  favorite never writes the startup model. The picker keeps its old contract —
+  Enter is session-only, `Ctrl+S` also saves the default, Esc/Ctrl+K close, errors
+  leave it open — and gains a `Favorite` toggle (Space when focused, `Ctrl+F`
+  anywhere in the picker), a `Favorites only` toggle, `★` row markers, and a
+  searchable `provider/model` list. Both toggles are drawn like the picker's own
+  buttons — same round border, same height, no `▐X▌` checkbox glyph — and sit in the
+  same row as the controls next to them (`Favorite` between the Session/Default and
+  Cancel buttons, `Favorites only` after the search field and provider filter); their
+  on/off state shows in the border and label color instead of a glyph, so neither one
+  renders as an unlabeled box or a stray `X`. Marking a favorite is a settings change, not a
+  model change, so `Ctrl+F` keeps working while a response is streaming; only the
+  sidebar row's model switch is refused while streaming, with an actionable
+  message. A favorite whose provider currently serves nothing keeps a row marked
+  `★ ⚠` so it can be unmarked, and selecting it explains that it is unavailable
+  instead of changing the session. The detailed sidebar is now one framed column
+  with a clickable `Favorites` section inside the existing width — its own
+  section header like `Info`/`MCP`, not a bare separator line — with plain
+  `provider/model` rows (no repeated `★`; the header names the section) carrying
+  `●` on the current model, unavailable favorites dimmed and
+  non-clickable, an empty state that says `none — mark one with Ctrl+K`,
+  no focus/Tab-order change, and no nested border. Detached TUI sessions read the
+  favorites only from the runtime sidebar DTO (`favoriteModels`,
+  `favoriteModelsTruncated`) and mutate them only through the audited
+  `ui`/`set_model_favorite` operation, which replies with the normal snapshot and
+  never reuses the model-change message. The sidebar `Keys` block was removed:
+  `Ctrl+F1` and the command-center **Keyboard shortcuts** entry render the same
+  list, and the freed vertical space belongs to the Favorites panel.
+
 - **Task DAG Issue #87 follow-up (2026-12-26).** The model-visible
   `task_graph_status` text now includes bounded `blockedByFailureTasks` and
   `blockedByConditionTasks` rows, including `predecessorTaskId` and

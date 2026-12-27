@@ -135,9 +135,13 @@ At runtime, the information layouts are mutually exclusive:
 
 Use `/sidebar hide` or `/sidebar show` to hide or show the detailed sidebar;
 showing it selects the `wide` layout, while hiding it from `wide` returns to
-`compact`. The separate visual logo in the conversation window remains visible
-in every layout and is not transcript content. The top status panel explicitly
-shows `COOP: ON` or `COOP: OFF`.
+`compact`. The detailed sidebar is one framed column: the session Info and MCP
+sections on top and a clickable **Favorites** section (its own `Favorites`
+header) at the bottom. Shortcut keys
+are no longer printed in the sidebar; **Ctrl+F1** and the **Keyboard shortcuts**
+entry in the command center show the same list. The separate visual logo in the
+conversation window remains visible in every layout and is not transcript content.
+The top status panel explicitly shows `COOP: ON` or `COOP: OFF`.
 
 Current application shortcuts are:
 
@@ -145,6 +149,7 @@ Current application shortcuts are:
 | --- | --- |
 | `Ctrl+P` | Command center: search actions and open submenus |
 | `Ctrl+K` | Searchable provider/model picker; Enter applies for this session and `Ctrl+S` also saves the default |
+| `Ctrl+F` (inside the model picker) | Mark or unmark the highlighted model as a favorite |
 | `Shift+Tab` | Next preset (main input, idle only; wraps to the first preset) |
 | `Ctrl+C` | Abort turn |
 | `Ctrl+L` | Clear stream |
@@ -202,22 +207,51 @@ Set the theme via the slash command in the main input:
 
 #### Model picker (Ctrl+K)
 
-**Ctrl+K** opens a searchable list of available models with a provider filter.
-Search tokens match the provider and model ID (and a display name when supplied).
-The current model is marked `●`; the selected model's full ID, context limit,
-reasoning capability, and image-input capability appear below the list.
-`unknown` means metadata is unavailable, not that the model has zero capacity.
+**Ctrl+K** opens a searchable list of available models with a provider filter and
+a **Favorites only** filter. Both favorite controls are drawn like the picker's
+buttons (same round border, same height, no checkbox glyph); the on/off state
+shows in the control's border and label color. Search tokens match the provider
+and model ID (and a display name when supplied). The current model is marked
+`●`, favorite models are marked `★`, and the selected model's full ID, context
+limit, reasoning capability,
+and image-input capability appear below the list. `unknown` means metadata is
+unavailable, not that the model has zero capacity.
 
 - Up/Down, PageUp/PageDown, and the mouse navigate the list.
 - **Session (Enter)** changes the model for the current session only.
 - **Default (Ctrl+S)** also saves the selection as the startup default.
+- **Favorite** (the control, `Space` when it is focused, or `Ctrl+F`) marks or
+  unmarks the highlighted model and keeps the picker open.
+- **Favorites only** limits the list to the marked models. It sits in the filter
+  row after the search field and the provider filter; **Favorite** sits in the
+  action row between **Default (Ctrl+S)** and **Cancel (Esc)**.
 - **Cancel (Esc)** or Ctrl+K closes the picker without changing the model or draft.
+
+Favorites are stored as `favoriteModels` in the global `settings.json` layer, as
+sorted `provider/model` identities, capped at 24 entries. They are independent of
+`defaultModel`: marking or unmarking never changes the startup model.
+
+A favorite whose provider currently has no usable model keeps its row, marked
+`★ ⚠`, so it can be unmarked again. Selecting such a row explains that the model
+is not available instead of changing the session.
 
 Model changes are blocked during generation. A selection failure leaves the
 picker open with feedback. The meaning of Ctrl+S here is local to this window;
 in the main conversation it toggles subagents. The picker no longer configures
 providers: choosing an unconfigured `local` (or `strata`) placeholder opens the
 **Models** screen with that provider preselected.
+
+#### Sidebar Favorites
+
+With the detailed sidebar visible (`/layout wide` or `/sidebar show`), the bottom
+of the sidebar is a **Favorites** section with its own header: the stored
+favorites appear as plain `provider/model` rows — no repeated `★`, because the
+header already names the section — with the current model marked `●`
+and favorites without usable provider auth dimmed. Clicking a row switches the
+model for the current session only; it never writes `defaultModel`. The rows are
+read from the runtime's sidebar snapshot, so the TUI never writes settings
+directly in detached mode, and an empty section shows `none — mark one with
+Ctrl+K`.
 
 #### Models manager (Ctrl+P → Models)
 
