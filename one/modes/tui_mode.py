@@ -38,6 +38,7 @@ from one.core.oauth import OAuthError
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
 from one.core.session_manager import SessionInfo, SessionManager, normalize_session_name
+from one.core.settings_manager import model_identity, split_model_identity
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.types import ModelInfo
 from one.diagnostics.tui_responsiveness import StreamingDiagnostics
@@ -516,7 +517,7 @@ try:
     from textual.message import Message
     from textual.screen import ModalScreen
     from textual.style import Style as TextualStyle
-    from textual.widgets import Button, Input, OptionList, RadioButton, RadioSet, Select, Static, TextArea
+    from textual.widgets import Button, Checkbox, Input, OptionList, RadioButton, RadioSet, Select, Static, TextArea
     from textual.widgets.option_list import Option
     from textual.widgets.text_area import Edit
 
@@ -2467,6 +2468,23 @@ if TEXTUAL_AVAILABLE:
             tint: transparent;
         }
         #model-picker-cancel { margin: 0; }
+        _ModelPicker Checkbox {
+            height: 3; min-height: 3; padding: 0 1; border: round $border;
+            background: $panel; color: $foreground; text-opacity: 100%;
+        }
+        #model-picker-favorites-only { margin: 0 0 0 1; }
+        #model-picker-favorite { margin: 0 1 0 0; }
+        _ModelPicker Checkbox:hover, _ModelPicker Checkbox:focus {
+            background: $primary 15%; color: $foreground; border: round $primary;
+            background-tint: transparent; tint: transparent;
+        }
+        _ModelPicker Checkbox.-on {
+            border: round $primary; color: $primary; text-style: bold;
+        }
+        _ModelPicker Checkbox.-on:hover, _ModelPicker Checkbox.-on:focus {
+            background: $primary 25%; color: $foreground;
+        }
+        _ModelPicker Checkbox:disabled { color: $text-muted; text-style: dim; }
         _ModelPicker.compact #model_picker { width: 100%; height: 100%; padding: 0 1; }
         _ModelPicker.compact #model-picker-filters { margin: 0; }
         """
@@ -2476,6 +2494,12 @@ if TEXTUAL_AVAILABLE:
             self._models, self._current = models, current
             self._filtered: list[Any] = []
             self._applying = False
+            # Re-read on every render: the picker caches model pages, never the
+            # favorite flags, so a toggle or a session switch cannot go stale.
+            self._favorites: set[tuple[str, str]] = set()
+            # Identities present in the catalog for the current render; a favorite
+            # outside it is rendered ⚠ instead of disappearing from the picker.
+            self._catalog: set[tuple[str, str]] = set()
 
         def compose(self) -> ComposeResult:
             providers = sorted({str(self._value(model, "provider", "")) for model in self._models})
@@ -2484,12 +2508,14 @@ if TEXTUAL_AVAILABLE:
                 with Horizontal(id="model-picker-filters"):
                     yield _ModelPickerSearch(placeholder="Search models…", id="model-picker-search")
                     yield Select([("All providers", "")] + [(provider, provider) for provider in providers], value="", allow_blank=False, id="model-picker-provider")
+                    yield _PickerToggle("Favorites only", id="model-picker-favorites-only")
                 yield OptionList(id="model-picker-list", markup=False)
                 yield Static("", id="model-picker-error", markup=False)
                 yield Static("", id="model-picker-details", markup=False)
                 with Horizontal(id="model-picker-actions"):
                     yield Button("Session (Enter)", id="model-picker-session", variant="primary")
                     yield Button("Default (Ctrl+S)", id="model-picker-default")
+                    yield _PickerToggle("Favorite", id="model-picker-favorite")
                     yield Button("Cancel (Esc)", id="model-picker-cancel")
 
         def on_mount(self) -> None:
@@ -2500,25 +2526,109 @@ if TEXTUAL_AVAILABLE:
 
         def _initialize(self) -> None:
             self.query_one("#model_picker").border_title = "Choose model"
-            self.query_one("#model_picker").border_subtitle = "↑ ↓ navigate · PgUp/PgDn scroll · Esc close"
+            self.query_one("#model_picker").border_subtitle = "↑ ↓ navigate · PgUp/PgDn scroll · Ctrl+F favorite · Esc close"
             self._render_results(select_current=True)
             self.query_one("#model-picker-search", Input).focus()
 
         def _value(self, model: Any, name: str, default: Any = None) -> Any:
             return model.get(name, default) if isinstance(model, dict) else getattr(model, name, default)
 
-        def _render_results(self, select_current: bool = False) -> None:
+        def _identity(self, model: Any) -> tuple[str, str]:
+            """The same ``(provider, id)`` pair the settings layer stores for favorites."""
+            return (str(self._value(model, "provider", "")), str(self._value(model, "id", "")))
+
+        def _stored_favorites(self) -> set[tuple[str, str]]:
+            read = getattr(self.app, "_favorite_model_ids", None)
+            if not callable(read):  # pragma: no cover - defensive for foreign app subclasses
+                return set()
+            try:
+                return set(read())
+            except Exception:
+                return set()
+
+        def _placeholder(self, model: Any) -> bool:
+            return self._identity(model) in _MODEL_PICKER_PLACEHOLDER_MODELS and self._value(model, "metadata_source") != "models.json"
+
+        def _catalog_identities(self) -> set[tuple[str, str]]:
+            """Identities the runtime can actually pick right now."""
+            return {self._identity(model) for model in self._models}
+
+        def _is_unavailable(self, model: Any) -> bool:
+            """A favorite whose provider currently serves no matching model.
+
+            The catalog is the registry's available models, so an authenticated
+            favorite that lost its provider access is absent from it.  Keeping such
+            a favorite visible (below) is what lets the user unmark it again.
+            """
+            return self._identity(model) not in self._catalog
+
+        def _unavailable_favorite_rows(self) -> list[SimpleNamespace]:
+            """Synthetic ``⚠`` rows for stored favorites missing from the catalog.
+
+            A favorite is user intent, not catalog data: hiding it because its
+            provider has no usable auth would strand the only way to unmark it.
+            Plain attribute objects keep provider/id readable for both the picker
+            rendering and the app-side favorite mutation.
+            """
+            return [
+                SimpleNamespace(
+                    provider=provider,
+                    id=model_id,
+                    name=None,
+                    reasoning=None,
+                    context_window=None,
+                    input_image=None,
+                    metadata_source="favorite",
+                )
+                for provider, model_id in sorted(self._favorites - self._catalog)
+            ]
+
+        def _option_label(self, model: Any) -> str:
+            identity = self._identity(model)
+            markers = (
+                ("● " if self._current == identity else "  ")
+                + ("★ " if identity in self._favorites else "  ")
+                + ("⚠ " if self._is_unavailable(model) else "")
+            )
+            return f"{markers}{identity[0]}/{identity[1]}"
+
+        def _searchable_text(self, model: Any) -> str:
+            return " ".join(str(self._value(model, key, "")) for key in ("provider", "id", "name")).casefold()
+
+        def _render_results(self, select_current: bool = False, keep: tuple[str, str] | None = None) -> None:
             query = self.query_one("#model-picker-search", Input).value.casefold().split()
             provider = self.query_one("#model-picker-provider", Select).value
-            self._filtered = [model for model in self._models if (not provider or self._value(model, "provider") == provider) and all(token in " ".join(str(self._value(model, key, "")) for key in ("provider", "id", "name")).casefold() for token in query)]
-            options = [Option(f"{'● ' if self._current == (str(self._value(model, 'provider')), str(self._value(model, 'id'))) else '  '}{self._value(model, 'provider')}/{self._value(model, 'id')}") for model in self._filtered]
+            favorites_only = self.query_one("#model-picker-favorites-only", Checkbox).value
+            self._favorites = self._stored_favorites()
+            self._catalog = self._catalog_identities()
+            # Catalog rows first, then the ⚠ rows for favorites the catalog cannot
+            # show, so an unauthenticated favorite keeps a row it can be unmarked from.
+            candidates: list[Any] = [*self._models, *self._unavailable_favorite_rows()]
+            self._filtered = [
+                model
+                for model in candidates
+                if (not provider or self._value(model, "provider") == provider)
+                and all(token in self._searchable_text(model) for token in query)
+                and (not favorites_only or self._identity(model) in self._favorites)
+            ]
+            options = [Option(self._option_label(model)) for model in self._filtered]
             listing = self.query_one("#model-picker-list", OptionList)
+            previous = listing.highlighted
             listing.set_options(options)
             current = "/".join(self._current) if self._current else "none"
             self.query_one("#model-picker-title", Static).update(
-                f"Current: {current}  ·  {len(self._filtered)} / {len(self._models)} models"
+                f"Current: {current}  ·  {len(self._filtered)} / {len(candidates)} models"
+                f"  ·  Favorites: {len(self._favorites)}"
             )
-            selected = next((index for index, model in enumerate(self._filtered) if self._current == (str(self._value(model, "provider")), str(self._value(model, "id")))), 0) if select_current else min(listing.highlighted or 0, max(0, len(self._filtered) - 1))
+            if select_current:
+                selected = next((index for index, model in enumerate(self._filtered) if self._current == self._identity(model)), 0)
+            elif keep is not None:
+                # A favorite toggle must not move the cursor away from the row
+                # the user just acted on.
+                kept = next((index for index, model in enumerate(self._filtered) if self._identity(model) == keep), None)
+                selected = kept if kept is not None else min(previous or 0, max(0, len(self._filtered) - 1))
+            else:
+                selected = min(previous or 0, max(0, len(self._filtered) - 1))
             if self._filtered:
                 listing.highlighted = selected
                 listing.scroll_to_highlight()
@@ -2527,10 +2637,13 @@ if TEXTUAL_AVAILABLE:
         def _render_details(self) -> None:
             listing = self.query_one("#model-picker-list", OptionList)
             index = listing.highlighted
+            checkbox = self.query_one("#model-picker-favorite", Checkbox)
             if index is None or not self._filtered:
                 self.query_one("#model-picker-details", Static).update("No matching models. Search provider, id, or display name.")
+                self._sync_favorite_checkbox(checkbox, False, enabled=False)
                 return
             model = self._filtered[index]
+            self._sync_favorite_checkbox(checkbox, self._identity(model) in self._favorites, enabled=not self._placeholder(model))
             context = self._value(model, "context_window", self._value(model, "contextWindow"))
             model_id = f"{self._value(model, 'provider')}/{self._value(model, 'id')}"
             reasoning = self._value(model, "reasoning")
@@ -2539,7 +2652,66 @@ if TEXTUAL_AVAILABLE:
                 f"{model_id}\nContext: {context if isinstance(context, int) else 'unknown (no registry limit)'}"
                 f" · Reasoning: {'yes' if reasoning is True else 'no' if reasoning is False else 'unknown'}"
                 f" · Vision: {'yes' if vision is True else 'no' if vision is False else 'unknown'}"
+                + (" · ⚠ favorite: no authenticated provider entry right now" if self._is_unavailable(model) else "")
             )
+
+        def _sync_favorite_checkbox(self, checkbox: Checkbox, checked: bool, enabled: bool) -> None:
+            """Show the stored favorite state for the highlighted row.
+
+            A placeholder row is never checkable: its id is a server description
+            rather than a served model, so it must not gain a stored favorite.
+            """
+            checkbox.disabled = not enabled
+            if checkbox.value != checked:
+                checkbox.value = checked
+
+        def _highlighted_model(self) -> Any | None:
+            listing = self.query_one("#model-picker-list", OptionList)
+            index = listing.highlighted
+            if index is None or not self._filtered or index >= len(self._filtered):
+                return None
+            return self._filtered[index]
+
+        def _toggle_favorite(self, checked: bool | None = None) -> None:
+            """Mark or unmark the highlighted row; the picker stays open either way."""
+            model = self._highlighted_model()
+            if model is None:
+                self.query_one("#model-picker-error", Static).update("No model is highlighted, so nothing was favorited.")
+                return
+            identity = self._identity(model)
+            if self._placeholder(model):
+                self.query_one("#model-picker-error", Static).update(
+                    f"Favorite not saved: {identity[0]}/{identity[1]} describes a local server. Configure it in Models first."
+                )
+                self._render_details()
+                return
+            desired = (identity not in self._favorites) if checked is None else checked
+            self.app._toggle_picker_favorite(self, model, desired)
+
+        def favorite_update(self, error: str | None) -> None:
+            """Called back by the app after a favorite mutation settles."""
+            if not self.is_mounted or self.app.screen is not self:
+                return
+            self.query_one("#model-picker-error", Static).update(error or "")
+            self._refilter()
+
+        def on_checkbox_changed(self, event: Checkbox.Changed) -> None:
+            if event.checkbox.id == "model-picker-favorites-only":
+                self._refilter()
+                return
+            if event.checkbox.id == "model-picker-favorite":
+                # Only a value that disagrees with the stored state is a user action.
+                # ``_render_details()`` re-syncs this checkbox while painting, and a
+                # queued Changed message must not mutate the row it no longer describes.
+                model = self._highlighted_model()
+                if model is None or (self._identity(model) in self._favorites) == event.value:
+                    return
+                self._toggle_favorite(checked=event.value)
+
+        def _refilter(self) -> None:
+            """Re-render while keeping the cursor on the row the user acted on."""
+            model = self._highlighted_model()
+            self._render_results(keep=self._identity(model) if model is not None else None)
 
         def on_input_changed(self, event: Input.Changed) -> None:
             if event.input.id == "model-picker-search":
@@ -2557,6 +2729,11 @@ if TEXTUAL_AVAILABLE:
 
         async def _on_key(self, event: events.Key) -> None:
             focused = self.focused
+            if event.key == "ctrl+f":
+                self._toggle_favorite()
+                event.stop()
+                event.prevent_default()
+                return
             if event.key == "ctrl+s":
                 self._choose(True)
                 event.stop()
@@ -2579,9 +2756,15 @@ if TEXTUAL_AVAILABLE:
             listing = self.query_one("#model-picker-list", OptionList)
             if not self._applying and listing.highlighted is not None and self._filtered:
                 model = self._filtered[listing.highlighted]
-                if ((str(self._value(model, "provider")), str(self._value(model, "id"))) in _MODEL_PICKER_PLACEHOLDER_MODELS
-                        and self._value(model, "metadata_source") != "models.json"):
+                if self._placeholder(model):
                     self._open_models(str(self._value(model, "provider")))
+                    return
+                if self._is_unavailable(model):
+                    provider, model_id = self._identity(model)
+                    self.query_one("#model-picker-error", Static).update(
+                        f"{provider}/{model_id} is not available right now: no authenticated provider entry. "
+                        "Ctrl+F unmarks it, or configure the provider in Models."
+                    )
                     return
                 self._applying = True
                 self.query_one("#model-picker-error", Static).update("")
@@ -2876,6 +3059,27 @@ if TEXTUAL_AVAILABLE:
         async def action_submit(self) -> None:
             return
 
+    class _PickerToggle(Checkbox):
+        """A picker filter/state toggle drawn like the picker's buttons.
+
+        ``ToggleButton`` paints its state as a ``▐X▌`` glyph run rather than a child
+        widget, so no CSS rule can hide it.  Blank button characters drop the glyph
+        while ``value``, ``disabled``, Space/Enter toggling and ``Changed`` keep
+        working; the state is shown by the border and label color instead.
+        """
+
+        BUTTON_LEFT = ""
+        BUTTON_INNER = ""
+        BUTTON_RIGHT = ""
+
+    class _SidebarFavorites(OptionList, can_focus=False):
+        """The sidebar Favorites panel (issue #99).
+
+        Clicking a row selects it (``OptionList._on_click`` highlights and selects,
+        and ignores ``disabled`` rows).  Focus is deliberately off so the Tab order
+        and every existing keyboard flow stay exactly as they were.
+        """
+
     class _OneTextualApp(App[None]):
         CSS = """
         Screen {
@@ -2950,14 +3154,40 @@ if TEXTUAL_AVAILABLE:
             max-height: 40%;
         }
 
-        #sidebar {
+        #sidebar_column {
             width: 42;
             height: 1fr;
             border: round #2f466e;
             background: #101a30;
             padding: 0 1;
+        }
+
+        #sidebar {
+            width: 100%;
+            height: 1fr;
             overflow-y: auto;
         }
+
+        #sidebar_favorites_title {
+            height: 1;
+            margin: 1 0 0 0;
+            padding: 0;
+        }
+        #sidebar-favorites {
+            height: auto;
+            max-height: 14;
+            margin: 0;
+            padding: 0;
+            border: none;
+            background: transparent;
+            scrollbar-size: 1 1;
+        }
+        #sidebar-favorites > .option-list--option { padding: 0; }
+        #sidebar-favorites > .option-list--option-highlighted {
+            background: #2f466e 50%; color: #e7f0ff; text-style: bold;
+        }
+        #sidebar-favorites > .option-list--option-hover { background: #24375a; }
+        #sidebar-favorites > .option-list--option-disabled { color: #6f83a3; }
 
         #ext_panel {
             display: none;
@@ -3417,7 +3647,10 @@ if TEXTUAL_AVAILABLE:
                             yield Button("Approve (Alt+A)", id="approval-approve", variant="success")
                             yield Button("Reject (Alt+R)", id="approval-reject", variant="error")
                     yield _CommandTextArea(placeholder="Type a command or /help", id="input", soft_wrap=True)
-                yield Static(id="sidebar")
+                with Vertical(id="sidebar_column"):
+                    yield Static(id="sidebar")
+                    yield Static("", id="sidebar_favorites_title")
+                    yield _SidebarFavorites(id="sidebar-favorites", markup=False)
             with Vertical(id="agents_overlay"):
                 yield Static("", id="agents_help")
                 with VerticalScroll(id="agents_timeline"):
@@ -7075,10 +7308,27 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 pass
             try:
+                sidebar_column = self.query_one("#sidebar_column")
+                sidebar_column.styles.background = theme.sidebar_bg
+                sidebar_column.styles.border = ("round", theme.panel_border)
+            except Exception:
+                pass
+            try:
                 sidebar_widget = self.query_one("#sidebar", Static)
                 sidebar_widget.styles.background = theme.sidebar_bg
-                sidebar_widget.styles.border = ("round", theme.panel_border)
                 sidebar_widget.styles.color = theme.screen_fg
+            except Exception:
+                pass
+            try:
+                favorites_title = self.query_one("#sidebar_favorites_title", Static)
+                favorites_title.styles.background = theme.sidebar_bg
+                favorites_title.styles.color = theme.screen_fg
+            except Exception:
+                pass
+            try:
+                favorites_widget = self.query_one("#sidebar-favorites", OptionList)
+                favorites_widget.styles.background = "transparent"
+                favorites_widget.styles.color = theme.screen_fg
             except Exception:
                 pass
             try:
@@ -7345,8 +7595,17 @@ if TEXTUAL_AVAILABLE:
                 main_widget.set_class(self._layout_mode == "wide", "layout-wide")
             except Exception:
                 pass
+            sidebar_display = "block" if self._layout_mode == "wide" else "none"
             try:
-                self.query_one("#sidebar", Static).styles.display = "block" if self._layout_mode == "wide" else "none"
+                self.query_one("#sidebar_column").styles.display = sidebar_display
+            except Exception:
+                pass
+            try:
+                self.query_one("#sidebar", Static).styles.display = sidebar_display
+            except Exception:
+                pass
+            try:
+                self.query_one("#sidebar-favorites", OptionList).styles.display = sidebar_display
             except Exception:
                 pass
             try:
@@ -7512,24 +7771,140 @@ if TEXTUAL_AVAILABLE:
             else:
                 mcp_block.append("\n".join(mcp_lines) + "\n")
 
-            keys_block = Text()
-            keys_block.append_text(Text.from_markup(f"[b {self._theme.info}]Keys[/]"))
-            keys_block.append("\n")
-            keys_block.append(format_tui_shortcuts() + "\n")
-
+            # Issue #99: the shortcut list left the sidebar.  The identical list is
+            # still rendered by Ctrl+F1 and the "Keyboard shortcuts" entry, and the
+            # Favorites panel below needs this vertical space.
             sidebar = Text()
             sidebar.append_text(info_block)
             sidebar.append_text(plan_block)
             sidebar.append("\n")
             sidebar.append_text(mcp_block)
-            sidebar.append("\n")
-            sidebar.append_text(keys_block)
 
             try:
                 self.query_one("#sidebar", Static).update(sidebar)
             except Exception:
                 pass
+            self._refresh_sidebar_favorites()
             self._apply_information_layout()
+
+        def _sidebar_favorite_rows(self) -> list[dict[str, Any]]:
+            """Normalized sidebar favorites: ``{provider, id, available}`` in stored order.
+
+            The detached path reads the host's sidebar DTO; the direct session path
+            joins the stored identities against the registry here.  Neither path
+            caches the result, so a favorite added in another window or a provider
+            that lost its auth shows up on the next sidebar paint.
+            """
+            rows: list[dict[str, Any]] = []
+            if isinstance(self.session, TuiSessionView):
+                for row in self.session.sidebar.get("favoriteModels") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    identity = model_identity(row.get("provider"), row.get("id"))
+                    pair = split_model_identity(identity) if identity is not None else None
+                    if pair is None:
+                        continue
+                    rows.append({"provider": pair[0], "id": pair[1], "available": bool(row.get("available", False))})
+                return rows
+            registry = getattr(self.session, "model_registry", None)
+            try:
+                available = list(registry.get_available()) if registry is not None else []
+            except Exception:
+                available = []
+            available_ids = {
+                model_identity(getattr(item, "provider", None), getattr(item, "id", None)) for item in available
+            }
+            for provider, model_id in sorted(self._favorite_model_ids()):
+                rows.append(
+                    {
+                        "provider": provider,
+                        "id": model_id,
+                        "available": model_identity(provider, model_id) in available_ids,
+                    }
+                )
+            return rows
+
+        def _refresh_sidebar_favorites(self) -> None:
+            """Rebuild the sidebar Favorites panel: a ``Favorites`` header plus one row per favorite."""
+            try:
+                listing = self.query_one("#sidebar-favorites", OptionList)
+            except Exception:
+                return
+            try:
+                title = self.query_one("#sidebar_favorites_title", Static)
+            except Exception:
+                title = None
+            current = self.session.model
+            current_pair = (current.provider, current.id) if current is not None else None
+            rows = self._sidebar_favorite_rows()
+            if title is not None:
+                title.update(Text.from_markup(f"[b {self._theme.info}]Favorites[/]"))
+            if not rows:
+                listing.set_options(
+                    [Option("none — mark one with Ctrl+K", id="fav:", disabled=True)]
+                )
+                return
+            options: list[Option] = []
+            for row in rows:
+                provider, model_id = str(row["provider"]), str(row["id"])
+                marker = "● " if (provider, model_id) == current_pair else "  "
+                # No ``★`` here: the section header already says Favorites, so the star
+                # would only repeat it.  The picker list keeps ``★`` because there the
+                # rows are mixed with non-favorites.
+                label = f"{marker}{sanitize_display_text(provider)}/{sanitize_display_text(model_id)}"
+                # The option id carries the raw identity so the click handler never
+                # has to reverse the display sanitizing.
+                options.append(Option(label, id=f"fav:{provider}|{model_id}", disabled=not row["available"]))
+            listing.set_options(options)
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            """Switch the current session's model from a sidebar Favorites row.
+
+            Other option lists (the picker, command center, browsers) bubble the same
+            message type to the app; the widget id and the ``fav:`` option id keep
+            this handler to the favorites panel only.
+            """
+            option_id = event.option_id or ""
+            if event.option_list.id != "sidebar-favorites" or not option_id.startswith("fav:"):
+                return
+            provider, separator, model_id = option_id[len("fav:"):].partition("|")
+            if not separator or not provider or not model_id:
+                return
+            asyncio.create_task(self._select_favorite_model(provider, model_id))
+
+        async def _select_favorite_model(self, provider: str, model_id: str) -> None:
+            """Apply a favorites click for this session only (never ``defaultModel``)."""
+            if self.session.is_streaming:
+                self._write(
+                    "Model changes are unavailable while a response is streaming. Abort or wait, then try again.",
+                    "warn",
+                )
+                return
+            model: Any = None
+            if isinstance(self.session, TuiSessionView):
+                try:
+                    catalog = await self.session.models()
+                except Exception:
+                    catalog = []
+                model = next(
+                    (item for item in catalog if getattr(item, "provider", None) == provider and getattr(item, "id", None) == model_id),
+                    None,
+                )
+            else:
+                try:
+                    model = self.session.model_registry.resolve(provider, model_id, allow_dynamic=True)
+                except Exception:
+                    model = None
+            if model is None:
+                self._write(
+                    f"Favorite {sanitize_display_text(provider)}/{sanitize_display_text(model_id)} is no longer available. Choose a model with Ctrl+K.",
+                    "warn",
+                )
+                self._refresh_sidebar_favorites()
+                return
+            error = await self._apply_selected_model(model, save_default=False)
+            if error:
+                self._write(error, "warn")
 
         def _cached_git_branch(self, cwd: str) -> str | None:
             """Return a fresh cached branch and request a non-blocking refresh.
@@ -10810,6 +11185,17 @@ if TEXTUAL_AVAILABLE:
             asyncio.create_task(self._set_picker_model(picker, model, save_default))
 
         async def _set_picker_model(self, picker: _ModelPicker, model: Any, save_default: bool) -> None:
+            error = await self._apply_selected_model(model, save_default=save_default)
+            picker.finish_apply(error)
+
+        async def _apply_selected_model(self, model: Any, save_default: bool = False) -> str | None:
+            """Apply one chosen model for the picker and the sidebar Favorites panel.
+
+            Returns an actionable error string, or ``None`` after the model changed
+            and the transcript/sidebar were updated.  A favorites click always uses
+            ``save_default=False``: it changes the current session only and never
+            writes ``defaultModel``.
+            """
             error: str | None = None
             try:
                 if self.session.is_streaming:
@@ -10824,12 +11210,87 @@ if TEXTUAL_AVAILABLE:
             except Exception:
                 error = "Unable to change model: the runtime rejected the selection. Verify provider access and try again."
             if error:
-                picker.finish_apply(error)
-                return
+                return error
             saved = " and saved as default" if save_default else " for this session only"
             self._write(f"Model set to {rich_escape(model.provider)}/{rich_escape(model.id)}{saved}.", "info")
             self._refresh_sidebar()
-            picker.finish_apply(None)
+            return None
+
+        def _favorite_model_ids(self) -> set[tuple[str, str]]:
+            """Read the stored favorites from the live source for this paint.
+
+            Model *pages* are cached per epoch in ``TuiSessionView``; favorites are
+            never cached here, so a toggle, a session switch, or a new TUI process
+            cannot show stale ``★`` markers.
+            """
+            identities: set[tuple[str, str]] = set()
+            if isinstance(self.session, TuiSessionView):
+                for row in self.session.sidebar.get("favoriteModels") or []:
+                    if not isinstance(row, dict):
+                        continue
+                    identity = model_identity(row.get("provider"), row.get("id"))
+                    pair = split_model_identity(identity) if identity is not None else None
+                    if pair is not None:
+                        identities.add(pair)
+                return identities
+            getter = getattr(getattr(self.session, "settings_manager", None), "get_favorite_models", None)
+            stored = getter() if callable(getter) else []
+            for value in stored if isinstance(stored, list) else []:
+                pair = split_model_identity(value)
+                if pair is not None:
+                    identities.add(pair)
+            return identities
+
+        def _toggle_picker_favorite(self, picker: _ModelPicker, model: Any, favorite: bool) -> None:
+            asyncio.create_task(self._apply_favorite_toggle(picker, model, favorite))
+
+        async def _apply_favorite_toggle(self, picker: _ModelPicker, model: Any, favorite: bool) -> str | None:
+            """Apply one favorite change on the correct side of the runtime boundary.
+
+            The detached path sends the audited ``set_model_favorite`` UI operation;
+            the direct path uses the same settings accessor.  Both apply the desired
+            state rather than blindly toggling, so a duplicated UI event cannot flip
+            the same favorite twice.
+            """
+            provider = str(getattr(model, "provider", "") or "")
+            model_id = str(getattr(model, "id", "") or "")
+            identity = model_identity(provider, model_id)
+            # ``_favorite_model_ids()`` yields ``(provider, id)`` pairs; comparing the
+            # encoded string against that set would never match and every toggle
+            # would apply the opposite of the requested state.
+            pair = (provider, model_id)
+            error: str | None = None
+            changed = False
+            try:
+                if identity is None:
+                    error = "Model favorites need both a provider and a model id. Choose the model in the picker."
+                elif (pair in self._favorite_model_ids()) != favorite:
+                    if isinstance(self.session, TuiSessionView):
+                        result = await self.session.command(
+                            "ui",
+                            operation="set_model_favorite",
+                            payload={"provider": provider, "model": model_id, "favorite": favorite},
+                        )
+                        reported = result.get("error")
+                        if isinstance(reported, str) and reported:
+                            error = reported
+                        elif result.get("ok") is False:
+                            error = "The runtime rejected the favorite change. Retry from the model picker."
+                    else:
+                        self.session.settings_manager.toggle_favorite_model(provider, model_id)
+                changed = identity is not None and (pair in self._favorite_model_ids()) == favorite
+            except Exception as exc:
+                error = str(exc) or "Unable to change favorites: the runtime rejected the request."
+            if error:
+                self._write(f"Favorite not saved: {rich_escape(error)}", "error")
+            elif changed:
+                self._write(
+                    f"Favorite {'added' if favorite else 'removed'}: {rich_escape(provider)}/{rich_escape(model_id)}.",
+                    "info",
+                )
+                self._refresh_sidebar()
+            picker.favorite_update(error)
+            return error
 
         async def _toggle_tool_limit(self) -> None:
             view = isinstance(self.session, TuiSessionView)

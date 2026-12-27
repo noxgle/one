@@ -30,7 +30,7 @@ from one.core.persistence import ensure_private_dir
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
 from one.core.session_manager import SessionManager, get_default_session_dir
-from one.core.settings_manager import SettingsManager
+from one.core.settings_manager import SettingsManager, model_identity, split_model_identity
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.temperature import temperature_for_mode
 from one.core.transcript_journal import TranscriptJournal
@@ -56,6 +56,7 @@ _SESSION_LIST_PAGE_MAX_BYTES = 48 * 1024
 _EVIDENCE_PAGE_CHARS = 12 * 1024
 _EVIDENCE_PAGE_BYTES = 12 * 1024
 _ASSISTANT_PAGE_ROWS = 96
+_SIDEBAR_FAVORITE_MAX = 12
 _ASSISTANT_PAGE_CACHE_BYTES = 128 * 1024
 _ASSISTANT_MEASUREMENTS = 8
 _STATUS_SNAPSHOT_MAX_BYTES = 48 * 1024
@@ -1155,9 +1156,62 @@ class TuiRuntimeHost:
             return None
         return round(max(0.0, time.time() - oldest), 1)
 
+    def _favorite_model_rows(self, session: Any) -> tuple[list[dict[str, Any]], bool]:
+        """Issue #99: project stored favorites against the pickable model catalog.
+
+        Favorites come from the global settings layer and are joined against the
+        registry's available models, so a favorite whose provider has no usable
+        auth is still reported with ``available: false`` and the UI can render it
+        disabled instead of hiding user intent.  Identity strings pass through the
+        same bounded-text helper as every other snapshot field and the list is
+        capped, so a hand-edited settings file cannot grow the sidebar DTO past
+        the command envelope.
+        """
+        get_favorites = getattr(session.settings_manager, "get_favorite_models", None)
+        favorites = get_favorites() if callable(get_favorites) else []
+        if not isinstance(favorites, list) or not favorites:
+            return [], False
+        registry = getattr(session, "model_registry", None)
+        available = registry.get_available() if registry is not None else []
+        available_ids = {
+            model_identity(getattr(item, "provider", None), getattr(item, "id", None)) for item in available
+        }
+        rows: list[dict[str, Any]] = []
+        truncated = False
+        for identity in favorites:
+            if len(rows) >= _SIDEBAR_FAVORITE_MAX:
+                truncated = True
+                break
+            parts = split_model_identity(identity)
+            if parts is None:
+                continue
+            provider, model_id = parts
+            rows.append(
+                {
+                    "provider": _bounded_snapshot_text(provider)[:128],
+                    "id": _bounded_snapshot_text(model_id)[:256],
+                    "available": identity in available_ids,
+                }
+            )
+        return rows, truncated
+
+    async def _model_favorite_result(self, error: str | None) -> dict[str, Any]:
+        """Reply for a favorite mutation: the normal snapshot plus an ``error`` string.
+
+        The snapshot is returned whole on purpose.  ``TuiSessionView.command()``
+        replaces its detached projection only from a complete snapshot, and a
+        partial ``{"sidebar": …}`` reply would drop the retained transcript.  The
+        refreshed favorites arrive inside ``sidebar["favoriteModels"]``.
+        """
+        snapshot = await self.snapshot()
+        if error is not None:
+            snapshot["error"] = error
+        return snapshot
+
     def _sidebar(self) -> dict[str, Any]:
         session = self._session()
         model = session.model
+        favorite_models, favorite_models_truncated = self._favorite_model_rows(session)
         queues = session.get_pending_queues() or {}
         cache = getattr(self, "_sidebar_expensive", None)
         usage = cache.get("usage", {}) if isinstance(cache, dict) else {}
@@ -1254,6 +1308,9 @@ class TuiRuntimeHost:
             "transcriptJournal": bool(
                 getattr(session.settings_manager, "get_tui_transcript_journal", lambda: False)()
             ),
+            "favoriteModels": favorite_models,
+            # Only present when the stored list was longer than the sidebar cap.
+            "favoriteModelsTruncated": favorite_models_truncated,
             "plan": safe_plan_items,
             "planText": _bounded_snapshot_text(plan) if isinstance(plan, str) else "",
             "planPresent": plan is not None,
@@ -2096,6 +2153,7 @@ class TuiRuntimeHost:
             "set_subagents": {"enabled"},
             "set_bash_output": {"enabled"},
             "set_model": {"provider", "model"},
+            "set_model_favorite": {"provider", "model", "favorite"},
             "local_provider_config": {"provider", "epoch"},
             "local_provider_models": {"provider", "url", "epoch"},
             "local_provider_save": {"provider", "url", "model", "epoch"},
@@ -2164,13 +2222,17 @@ class TuiRuntimeHost:
             "delete_session": {"path"},
             "rename_session": {"path", "name"},
             "navigate": {"entryId"},
+            # Issue #99: favorites are addressed by the same identity pair the
+            # picker uses; a non-string provider/model is a payload bug, not a
+            # value to coerce.
+            "set_model_favorite": {"provider", "model"},
         }
         if operation in string_fields:
             if not all(isinstance(payload[field], str) for field in string_fields[operation]):
                 raise ValueError(f"invalid TUI operation payload: {operation}")
         if operation in {
             "set_subagents", "set_bash_output", "set_cooperation", "set_tool_approval",
-            "set_agent_autonomy", "set_model", "navigate",
+            "set_agent_autonomy", "set_model", "set_model_favorite", "navigate",
         } and any(
             not isinstance(payload[key], bool)
             for key in (
@@ -2181,6 +2243,7 @@ class TuiRuntimeHost:
                     "set_tool_approval": {"enabled"},
                     "set_agent_autonomy": {"enabled"},
                     "set_model": {"save_default"} if "save_default" in payload else set(),
+                    "set_model_favorite": {"favorite"},
                     "navigate": {"summarize"},
                 }.get(operation, set())
             )
@@ -2442,6 +2505,39 @@ class TuiRuntimeHost:
             if bool(payload.get("save_default", True)):
                 session.settings_manager.set_default_provider(model.provider)
                 session.settings_manager.set_default_model(model.id)
+        elif operation == "set_model_favorite":
+            # Issue #99: marking a model favorite is a settings mutation, not a
+            # model change, so it stays allowed while a response streams.  The
+            # reply is the normal bounded snapshot: the refreshed favorites ride in
+            # the sidebar DTO (``favoriteModels``) that the favorites panel and
+            # picker already read, and a rejected request carries an actionable
+            # ``error`` string instead of an exception.
+            provider = str(payload["provider"])
+            model_id = str(payload["model"])
+            favorite = bool(payload["favorite"])
+            epoch = self._epoch
+            identity = model_identity(provider, model_id)
+            if identity is None:
+                return await self._model_favorite_result(
+                    "Model favorites need both a provider and a model id. Choose the model in the picker."
+                )
+            if session is not self._session():
+                return {"ok": False, "error": "Session changed; the favorite was not saved. Try again."}
+            registry = getattr(session, "model_registry", None)
+            resolved = registry.resolve(provider, model_id, allow_dynamic=True) if registry is not None else None
+            if resolved is None:
+                return await self._model_favorite_result(
+                    f"Model not found: {provider}/{model_id}. Log in to that provider or add the model, then try again."
+                )
+            favorites = session.settings_manager.get_favorite_models()
+            if (identity in favorites) != favorite:
+                try:
+                    session.settings_manager.toggle_favorite_model(provider, model_id)
+                except ValueError as exc:
+                    return await self._model_favorite_result(str(exc))
+                if session is not self._session() or epoch != self._epoch:
+                    return {"ok": False, "error": "Session changed while saving favorites; reopen the model picker."}
+            return await self._model_favorite_result(None)
         elif operation == "cycle_model":
             model = await session.cycle_model()
             if model is None:

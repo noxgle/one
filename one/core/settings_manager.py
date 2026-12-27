@@ -26,6 +26,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "generation": {"maxOutputTokens": 16384, "defaultTopP": None, "defaultTopK": None},
     "defaultTemperature": DEFAULT_TEMPERATURE,
     "enabledModels": [],
+    "favoriteModels": [],
     "compaction": {
         "enabled": True,
         "thresholdPercent": 80,
@@ -126,6 +127,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 THINKING_LEVELS = ("off", "on", "minimal", "low", "medium", "high", "xhigh")
 
+# Favorite models are a UI convenience stored in the global settings layer.  A
+# hard cap keeps the sidebar panel and the model picker bounded no matter what
+# a hand-edited settings file contains.
+FAVORITE_MODEL_LIMIT = 24
+
 # Guard band for a single subagent timeout in seconds.  Values above the ceiling
 # are treated as invalid (fallback default) because they are never a real
 # operator intent, and a non-finite value such as JSON ``Infinity`` must never
@@ -159,6 +165,54 @@ def _bounded_subagent_timeout_seconds(raw: Any, *, default: int) -> int:
         return default
     return seconds
 
+
+
+def model_identity(provider: Any, model_id: Any) -> str | None:
+    """Encode one pickable model as the stored ``provider/id`` string.
+
+    Model IDs may themselves contain ``/``, so the provider is always the part
+    before the first separator.  Returns ``None`` when either part is missing,
+    so a caller never stores an identity that cannot be resolved again.
+    """
+    if not isinstance(provider, str) or not isinstance(model_id, str):
+        return None
+    provider = provider.strip()
+    model_id = model_id.strip()
+    if not provider or not model_id or "/" in provider:
+        return None
+    return f"{provider}/{model_id}"
+
+
+def split_model_identity(value: Any) -> tuple[str, str] | None:
+    """Decode a stored ``provider/id`` value, splitting on the first ``/`` only."""
+    if not isinstance(value, str):
+        return None
+    provider, separator, model_id = value.partition("/")
+    provider = provider.strip()
+    model_id = model_id.strip()
+    if not separator or not provider or not model_id or "/" in provider:
+        return None
+    return provider, model_id
+
+
+def normalize_favorite_models(values: Any) -> list[str]:
+    """Return the sorted, de-duplicated identities stored in a favorite list.
+
+    Malformed values (a non-list, non-string items, a missing provider or id)
+    are dropped instead of raising, so a settings layer written by another or a
+    newer build cannot break the model picker or the sidebar.
+    """
+    if not isinstance(values, list):
+        return []
+    identities: set[str] = set()
+    for item in values:
+        parts = split_model_identity(item)
+        if parts is None:
+            continue
+        identity = model_identity(*parts)
+        if identity is not None:
+            identities.add(identity)
+    return sorted(identities)
 
 
 def _deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
@@ -394,6 +448,15 @@ class SettingsManager:
 
     def get_enabled_models(self) -> list[str]:
         return list(self.merged().get("enabledModels", []))
+
+    def get_favorite_models(self) -> list[str]:
+        """Return the stored favorite model identities as ``provider/id`` strings.
+
+        Favorites are a user preference like ``theme``: they are written to the
+        global layer only, and malformed stored entries are dropped rather than
+        raising.
+        """
+        return normalize_favorite_models(self.merged().get("favoriteModels", []))
 
     def get_session_dir(self) -> str | None:
         return self.merged().get("sessionDir")
@@ -1190,6 +1253,37 @@ class SettingsManager:
         self._require_writable_global()
         self._global["defaultModel"] = model
         self._save_global()
+
+    def set_favorite_models(self, models: list[str]) -> list[str]:
+        """Replace the global favorite list with a normalized copy of ``models``."""
+        self._require_writable_global()
+        favorites = normalize_favorite_models(models)
+        if len(favorites) > FAVORITE_MODEL_LIMIT:
+            raise ValueError(f"Favorite model limit is {FAVORITE_MODEL_LIMIT}; remove one first")
+        self._global["favoriteModels"] = favorites
+        self._save_global()
+        return list(favorites)
+
+    def toggle_favorite_model(self, provider: str, model_id: str) -> list[str]:
+        """Add or remove one favorite identity in the global layer; return the new list.
+
+        One call means exactly one persisted write, so a repeated picker toggle
+        cannot churn ``settings.json``.
+        """
+        self._require_writable_global()
+        identity = model_identity(provider, model_id)
+        if identity is None:
+            raise ValueError(f"Invalid favorite model identity: {provider}/{model_id}")
+        favorites = self.get_favorite_models()
+        if identity in favorites:
+            favorites.remove(identity)
+        else:
+            favorites = sorted({*favorites, identity})
+            if len(favorites) > FAVORITE_MODEL_LIMIT:
+                raise ValueError(f"Favorite model limit is {FAVORITE_MODEL_LIMIT}; remove one first")
+        self._global["favoriteModels"] = favorites
+        self._save_global()
+        return list(favorites)
 
     def set_default_thinking_level(self, level: str) -> None:
         self._require_writable_global()
