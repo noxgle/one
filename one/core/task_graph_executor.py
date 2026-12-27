@@ -141,7 +141,7 @@ class TaskGraphExecutor:
                 if marker not in self._ready_emitted:
                     self._ready_emitted.add(marker)
                     self._emit_event("task_ready", graph, task.task_id)
-            elif item["derived"] in ("blocked_by_failure", "blocked_by_condition"):
+            elif item["derived"] in ("blocked_by_failure", "blocked_by_interrupted", "blocked_by_condition"):
                 marker = (task.task_id, f"{item['reason']}:{task.status.value}")
                 if marker not in self._blocked_emitted:
                     self._blocked_emitted.add(marker)

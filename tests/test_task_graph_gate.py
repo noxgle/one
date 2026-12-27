@@ -449,6 +449,19 @@ def test_interrupted_predecessor_has_distinct_block_state_and_root_cause() -> No
     assert rows["tail"]["predecessorTaskId"] == "extra"
     assert rows["tail"]["rootCauseTaskId"] == "merge"
 
+    events: list[dict[str, Any]] = []
+    event_executor = TaskGraphExecutor(
+        object(), dispatcher=_GateDispatcher(), emit=events.append,  # type: ignore[arg-type]
+    )
+    event_executor._emit_ready_and_blocked(terminal_graph)
+    assert any(
+        event.get("type") == "task_blocked"
+        and event.get("taskId") == "extra"
+        and event.get("derived") == "blocked_by_interrupted"
+        and event.get("reason") == "dependency_interrupted:merge"
+        for event in events
+    )
+
 
 @pytest.mark.asyncio
 async def test_t111_failed_attempt_side_effects_are_visible_and_not_success(tmp_path: Path) -> None:

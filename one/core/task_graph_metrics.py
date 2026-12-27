@@ -313,8 +313,8 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         "completedAttemptsWithoutArtifactsCount": len(completed_without_artifacts),
         "completedAttemptsWithoutCapturedEffects": completed_without_anything,
         "completedAttemptsWithoutCapturedEffectsCount": len(completed_without_anything),
-        # Additive: both block classes are visible, with reason and predecessor.
-        # ``blockedByFailure``/``blockedByCondition`` from graph_metrics remain
+        # Additive: all block classes are visible, with reason and predecessor.
+        # ``blockedByFailure``/``blockedByInterrupted``/``blockedByCondition`` remain
         # integer counts; these keys are the matching detail lists.
         "blockedByFailureTasks": blocked_by_failure,
         "blockedByInterruptedTasks": blocked_by_interrupted,
