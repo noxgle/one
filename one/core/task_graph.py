@@ -829,6 +829,12 @@ class TaskResult:
         if (not timed_out and not cancelled and external == "unknown"
                 and error_type in {"GoalNotSatisfied", "SubagentTransientError"}):
             external = "known"
+        # A failed attempt with any captured effect cannot claim that no
+        # external state exists, even when the provider failure itself is
+        # normally classified as a pre-execution/permanent error. Preserve
+        # the evidence and require explicit task_graph_resolve before retry.
+        if not raw_ok and effects:
+            external = "unknown"
         raw_report = payload.get("report")
         report: dict[str, Any] | None = None
         if isinstance(raw_report, dict):

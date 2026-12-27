@@ -398,6 +398,41 @@ async def test_t111_failed_attempt_side_effects_are_visible_and_not_success(tmp_
     assert restored.external_effects == attempt.external_effects
 
 
+def test_provider_failure_after_completed_effect_requires_explicit_resolution() -> None:
+    from one.core.task_graph_metrics import graph_diagnostics
+
+    graph = build_graph("s", [
+        {"id": "write", "title": "Write", "description": "write", "maxAttempts": 2},
+    ], graph_id="graph-provider-effect")
+    scheduler = GraphScheduler(clock=lambda: 100.0)
+    scheduler.mark_dispatched(graph, "write", attempt_id="at-write")
+    result = TaskResult.from_subagent_result({
+        "ok": False,
+        "finished": False,
+        "error": "Provider/model unavailable after write",
+        "errorType": "SubagentProviderUnavailable",
+        "externalState": "none",
+        "externalEffects": [{"tool": "write", "status": "completed"}],
+    })
+    outcome = scheduler.apply_result(graph, "at-write", result, now=101.0)
+    assert outcome["retryDisposition"] == "unknown_external_state"
+    assert graph.task("write").external_state == "unknown"
+    assert graph.attempt("at-write").external_state == "unknown"
+    diagnostics = graph_diagnostics(graph)
+    assert diagnostics["failedAttemptsWithSideEffects"] == ["at-write"]
+    assert diagnostics["attemptsWithSideEffects"][0]["externalEffects"] == [
+        {"tool": "write", "status": "completed"},
+    ]
+
+    resolved = scheduler.resolve_task(
+        graph, "write", "at-write", "compensated",
+        author="main", evidence="external change inspected and compensated",
+        now=102.0,
+    )
+    assert resolved["applied"] is True
+    assert graph.task("write").external_state == "known"
+
+
 def test_t107_runtime_timestamps_are_iso_utc_and_authoritative(tmp_path: Path) -> None:
     """T107: attempt/artifact timestamps are ISO 8601 UTC from runtime."""
     import re as _re
