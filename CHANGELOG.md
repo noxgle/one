@@ -8,6 +8,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG #92 — classify provider rate limits and retain safe evidence.**
+  Provider failures carrying HTTP 429/rate-limit evidence are now treated as
+  transient, receive an explicit \`retryAfterSec\` (provider delay or bounded
+  default cooldown), and participate in the existing retry/cooldown path.
+  Provider diagnostics retain a larger bounded message so status evidence is
+  not truncated away, while free-text account identifiers are redacted before
+  persistence and model-visible output.
+
 - **Task DAG #91 — preserve external-effect evidence on failed provider attempts.**
   A failed child result with any captured `externalEffects` now has
   `external_state=unknown`, even when the error class would otherwise imply

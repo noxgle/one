@@ -111,6 +111,16 @@ a crash) is never treated as success and never retried or resumed automatically.
 After a restart, leftover `running` attempts become `interrupted` with
 `external_state=unknown`.
 
+### Provider rate limits
+
+Provider errors containing HTTP 429, rate-limit wording or provider quota
+evidence are classified as transient even when the adapter originally reports
+them as a provider-unavailable error. The attempt receives a
+\`retryAfterSec\`: an explicit provider delay is honoured, otherwise the shared
+bounded default cooldown is recorded. Error diagnostics retain enough of the
+provider status/message to recognize the rate limit and redact account-scoped
+identifiers before they enter the Task DAG sidecar or status output.
+
 ### Retry disposition and attempt counters
 
 Whether a failed attempt may consume the next try is decided by the runtime
