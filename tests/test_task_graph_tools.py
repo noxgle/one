@@ -61,6 +61,7 @@ async def test_task_graph_create_executes_via_subagent_lifecycle(tmp_path: Path)
 
 @pytest.mark.asyncio
 async def test_task_graph_create_returns_after_scheduling_background_execution(tmp_path: Path) -> None:
+    from one.core.run_context import NodeState, RunContext
     from one.core.session_manager import SessionManager
     from one.core.task_graph_execution_manager import execution_manager
     from one.core.task_graph_service import load_task_graph
@@ -70,6 +71,13 @@ async def test_task_graph_create_returns_after_scheduling_background_execution(t
     agent.session_manager.append_message({"role": "user", "content": "seed"})
     started = asyncio.Event()
     release = asyncio.Event()
+
+    # Simulate the Main Agent's active prompt root while the graph is scheduled.
+    parent_context = RunContext(agent.session_id, agent.settings_manager.get_run_limits())
+    parent_task = asyncio.create_task(asyncio.sleep(0))
+    parent_context.start(parent_context.root_id, parent_task)
+    agent._run_context = parent_context
+    agent._run_node_id = parent_context.root_id
 
     async def wait_for_release(graph: Any, **kwargs: Any) -> dict[str, Any]:
         started.set()
@@ -87,7 +95,16 @@ async def test_task_graph_create_returns_after_scheduling_background_execution(t
     assert created["executionState"] == "running"
     assert created["finished"] is False
     await started.wait()
-    background = execution_manager(agent)._tasks[created["graphId"]]
+    manager = execution_manager(agent)
+    background = manager._tasks[created["graphId"]]
+    runtime = manager._runtime_sessions[created["graphId"]]
+    assert not background.done()
+    assert runtime is not agent
+    assert runtime._run_context is None
+    assert agent._run_context is parent_context
+    # The Main Agent can finish its prompt root while the DAG run remains live.
+    await parent_task
+    parent_context.finalize(parent_context.root_id, NodeState.COMPLETED)
     assert not background.done()
     release.set()
     await background
