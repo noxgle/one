@@ -223,7 +223,7 @@ all_tools: dict[str, ToolDef] = {
     ),
     "task_graph_create": ToolDef(
         "task_graph_create",
-        "Create a durable Task DAG plan (tasks with dependencies) and schedule it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true), optional maxConcurrent, optional worktree (default false: create an isolated git worktree for this graph). With execute=true, returns after the graph run is scheduled (not after all tasks finish); use task_graph_status with the returned graphId to inspect progress. With execute=false, persists only.",
+        "Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true), optional maxConcurrent, optional worktree (default false: create an isolated git worktree for this graph). Returns bounded task results and the persisted graphId/revision.",
         task_graph_create_tool,
         {"type":"object","properties":{
             "title":{"type":"string"},
