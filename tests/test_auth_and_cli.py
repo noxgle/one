@@ -15,6 +15,24 @@ from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
 
 
+def _cli_env(tmp_path: Path) -> dict[str, str]:
+    """Scratch environment for the CLI subprocess tests in this module.
+
+    Retry backoff is disabled in the scratch settings. These tests assert that the CLI
+    reaches dispatch and reports the expected failure, and each of them must wait for a
+    provider connection that cannot exist here: with the default backoff a single CLI run
+    slept ~11 s between attempts. Retry behavior itself is covered by
+    `tests/test_agent_retry_abort.py` and `tests/test_tui_retry.py`.
+    """
+    agent_dir = tmp_path / ".one" / "agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "settings.json").write_text('{"retry": {"enabled": false, "mode": "off"}}', encoding="utf-8")
+    env = os.environ.copy()
+    env["ONE_CODING_AGENT_DIR"] = str(agent_dir)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    return env
+
+
 def test_auth_precedence_runtime_file_env(tmp_path: Path, monkeypatch):
     auth_path = tmp_path / "auth.json"
     auth_path.write_text(json.dumps({"apiKeys": {"openai": "from-file"}}), encoding="utf-8")
@@ -178,9 +196,7 @@ def test_model_registry_reads_llama_cpp_url_from_models_json(tmp_path: Path) -> 
 
 
 def test_cli_package_and_config_commands(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -266,9 +282,7 @@ def test_cli_package_and_config_commands(tmp_path: Path):
 
 
 def test_cli_flag_validation_errors(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -291,9 +305,7 @@ def test_cli_flag_validation_errors(tmp_path: Path):
 
 
 def test_cli_rpc_stdout_has_no_startup_banner(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     result = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "--mode", "rpc", "--no-extensions", "--no-mcp"],
@@ -311,9 +323,7 @@ def test_cli_rpc_stdout_has_no_startup_banner(tmp_path: Path):
 
 
 def test_cli_flag_semantics_mode_print_session_fork(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     def run_cmd(args: list[str]) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
@@ -341,9 +351,7 @@ def test_cli_flag_semantics_mode_print_session_fork(tmp_path: Path):
 
 
 def test_cli_unknown_tools_is_usage_error(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "--tools", "read,not-a-tool", "--print", "hello"],
@@ -359,9 +367,7 @@ def test_cli_unknown_tools_is_usage_error(tmp_path: Path):
 
 
 def test_cli_accepts_llama_cpp_url_flag(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [
@@ -385,9 +391,7 @@ def test_cli_accepts_llama_cpp_url_flag(tmp_path: Path):
 
 
 def test_cli_run_requires_task(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "run"],
@@ -403,9 +407,7 @@ def test_cli_run_requires_task(tmp_path: Path):
 
 
 def test_cli_run_accepts_flags(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     # --json flag BEFORE task must be accepted by argparse (reaches run dispatch,
     # output is JSON with goalSuccess/finished fields).
@@ -438,9 +440,7 @@ def test_cli_run_accepts_flags(tmp_path: Path):
 
 
 def test_cli_run_resume_flag_parses(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     # --resume flag is accepted by argparse; run dispatches (returns 1 on
     # connection failure since no model server is running).
@@ -512,9 +512,7 @@ def test_parse_args_run_repeatable_and_short_flags():
 
 def test_cli_run_value_flags_not_argparse_error(tmp_path: Path):
     """Phase 12: `one run task --provider X --model Y` must not be an argparse error."""
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "run", "task", "--provider", "openrouter", "--model", "openai/gpt-4.1", "--json"],
@@ -532,9 +530,7 @@ def test_cli_run_value_flags_not_argparse_error(tmp_path: Path):
 
 
 def test_cli_run_resume_without_task_is_valid(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     # `one run --resume` without a task must not be a usage error: it resumes
     # the last user message. With no prior session it reports that cleanly.
@@ -553,9 +549,7 @@ def test_cli_run_resume_without_task_is_valid(tmp_path: Path):
 
 def test_cli_help_shows_plan_in_tools_help(tmp_path: Path):
     """Phase 7 regression: --tools help text must include 'plan'."""
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "--help"],

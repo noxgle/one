@@ -202,6 +202,7 @@ async def test_steering_is_injected_fifo_between_tool_requests(tmp_path: Path, m
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow  # waits out a configured provider deadline on purpose
 async def test_terminal_provider_timeout_keeps_steering_queue(tmp_path: Path) -> None:
     auth = AuthStorage.in_memory()
     auth.set_runtime_api_key("openai", "dummy")

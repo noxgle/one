@@ -25,6 +25,10 @@ from one.resources.resource_loader import DefaultResourceLoader
 from tests.support.agents import _FakeProvider, _Loader
 
 
+# Scripted provider sequences in this module end with a reply that carries no tool call.
+# A sequence that stops at the last tool result leaves the agent without a final answer,
+# the provider runs dry, and the auto-retry backoff then sleeps ~10.5 s per prompt in
+# tests whose subject is payload replay rather than retries.
 class _RecordingCodex(CodexResponsesAdapter):
     """Fake transport retaining the exact native payload passed between turns."""
 
@@ -94,7 +98,14 @@ async def test_codex_native_tool_replay_survives_flattening_and_session_reload(t
     (tmp_path / "a.txt").write_text("safe contents\n", encoding="utf-8")
     session = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
     agent = _chatgpt_agent(session, tmp_path)
-    provider = _RecordingCodex([_native_read(), ChatResult(text="done", raw={}, usage={})])
+    provider = _RecordingCodex([
+        _native_read(),
+        ChatResult(text="done", raw={}, usage={}),
+        # The turn-closing reply with no tool call. Without it the scripted provider
+        # runs dry and the auto-retry backoff sleeps ~10.5 s before the test can read
+        # the payload it is actually about.
+        ChatResult(text="nothing more", raw={}, usage={}),
+    ])
     agent.providers = {"chatgpt": provider}
 
     await agent.prompt("read a.txt")
@@ -113,7 +124,10 @@ async def test_codex_native_tool_replay_survives_flattening_and_session_reload(t
     path = session.session_file
     assert path is not None
     reloaded = _chatgpt_agent(SessionManager.open(path), tmp_path)
-    replay_provider = _RecordingCodex([ChatResult(text="after reload", raw={}, usage={})])
+    replay_provider = _RecordingCodex([
+        ChatResult(text="after reload", raw={}, usage={}),
+        ChatResult(text="nothing more after reload", raw={}, usage={}),
+    ])
     reloaded.providers = {"chatgpt": replay_provider}
     await reloaded.prompt("continue")
     restored_replay = replay_provider.payloads[0]["input"]
@@ -134,6 +148,7 @@ async def test_codex_native_rejected_tool_replays_matching_output(tmp_path: Path
             native_tool_calls=[{"id": "call_rejected", "name": "bash", "arguments": {"command": "true"}}],
         ),
         ChatResult(text="done", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {"chatgpt": provider}
 
@@ -158,6 +173,7 @@ async def test_native_write_failure_then_correction_replays_original_arguments(t
             {"id": "call_good_write", "name": "write", "arguments": {"path": "page.txt", "content": "fixed"}},
         ]),
         ChatResult(text="done", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {"chatgpt": provider}
 
@@ -194,6 +210,8 @@ async def test_native_adapters_preserve_and_persist_call_result_pairs(
     provider = _RecordingNative([
         ChatResult(text="", raw={}, usage={}, native_tool_calls=[{"id": "call_pair", "name": "read", "arguments": {"path": "a.txt"}}]),
         ChatResult(text="done", raw={}, usage={}),
+        # Closing reply: the scripted flow must end before the provider runs dry.
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {provider_name: provider}
     await agent.prompt("read")
@@ -204,7 +222,10 @@ async def test_native_adapters_preserve_and_persist_call_result_pairs(
     path = session.session_file
     assert path is not None
     restored = AgentSession(SessionManager.open(path), SettingsManager.in_memory({"tools": {"maxSteps": 2}}), registry, _Loader(), model, "medium", tools=["read"])
-    restored_provider = _RecordingNative([ChatResult(text="after reload", raw={}, usage={})])
+    restored_provider = _RecordingNative([
+        ChatResult(text="after reload", raw={}, usage={}),
+        ChatResult(text="nothing more after reload", raw={}, usage={}),
+    ])
     restored.providers = {provider_name: restored_provider}
     await restored.prompt("continue")
     assert any(message.get("_nativeToolCallId") == "call_pair" for message in restored_provider.requests[0])
@@ -455,6 +476,7 @@ async def test_missing_native_id_is_persisted_and_replayed_for_gemini(
     provider = _RecordingNative([
         ChatResult(text='{"tool":"bash","args":{"command":"false"}}', raw={}, usage={}, native_tool_calls=[{"id": "", "name": "read", "arguments": {"path": "a.txt"}}]),
         ChatResult(text="DONE", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {"gemini": provider}
     events: list[dict[str, object]] = []
@@ -542,6 +564,7 @@ async def test_codex_native_batch_replays_ordered_pairs(tmp_path: Path):
             {"id": "call-b", "name": "read", "arguments": {"path": "b.txt"}},
         ]),
         ChatResult(text="done", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {"chatgpt": provider}
     events: list[dict[str, Any]] = []
@@ -570,6 +593,7 @@ async def test_codex_native_ask_user_is_executed_and_replayed(tmp_path: Path):
             {"id": "ask-1", "name": "ask_user", "arguments": {"question": "Continue?"}},
         ]),
         ChatResult(text="done", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
     ])
     agent.providers = {"chatgpt": provider}
     events: list[dict[str, Any]] = []

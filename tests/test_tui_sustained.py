@@ -10,6 +10,7 @@ import pytest
 
 
 @pytest.mark.asyncio
+@pytest.mark.slow  # deliberate sustained 80-tool detached workload
 async def test_sustained_80_tool_detached_workload_is_bounded() -> None:
     path = Path(__file__).parents[1] / "scripts" / "profile_tui_sustained.py"
     spec = importlib.util.spec_from_file_location("tui_sustained", path)

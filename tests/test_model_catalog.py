@@ -200,15 +200,23 @@ def _catalog_agent(tmp_path, model, settings=None):
 def test_all_bundled_output_limits_reach_initial_status(tmp_path):
     catalog = ModelCatalog(tmp_path)
     # Exercise every supported provider/model in the pinned package, not just Sol.
+    # One session covers them all: the constructor applies the catalog exactly the way
+    # `set_model` does (`registry.catalog.apply(model)`), and both measured values read
+    # `self.model`. Building a fresh session per model repeated the identical 676x setup
+    # and was the slowest test in the suite; the per-model assertions are unchanged.
+    agent = _catalog_agent(tmp_path, ModelInfo("openai", "gpt-4.1"))
+    checked = 0
     for (provider, model_id), facts in catalog.facts.items():
         if "outputLimit" not in facts:
             continue
-        agent = _catalog_agent(tmp_path, ModelInfo(provider, model_id))
+        agent.model = agent.model_registry.catalog.apply(ModelInfo(provider, model_id))
         usage = agent.get_context_usage()
         assert usage["outputLimit"] == facts["outputLimit"], (provider, model_id)
         budget = agent._context_budget()
         assert budget.output_reserve <= min(facts["outputLimit"], 16_384)
         assert budget.outgoing_max_tokens == min(facts["outputLimit"], facts.get("contextWindow", facts["outputLimit"]))
+        checked += 1
+    assert checked > 100, f"catalog lookup stopped covering the package: {checked} models checked"
 
 
 def test_codex_initial_status_uses_output_without_api_context(tmp_path):

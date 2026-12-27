@@ -12,6 +12,24 @@ from pathlib import Path
 from one.cli.main import _expand_file_tokens, _parse_params
 
 
+def _cli_env(tmp_path: Path) -> dict[str, str]:
+    """Scratch environment for the CLI subprocess tests in this module.
+
+    Retry backoff is disabled in the scratch settings. These tests assert that the CLI
+    reaches dispatch and reports the expected failure, and each of them must wait for a
+    provider connection that cannot exist here: with the default backoff a single CLI run
+    slept ~11 s between attempts. Retry behavior itself is covered by
+    `tests/test_agent_retry_abort.py` and `tests/test_tui_retry.py`.
+    """
+    agent_dir = tmp_path / ".one" / "agent"
+    agent_dir.mkdir(parents=True, exist_ok=True)
+    (agent_dir / "settings.json").write_text('{"retry": {"enabled": false, "mode": "off"}}', encoding="utf-8")
+    env = os.environ.copy()
+    env["ONE_CODING_AGENT_DIR"] = str(agent_dir)
+    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    return env
+
+
 def test_parse_params_ok():
     params, errors = _parse_params(["a=1", "b=hello world"])
     assert params == {"a": "1", "b": "hello world"}
@@ -49,9 +67,7 @@ def test_expand_file_tokens_plain_passthrough():
 
 
 def test_cli_run_task_file_missing(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "run", "@missing.md"],
@@ -67,9 +83,7 @@ def test_cli_run_task_file_missing(tmp_path: Path):
 
 
 def test_cli_run_param_invalid(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "run", "--param", "bad", "task"],
@@ -94,9 +108,7 @@ def test_cli_run_steer_file_flag_parses():
 
 
 def test_cli_run_task_file_reaches_dispatch(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     task_md = tmp_path / "task.md"
     task_md.write_text("do the thing", encoding="utf-8")
@@ -118,9 +130,7 @@ def test_cli_run_task_file_reaches_dispatch(tmp_path: Path):
 
 
 def test_cli_run_param_flag_parses(tmp_path: Path):
-    env = os.environ.copy()
-    env["ONE_CODING_AGENT_DIR"] = str(tmp_path / ".one" / "agent")
-    env["PYTHONPATH"] = str(Path(__file__).resolve().parents[1])
+    env = _cli_env(tmp_path)
 
     res = subprocess.run(
         [sys.executable, "-m", "one.cli.main", "run", "--param", "a=1", "--json", "task"],
