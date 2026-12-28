@@ -359,6 +359,26 @@ async def test_t106_rate_limit_records_shared_cooldown_and_respects_retry_after(
     assert provider_rate_limiter(agent).cooldown_remaining("openai", "gpt-4.1") == 0.0
 
 
+def test_provider_rate_limit_failure_keeps_429_evidence_and_redacts_account_id() -> None:
+    from one.core.agent_session import AgentSession
+    from one.core.provider_rate_limit import DEFAULT_COOLDOWN_SEC, parse_retry_after, rate_limit_hit
+
+    account_id = "0123456789abcdef0123456789abcdef01234567"
+    raw = (
+        "openrouter API error 404: " + "x" * 650
+        + ' previous_errors [{"code":429,"message":"Rate limit exceeded; retry after 12s"}]'
+        + f" Not found for account '{account_id}'"
+    )
+    safe = AgentSession._redact_provider_error(raw)
+    assert len(safe) > 512
+    assert "429" in safe and "Rate limit exceeded" in safe
+    assert account_id not in safe and "Not found for account 'REDACTED'" in safe
+    assert AgentSession._provider_failure_error_type(safe) == "SubagentTransientError"
+    assert rate_limit_hit(safe) is True
+    assert parse_retry_after(safe) == 12.0
+    assert DEFAULT_COOLDOWN_SEC > 0
+
+
 @pytest.mark.asyncio
 async def test_t111_failed_attempt_side_effects_are_visible_and_not_success(tmp_path: Path) -> None:
     """T111: failed attempt artifacts/effects are reported, counters unchanged."""

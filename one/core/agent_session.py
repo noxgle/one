@@ -4941,22 +4941,35 @@ class AgentSession:
 
     @staticmethod
     def _redact_provider_error(error: str) -> str:
-        """Bound a provider error and strip secrets and account identifiers.
-
-        Provider error bodies echo account-scoped identifiers (OpenRouter adds
-        ``user_id``).  They are not credentials, but a task history that keeps
-        repeating them is a leak of its own (AGENTS.md: redact credentials in
-        diagnostics and RPC output).  Keys are kept so the message stays
-        readable; only the values are replaced.
-        """
-        text = re.sub(r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)", "REDACTED", str(error))
+        """Bound a provider error and strip secrets and account identifiers."""
         text = re.sub(
-            r"\"(user_id|account_id|organization_id|subscription_id|request_id|trace_id)\"\s*:\s*\"[^\"]*\"",
-            lambda match: f"\"{match.group(1)}\":\"REDACTED\"",
+            r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)",
+            "REDACTED",
+            str(error),
+        )
+        text = re.sub(
+            r'''"(user_id|account_id|organization_id|subscription_id|request_id|trace_id)"\s*:\s*"[^"]*"''',
+            lambda match: f'"{match.group(1)}":"REDACTED"',
             text,
         )
         text = re.sub(r"\b(?:user|org|acct)_[A-Za-z0-9]{8,}\b", "REDACTED", text)
-        return text[:512]
+        # Provider metadata sometimes embeds the identifier in prose rather
+        # than a JSON field (for example: "Not found for account '<id>'").
+        text = re.sub(
+            r"""(?i)(not found for account\s+['"])[^'"]+(['"])""",
+            r"\1REDACTED\2",
+            text,
+        )
+        # Preserve provider status/message evidence (often after verbose raw
+        # metadata) so the Task DAG can still recognize a trailing HTTP 429.
+        return text[:2000]
+
+    @staticmethod
+    def _provider_failure_error_type(error: str) -> str:
+        """Classify a provider failure with rate-limit evidence as transient."""
+        from one.core.provider_rate_limit import rate_limit_hit
+
+        return "SubagentTransientError" if rate_limit_hit(error) else "SubagentProviderUnavailable"
 
     @classmethod
     def _subagent_unavailable_result(cls, error: str) -> dict[str, Any]:
@@ -5304,17 +5317,13 @@ class AgentSession:
                 transient_failure = getattr(sub, "_subagent_transient_failure", None)
                 if provider_failure:
                     error_text = provider_failure
-                    error_type = "SubagentProviderUnavailable"
+                    error_type = self._provider_failure_error_type(error_text)
                 elif transient_failure:
                     error_text = transient_failure
                     error_type = "SubagentTransientError"
-                # Sanitise: strip anything that looks like an API key / secret.
-                error_text = re.sub(
-                    r"(sk-[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9\._\-~+/=]+)",
-                    "REDACTED",
-                    error_text,
-                )
-                error_text = error_text[:512]
+                # Use one redaction/bounding path for provider errors; slicing
+                # at 512 chars can discard a trailing 429 message in metadata.
+                error_text = self._redact_provider_error(error_text)
                 summary = f"{error_text}" if not summary.startswith(("Subagent ", "Incompl")) else summary
             # L3/T094: a clean finish with goalSuccess=false left the external
             # state known (the child completed its turn; its effects can be
@@ -5355,19 +5364,22 @@ class AgentSession:
             # into the same wall; Retry-After / "retry after Ns" is honoured.
             if error_type == "SubagentTransientError" and error_text:
                 from one.core.provider_rate_limit import (
+                    DEFAULT_COOLDOWN_SEC,
                     parse_retry_after,
                     provider_rate_limiter,
                     rate_limit_hit,
                 )
 
                 if rate_limit_hit(error_text):
-                    retry_after = parse_retry_after(error_text)
+                    # Always persist an actionable retry deadline. Provider
+                    # messages without Retry-After use the same bounded default
+                    # cooldown as the session-wide limiter.
+                    retry_after = parse_retry_after(error_text) or DEFAULT_COOLDOWN_SEC
                     key = self.model_key_for_rate_limit(sub)
                     provider_rate_limiter(self).note_rate_limit(
                         *key, retry_after=retry_after, now=time.time(),
                     )
-                    if retry_after is not None:
-                        payload_out["retryAfterSec"] = retry_after
+                    payload_out["retryAfterSec"] = retry_after
             if isinstance(result.get("report"), dict):
                 payload_out["report"] = result["report"]
             return payload_out
