@@ -31,13 +31,14 @@ every tool call that reached execution (including cancelled/aborted calls).
 
 ### Prompt caching for GPT-6.2 (opt-in)
 
-GPT-6.2 models (`gpt-6.2-sol`, `gpt-6.2-astra`) never cache top-level
-`instructions`, so `one` moves the system prompt into the first `developer`
-message where it participates in provider-side prompt caching. That developer
-block is deliberately stable: volatile runtime state (the active plan, the
-current date) travels as its own trailing message after the conversation
-history, so calling `plan` or a clock tick cannot invalidate the cached prefix.
-Prompt caching is off by default and changes nothing until enabled:
+GPT-6.2 models (`gpt-6.2-sol`, `gpt-6.2-astra`) append top-level
+`instructions` after `input`, outside the reusable cache prefix. `one` keeps
+the stable system prompt in the first `developer` message and sends volatile
+runtime state (the active plan and current date) through request-scoped
+`instructions`. This preserves developer authority without adding a synthetic
+user turn; native replay receives the same instructions, and images remain
+attached to the actual user message. Other providers retain the system-prompt
+placement. Prompt caching is off by default and changes nothing until enabled:
 
 ```json
 {
