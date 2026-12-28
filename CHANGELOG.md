@@ -10,11 +10,12 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 - **Prompt cache prefix stability (#93).** Creating, updating, or clearing the
   `plan` no longer changes the stable Codex developer prefix. Codex Responses
-  receives the active plan and current date through top-level `instructions`,
-  which GPT-6.2+ appends after `input`, outside the cached prefix. No synthetic
-  conversation turn is added, native replay retains the same runtime context,
-  and image attachments remain associated with the actual user turn. Other
-  providers retain the legacy system-prompt placement. The explicit
+  receives the active plan and current date through top-level `instructions`
+  on GPT-6.2+ (appended after `input`, outside the cached prefix); earlier
+  Codex models receive a later developer message. No synthetic user turn is
+  added, native replay retains the same runtime context, and image attachments
+  remain associated with the actual user turn. Other providers retain the
+  legacy system-prompt placement. The explicit
   `prompt_cache_breakpoint` remains attached to the stable `developer` content
   block. Plan persistence and restore behavior are unchanged.
 
