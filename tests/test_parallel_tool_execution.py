@@ -743,6 +743,165 @@ async def test_dsml_batch_is_dispatched_concurrently_and_replayed_in_order(
     assert [message["_nativeToolCallId"] for message in replay if message.get("_nativeToolCallId")] == call_ids
 
 
+# --- Gates around the batch that are not the tool declaration ---------------
+
+
+class _HookRuntime:
+    """Stand-in for the extension runtime with exactly one installed hook."""
+
+    def __init__(self, hook: str) -> None:
+        self.hook = hook
+        self.calls: list[str] = []
+
+    def has_hooks(self, name: str) -> bool:
+        return name == self.hook
+
+    async def call_before_tool(
+        self, tool_name: str, args: dict[str, Any], on_error: Any
+    ) -> tuple[dict[str, Any], str | None]:
+        self.calls.append(f"before-{tool_name}")
+        return args, None
+
+    async def call_after_tool(
+        self, tool_name: str, ok: bool, text: str, metadata: dict[str, Any] | None, on_error: Any
+    ) -> None:
+        self.calls.append(f"after-{tool_name}")
+
+
+class _UnanswerableRuntime:
+    """Extension runtime that cannot say whether hooks exist."""
+
+    def has_hooks(self, name: str) -> bool:
+        raise RuntimeError("runtime unavailable")
+
+
+def _two_grep_calls() -> list[dict[str, Any]]:
+    return [
+        {"tool": "grep", "args": {"pattern": "a"}, "toolCallId": "call-a"},
+        {"tool": "grep", "args": {"pattern": "b"}, "toolCallId": "call-b"},
+    ]
+
+
+def _two_grep_response() -> list[Any]:
+    return [
+        ChatResult(text="", raw={}, usage={}, native_tool_calls=[
+            {"id": "call-a", "name": "grep", "arguments": {"pattern": "a"}},
+            {"id": "call-b", "name": "grep", "arguments": {"pattern": "b"}},
+        ]),
+        ChatResult(text="done", raw={}, usage={}),
+        ChatResult(text="nothing more", raw={}, usage={}),
+    ]
+
+
+def test_renderer_capability_decides_whether_a_batch_may_overlap(tmp_path: Path) -> None:
+    agent, _provider = _codex_agent(tmp_path, [], tools=["grep"])
+    calls = _two_grep_calls()
+    # Both tools are declared parallel_safe, so the declaration alone allows it.
+    assert agent._batch_may_run_concurrently(calls) is True
+    # A consumer that tracks one active tool block forbids it, exactly like
+    # tools.maxParallelCalls: 1.
+    agent.set_tool_batch_concurrency_supported(False)
+    assert agent._batch_may_run_concurrently(calls) is False
+    agent.set_tool_batch_concurrency_supported(True)
+    assert agent._batch_may_run_concurrently(calls) is True
+
+
+@pytest.mark.asyncio
+async def test_renderer_without_interleaved_events_keeps_the_batch_sequential(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = _BarrierProbe(parties=2, timeout=1.0)
+    _use_probe(monkeypatch, probe)
+    agent, provider = _codex_agent(tmp_path, _two_grep_response(), tools=["grep"])
+    agent.set_tool_batch_concurrency_supported(False)
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent.prompt("read twice")
+
+    assert probe.max_active == 1, probe.log
+    assert not probe.overlapped, probe.log
+    assert [(event["type"], event["toolCallId"]) for event in events
+            if event["type"] in {"tool_call_start", "tool_call_end"}] == [
+        ("tool_call_start", "call-a"), ("tool_call_end", "call-a"),
+        ("tool_call_start", "call-b"), ("tool_call_end", "call-b"),
+    ]
+    assert [result["args"]["pattern"] for result in _tool_results(agent)] == ["a", "b"]
+    assert _replayed_outputs(provider) == [
+        ("function_call", "call-a"), ("function_call", "call-b"),
+        ("function_call_output", "call-a"), ("function_call_output", "call-b"),
+    ]
+
+
+def test_installed_extension_tool_hook_forbids_overlap(tmp_path: Path) -> None:
+    agent, _provider = _codex_agent(tmp_path, [], tools=["grep"])
+    agent._extension_runtime = _HookRuntime("tool.execute.before")  # type: ignore[assignment]
+    assert agent._batch_may_run_concurrently(_two_grep_calls()) is False
+    agent._extension_runtime = _HookRuntime("tool.execute.after")  # type: ignore[assignment]
+    assert agent._batch_may_run_concurrently(_two_grep_calls()) is False
+    # No hook installed: the declaration is enough again.
+    agent._extension_runtime = _HookRuntime("")  # type: ignore[assignment]
+    assert agent._batch_may_run_concurrently(_two_grep_calls()) is True
+
+
+def test_unanswerable_hook_query_forbids_overlap(tmp_path: Path) -> None:
+    # Serial dispatch is the cheaper failure mode when the question cannot be
+    # answered; an unknown hook state is never treated as "no hooks".
+    agent, _provider = _codex_agent(tmp_path, [], tools=["grep"])
+    agent._extension_runtime = _UnanswerableRuntime()  # type: ignore[assignment]
+    assert agent._batch_may_run_concurrently(_two_grep_calls()) is False
+
+
+@pytest.mark.asyncio
+async def test_extension_tool_hook_runs_and_keeps_the_batch_serial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = _BarrierProbe(parties=2, timeout=1.0)
+    _use_probe(monkeypatch, probe)
+    agent, _provider = _codex_agent(tmp_path, _two_grep_response(), tools=["grep"])
+    hooks = _HookRuntime("tool.execute.before")
+    agent._extension_runtime = hooks  # type: ignore[assignment]
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent.prompt("read twice")
+
+    # The hook really ran for both calls, so the restriction is about real hook
+    # execution, not an unused runtime object.
+    assert hooks.calls == ["before-grep", "before-grep"]
+    assert probe.max_active == 1, probe.log
+    assert not probe.overlapped, probe.log
+    assert not [event for event in events if event["type"] == "extension_load_error"]
+    assert [result["args"]["pattern"] for result in _tool_results(agent)] == ["a", "b"]
+
+
+@pytest.mark.asyncio
+async def test_request_parent_input_cannot_join_a_native_batch(tmp_path: Path) -> None:
+    # The control restriction reads CONTROL_TOOL_NAMES, so the third control tool
+    # is covered too: a turn that pauses for input cannot mix with other work.
+    agent, provider = _codex_agent(
+        tmp_path,
+        [
+            ChatResult(text="", raw={}, usage={}, native_tool_calls=[
+                {"id": "call-parent", "name": "request_parent_input", "arguments": {"question": "Continue?"}},
+                {"id": "call-a", "name": "read", "arguments": {"path": "a.txt"}},
+            ]),
+            ChatResult(text="repaired", raw={}, usage={}, stop_reason="stop"),
+        ],
+        tools=["read", "request_parent_input"],
+    )
+    (tmp_path / "a.txt").write_text("a\n", encoding="utf-8")
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent.prompt("ask and read")
+
+    assert any(event.get("reason") == "control_tool_in_native_batch" for event in events)
+    assert not [event for event in events if event["type"] == "tool_call_start"]
+    assert not _tool_results(agent)
+    assert len(provider.payloads) == 2
+
+
 # --- Single-call and text-only behaviour is unchanged ------------------------
 
 

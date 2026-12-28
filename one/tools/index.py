@@ -58,8 +58,9 @@ PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
 )
 
 #: Control-flow tools.  Classified separately from the concurrency policy: they
-#: remain single-call batches, which ``AgentSession._native_tool_calls`` already
-#: enforces for native provider output.
+#: remain single-call batches: ``AgentSession._native_tool_calls`` rejects a native
+#: batch that mixes one of these names with any other call, and it reads this exact
+#: set so the declaration and the validator cannot drift apart.
 CONTROL_TOOL_NAMES: frozenset[str] = frozenset({"finish", "ask_user", "request_parent_input"})
 
 

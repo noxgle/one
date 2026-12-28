@@ -83,6 +83,7 @@ from one.providers.openai_compatible import NONSTREAM_TIMEOUT_SEC, OpenAICompati
 from one.providers.registry import build_provider_registry
 from one.resources.extension_runtime import ExtensionContext, ExtensionRuntime, find_worktree
 from one.tools.index import (
+    CONTROL_TOOL_NAMES,
     EXECUTION_PARALLEL_SAFE,
     PROGRESS_SUMMARY_MAX_CHARS,
     PROGRESS_SUMMARY_TOOL_NAMES,
@@ -1022,6 +1023,11 @@ class AgentSession:
         #: so the provider replay keeps the original call order.  ``None`` when
         #: no concurrent batch is in flight.
         self._tool_result_window: dict[str, dict[str, Any] | None] | None = None
+        #: Whether this session's event consumer can render a batch whose
+        #: ``tool_call_start`` events precede its completions.  A consumer that
+        #: keeps a single active tool block cannot correlate that stream, so such
+        #: a host declares ``False`` and every native batch stays sequential.
+        self._concurrent_tool_batches_supported = True
         self._extension_ui_pending: dict[str, dict[str, Any]] = {}
         # Nudge instrumentation (Task C4 — measure, don't change behaviour).
         self._nudge_fires: int = 0
@@ -3457,11 +3463,56 @@ class AgentSession:
         except (TypeError, ValueError):
             return 1
 
+    def set_tool_batch_concurrency_supported(self, supported: bool) -> None:
+        """Declare whether this session's event consumer can render concurrency.
+
+        Bounded parallel dispatch changes the shape of the event stream, not only
+        the execution order: every ``tool_call_start`` of a concurrent batch can
+        arrive before any ``tool_call_end``.  A consumer that tracks a single
+        active tool block cannot correlate that stream, so its host declares the
+        capability here and batches stay sequential, exactly as with
+        ``tools.maxParallelCalls: 1``.
+        """
+        self._concurrent_tool_batches_supported = bool(supported)
+
+    def _extension_tool_hooks_installed(self) -> bool:
+        """True when user-supplied hook code wraps tool execution.
+
+        ``tool.execute.before`` can rewrite arguments or deny a call and
+        ``tool.execute.after`` observes the result; extension code runs with the
+        agent's permissions and may hold shared state.  Only the tool function
+        itself is audited for concurrency safety, so a batch with either hook
+        installed is dispatched serially.  A readonly session never invokes these
+        hooks, so it does not impose the restriction.
+        """
+        runtime = getattr(self, "_extension_runtime", None)
+        if runtime is None or self._is_readonly:
+            return False
+        for hook in ("tool.execute.before", "tool.execute.after"):
+            try:
+                if runtime.has_hooks(hook):
+                    return True
+            except Exception:
+                # A runtime that cannot answer the question is assumed to have
+                # hooks installed: serial dispatch is the cheaper failure mode.
+                return True
+        return False
+
     def _batch_may_run_concurrently(self, tool_calls: list[dict[str, Any]]) -> bool:
-        """True only when every call in the batch is declared parallel-safe."""
+        """True only when every call in this batch may actually overlap.
+
+        Four independent gates, all conservative: the configured bound, an
+        explicit ``parallel_safe`` declaration on every call, an event consumer
+        that can render interleaved tool events, and no extension hook wrapping
+        execution.  A batch that fails any gate runs sequentially in call order.
+        """
         if len(tool_calls) < 2:
             return False
         if self._max_parallel_tool_calls() < 2:
+            return False
+        if not self._concurrent_tool_batches_supported:
+            return False
+        if self._extension_tool_hooks_installed():
             return False
         return all(
             tool_execution_policy(call["tool"]) == EXECUTION_PARALLEL_SAFE
@@ -7347,10 +7398,28 @@ class AgentSession:
             {"id": call["toolCallId"], "name": call["tool"], "arguments": call["args"]}
             for call in normalized
         ]
-        controls = [call for call in normalized if call["tool"] in {"finish", "ask_user"}]
+        # The control declaration lives in the tool index so the validator and the
+        # advertised classification cannot drift into two different sets.
+        controls = [call for call in normalized if call["tool"] in CONTROL_TOOL_NAMES]
         if controls and len(normalized) != 1:
             self._emit({"type": "tool_call_parse_failed", "reason": "control_tool_in_native_batch", "count": len(normalized)})
             return [], True
+        # Provider call ids are truncated to the wire limit wherever a result is
+        # correlated back to a call.  Two distinct ids that share their first 128
+        # characters would carry two results under one correlation id, so a result
+        # could not be attributed to its call in any dispatch order.  Reject the
+        # batch instead of guessing, exactly as a conflicting id is rejected.
+        slot_owners: dict[str, str] = {}
+        for call in normalized:
+            slot = self._tool_result_slot_key(call["toolCallId"])
+            if slot in slot_owners:
+                self._emit({
+                    "type": "tool_call_parse_failed",
+                    "reason": "colliding_native_tool_call_ids",
+                    "toolCallId": slot,
+                })
+                return [], True
+            slot_owners[slot] = call["toolCallId"]
         return normalized, True
 
     def _parse_text_tool_calls(

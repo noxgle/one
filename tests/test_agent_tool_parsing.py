@@ -842,6 +842,34 @@ async def test_conflicting_native_ids_repair_without_execution(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_native_ids_colliding_after_truncation_repair_without_execution(tmp_path: Path):
+    # Two distinct provider ids that share their first 128 characters would both
+    # be correlated by the same normalized id, so a result could not be matched
+    # to its call.  The batch is rejected instead of guessed.
+    prefix = "c" * 128
+    auth = AuthStorage.in_memory()
+    auth.set_runtime_api_key("openai", "dummy")
+    registry = ModelRegistry.create(auth)
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    agent = AgentSession(SessionManager.in_memory(str(tmp_path)), SettingsManager.in_memory({"tools": {"maxSteps": 2}}), registry, _Loader(), model, "medium", tools=["bash"])
+    agent.providers = {"openai": _FakeProvider([
+        ChatResult(text="", raw={}, usage={}, native_tool_calls=[
+            {"id": prefix + "1", "name": "bash", "arguments": {"command": "true"}},
+            {"id": prefix + "2", "name": "bash", "arguments": {"command": "false"}},
+        ]), "repaired",
+    ])}
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+    await agent.prompt("go")
+    collisions = [event for event in events if event.get("reason") == "colliding_native_tool_call_ids"]
+    assert collisions
+    assert collisions[0]["toolCallId"] == prefix
+    assert not [event for event in events if event["type"] == "tool_call_start"]
+    assert not [message for message in agent.messages if message.get("role") == "toolResult"]
+
+
+@pytest.mark.asyncio
 async def test_tool_call_parses_string_args_for_bash(tmp_path: Path):
     auth = AuthStorage.in_memory()
     auth.set_runtime_api_key("openai", "dummy")

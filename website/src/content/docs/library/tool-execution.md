@@ -61,6 +61,28 @@ makes the whole batch sequential, in the original call order. That keeps the
 ordering of mixed batches exactly what it was before, instead of letting a
 mutation overtake a read.
 
+### Two more gates: the event consumer and extension hooks
+
+A declaration on the tool is not the whole decision. A batch also stays
+sequential when:
+
+- **The event consumer cannot render interleaved starts.** Concurrency changes
+  the event stream: every `tool_call_start` of a batch can arrive before any
+  `tool_call_end`. The TUI transcript journal keys its open tool blocks by
+  `toolCallId`, so it correlates that stream. The direct transcript (the default,
+  `tui.transcriptJournal: false`) keeps one active tool block and would finalize
+  the wrong one, so its runtime host declares the session incapable of concurrent
+  batches through `AgentSession.set_tool_batch_concurrency_supported` and the
+  batch runs sequentially. Headless, print, JSON, and RPC modes, and a TUI with
+  `tui.transcriptJournal: true`, keep the configured concurrency.
+- **Extension hooks wrap execution.** `tool.execute.before` can rewrite arguments
+  or deny a call and `tool.execute.after` observes the result. That code runs with
+  the agent's permissions and may hold shared state, while only the tool function
+  is audited for concurrency, so installing either hook keeps every batch serial.
+  A runtime that cannot answer whether a hook exists is treated as having one.
+
+Both gates fail closed: an unknown state means sequential dispatch.
+
 ### `tools.maxParallelCalls`
 
 ```json
@@ -99,7 +121,14 @@ model may emit.
 - **Observable events.** `tool_call_start` events arrive in call order. In a
   concurrent batch they no longer strictly alternate with `tool_call_end`
   events: a batch of three safe reads emits three starts before the first end.
-  Anything that assumed strict pairing must set `maxParallelCalls: 1`.
+  Anything that assumed strict pairing must set `maxParallelCalls: 1`, and the
+  default TUI transcript enforces it through the capability gate above.
+- **One correlation id per call.** Ids are truncated to their first 128 characters
+  wherever a result is matched back to a call. A native batch whose distinct ids
+  collide after that truncation is rejected - `tool_call_parse_failed` with reason
+  `colliding_native_tool_call_ids` - rather than dispatched with two calls sharing
+  one correlation id. The same rule keeps the control-tool restriction and the
+  declared control set (`CONTROL_TOOL_NAMES`) in one place.
 
 ### What is deliberately out of scope
 
@@ -125,8 +154,14 @@ tool batches, so a child may itself overlap two of its reads under
   `AgentSession._run_parallel_tool_batch`, and
   `AgentSession._append_tool_result_message` in `one/core/agent_session.py`.
 - Settings: `SettingsManager.get_tool_max_parallel_calls`.
+- Renderer capability: `TuiRuntimeHost._apply_tool_batch_concurrency_capability`
+  in `one/core/tui_runtime_host.py`, asserted in
+  `tests/test_tui_runtime_boundary.py`.
 - Tests: `tests/test_parallel_tool_execution.py` (overlap, bounds, replay order,
-  partial failure, abort and budget boundaries, control tools, the DSML path).
+  partial failure, abort and budget boundaries, control tools, the DSML path,
+  the renderer capability gate, and extension hooks) and
+  `tests/test_agent_tool_parsing.py` (malformed, conflicting, and
+  post-normalization colliding call ids).
   The overlap assertions use real threads with a shared barrier rather than
   timing: a barrier can only be crossed if the calls really overlap.
 - Generated inventories: [Built-in tools reference](../reference/tools.md) lists

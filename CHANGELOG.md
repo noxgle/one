@@ -31,18 +31,31 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   call order but no longer strictly alternate with `tool_call_end` inside a concurrent
   batch, so the two existing abort/budget pairing tests now pin
   `maxParallelCalls: 1`; `tests/test_parallel_tool_execution.py` covers the concurrent
-  contract (19 tests) with barrier-synchronized threads and explicit event rendezvous
+  contract (25 tests) with barrier-synchronized threads and explicit event rendezvous
   instead of timing assertions: a boundary test waits until a call has really started
   before it requests the abort or exhausts the budget, so it never pins which call wins
   a scheduling race (the first draft of that assertion failed on the CI Python 3.13
   runner and was replaced by the data dependency).
+  Review follow-ups on the same issue: a batch also stays sequential when its event
+  consumer cannot render interleaved `tool_call_start` events - the default TUI
+  transcript keeps a single active tool block, so `TuiRuntimeHost` declares the
+  session incapable of concurrent batches (`AgentSession.set_tool_batch_concurrency_supported`)
+  while the transcript journal (`tui.transcriptJournal: true`), headless, print, JSON and
+  RPC keep them - and when a user-installed `tool.execute.before`/`tool.execute.after`
+  extension hook wraps execution, because only the tool function is audited for
+  concurrency (an extension runtime that cannot answer the question is treated as
+  having hooks). Distinct provider call ids that collide after the 128-character id
+  truncation are now rejected (`tool_call_parse_failed`, reason
+  `colliding_native_tool_call_ids`) instead of sharing one correlation id, and the
+  native-batch control check reads `CONTROL_TOOL_NAMES` instead of a hardcoded pair, so
+  `request_parent_input` is enforced like `finish` and `ask_user`.
   The new [tool execution](website/src/content/docs/library/tool-execution.md) page
   separates native batching, parallel tool execution and Task DAG/subagent
   concurrency, and the generated `reference/tools.md` prints each tool's declared
-  policy. Verification on 2026-12-28: the full ONE suite `4653 passed, 2 skipped in
-  738.67 s` (previous recorded baseline `4634 passed, 2 skipped in 716.72 s`: 19 more
-  tests, nothing removed), FONE `546 passed, 14 deselected in 28.91 s`, `fone-rpc`
-  `165 passed in 4.21 s`, `.venv/bin/ruff check .` and `git diff --check` clean, and the
+  policy. Verification on 2026-12-28: the full ONE suite `4661 passed, 2 skipped in
+  717.14 s` (baseline before this issue: `4634 passed, 2 skipped in 716.72 s`; 27 more
+  tests, nothing removed), FONE `546 passed, 14 deselected in 28.44 s`, `fone-rpc`
+  `165 passed in 4.35 s`, `.venv/bin/ruff check .` and `git diff --check` clean, and the
   regenerated TUI snapshots show only the sidebar version line. The Astro portal build and
   `npm run check:links` require Node.js 22.23.4+ and were not run on this host (Node 20);
   the docs CI runs them.

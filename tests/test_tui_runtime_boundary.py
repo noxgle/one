@@ -192,6 +192,29 @@ def test_host_sidebar_projects_context_known_from_verified_window() -> None:
     assert host._sidebar()["contextKnown"] is True
 
 
+def test_host_declares_tool_batch_capability_from_the_journal_setting(tmp_path) -> None:
+    from tests.support.tui import _mk_app_session
+
+    # Constructing the host subscribes it to the session, which is where the
+    # renderer capability is declared.
+    direct = _mk_app_session(tmp_path)
+    assert direct._concurrent_tool_batches_supported is True
+    TuiRuntimeHost(SimpleNamespace(session=direct), None)
+    # tui.transcriptJournal defaults to false and the direct transcript keeps one
+    # active tool block, so this session must keep native batches sequential.
+    assert direct._concurrent_tool_batches_supported is False
+
+    journaled = _mk_app_session(tmp_path, settings_override={"tui": {"transcriptJournal": True}})
+    TuiRuntimeHost(SimpleNamespace(session=journaled), None)
+    # The journal keys its open tool blocks by toolCallId, so it correlates an
+    # interleaved start/end stream and keeps the configured concurrency.
+    assert journaled._concurrent_tool_batches_supported is True
+
+    # A session without the declaration API is not a reason to fail the binding.
+    legacy = SimpleNamespace(subscribe=lambda _cb: (lambda: None), settings_manager=SimpleNamespace())
+    TuiRuntimeHost(SimpleNamespace(session=legacy), None)
+
+
 @pytest.mark.asyncio
 async def test_tui_facade_worker_is_off_ui_thread_and_exposes_no_live_runtime() -> None:
     created: list[_TuiAdapter] = []

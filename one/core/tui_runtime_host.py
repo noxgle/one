@@ -721,6 +721,7 @@ class TuiRuntimeHost:
         # axis is disabled; and the transport must exist before approval is on.
         session.pending_approval_closer = self._close_waits
         self._apply_control_state(session)
+        self._apply_tool_batch_concurrency_capability(session)
 
         def forwarded(event: dict[str, Any]) -> None:
             if self._epoch != epoch or self._session() is not session:
@@ -796,6 +797,21 @@ class TuiRuntimeHost:
         set_autonomy = getattr(session, "set_agent_autonomous", None)
         if callable(set_autonomy):
             set_autonomy(bool(autonomous))
+
+    def _apply_tool_batch_concurrency_capability(self, session: Any) -> None:
+        """Declare whether this renderer can show a concurrent tool batch.
+
+        Bounded parallel dispatch (Issue #98) can emit every ``tool_call_start``
+        of a batch before any completion.  The transcript journal keys its open
+        tool blocks by ``toolCallId``, so it correlates that stream correctly.
+        The direct transcript keeps one active tool block and would finalize the
+        wrong one, so with the journal disabled the session must keep native
+        batches sequential.
+        """
+        setter = getattr(session, "set_tool_batch_concurrency_supported", None)
+        if not callable(setter):
+            return
+        setter(self._journal_enabled())
 
     def _schedule_sidebar_refresh(self, epoch: int) -> None:
         """Coalesce owner-loop context/stat refreshes during a busy turn.
