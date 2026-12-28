@@ -11807,6 +11807,7 @@ if TEXTUAL_AVAILABLE:
                     reason = {
                         "malformed_native_tool_call": "malformed native tool call",
                         "conflicting_native_tool_call_id": "conflicting native tool-call ID",
+                        "colliding_native_tool_call_ids": "tool-call IDs collide after ID normalization",
                         "control_tool_in_native_batch": "control tool in native batch",
                     }.get(event.get("reason"), "invalid tool-call candidate")
                     self._write(f"[Tool] {reason}; no tool was executed.", "warn")

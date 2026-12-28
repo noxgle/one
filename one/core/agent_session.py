@@ -82,7 +82,15 @@ from one.providers.native_compaction import NativeCompactionProtocolError
 from one.providers.openai_compatible import NONSTREAM_TIMEOUT_SEC, OpenAICompatibleAdapter
 from one.providers.registry import build_provider_registry
 from one.resources.extension_runtime import ExtensionContext, ExtensionRuntime, find_worktree
-from one.tools.index import PROGRESS_SUMMARY_MAX_CHARS, PROGRESS_SUMMARY_TOOL_NAMES, all_tools, native_tool_definitions
+from one.tools.index import (
+    CONTROL_TOOL_NAMES,
+    EXECUTION_PARALLEL_SAFE,
+    PROGRESS_SUMMARY_MAX_CHARS,
+    PROGRESS_SUMMARY_TOOL_NAMES,
+    all_tools,
+    native_tool_definitions,
+    tool_execution_policy,
+)
 from one.tools.plan import plan_tool, render_plan
 
 # Set only while an approval callback is being invoked.  Callbacks are shared
@@ -384,6 +392,11 @@ def _entry_payload(entry: Any) -> dict[str, Any]:
 def _effective_context_window(model: ModelInfo | None) -> int:
     """Effective *input* budget, bounded by endpoint ceilings and output reserve."""
     return resolve_context_budget(model).input_budget
+
+
+#: Boundary kind recorded when a tool batch stopped because the turn was aborted.
+#: Budget boundary kinds come from ``AgentSession._budget_exceeded``.
+_ABORT_BATCH_BOUNDARY = "abort"
 
 
 class _AbortSignal(Exception):
@@ -1006,6 +1019,15 @@ class AgentSession:
         self._last_output_request: dict[str, Any] | None = None
         self._active_bash_tasks: set[asyncio.Task] = set()
         self._active_tool_tasks: set[asyncio.Task] = set()
+        #: Tool results of one concurrently dispatched batch, buffered by call id
+        #: so the provider replay keeps the original call order.  ``None`` when
+        #: no concurrent batch is in flight.
+        self._tool_result_window: dict[str, dict[str, Any] | None] | None = None
+        #: Whether this session's event consumer can render a batch whose
+        #: ``tool_call_start`` events precede its completions.  A consumer that
+        #: keeps a single active tool block cannot correlate that stream, so such
+        #: a host declares ``False`` and every native batch stays sequential.
+        self._concurrent_tool_batches_supported = True
         self._extension_ui_pending: dict[str, dict[str, Any]] = {}
         # Nudge instrumentation (Task C4 — measure, don't change behaviour).
         self._nudge_fires: int = 0
@@ -3419,6 +3441,192 @@ class AgentSession:
             }
         )
 
+    # --- Bounded parallel dispatch of one native tool batch (Issue #98) -------
+    #
+    # One model response may return several native tool calls.  The batch
+    # protocol is unchanged: it is still one assistant turn, every accepted call
+    # yields exactly one tool result, and the provider replay keeps the original
+    # call order with the original toolCallId correlation.  Only the execution of
+    # a batch whose every call is declared ``parallel_safe`` may overlap, bounded
+    # by ``tools.maxParallelCalls``.  A batch that contains a serial, mutating,
+    # control-flow, MCP, or undeclared tool stays fully sequential, so a mixed
+    # batch can never surprise the model with reordered side effects.
+
+    def _max_parallel_tool_calls(self) -> int:
+        getter = getattr(self.settings_manager, "get_tool_max_parallel_calls", None)
+        if not callable(getter):
+            # A settings object without the knob keeps the pre-existing behaviour:
+            # sequential dispatch rather than a guessed fan-out.
+            return 1
+        try:
+            return max(1, int(getter()))
+        except (TypeError, ValueError):
+            return 1
+
+    def set_tool_batch_concurrency_supported(self, supported: bool) -> None:
+        """Declare whether this session's event consumer can render concurrency.
+
+        Bounded parallel dispatch changes the shape of the event stream, not only
+        the execution order: every ``tool_call_start`` of a concurrent batch can
+        arrive before any ``tool_call_end``.  A consumer that tracks a single
+        active tool block cannot correlate that stream, so its host declares the
+        capability here and batches stay sequential, exactly as with
+        ``tools.maxParallelCalls: 1``.
+        """
+        self._concurrent_tool_batches_supported = bool(supported)
+
+    def _extension_tool_hooks_installed(self) -> bool:
+        """True when user-supplied hook code wraps tool execution.
+
+        ``tool.execute.before`` can rewrite arguments or deny a call and
+        ``tool.execute.after`` observes the result; extension code runs with the
+        agent's permissions and may hold shared state.  Only the tool function
+        itself is audited for concurrency safety, so a batch with either hook
+        installed is dispatched serially.  A readonly session never invokes these
+        hooks, so it does not impose the restriction.
+        """
+        runtime = getattr(self, "_extension_runtime", None)
+        if runtime is None or self._is_readonly:
+            return False
+        for hook in ("tool.execute.before", "tool.execute.after"):
+            try:
+                if runtime.has_hooks(hook):
+                    return True
+            except Exception:
+                # A runtime that cannot answer the question is assumed to have
+                # hooks installed: serial dispatch is the cheaper failure mode.
+                return True
+        return False
+
+    def _batch_may_run_concurrently(self, tool_calls: list[dict[str, Any]]) -> bool:
+        """True only when every call in this batch may actually overlap.
+
+        Four independent gates, all conservative: the configured bound, an
+        explicit ``parallel_safe`` declaration on every call, an event consumer
+        that can render interleaved tool events, and no extension hook wrapping
+        execution.  A batch that fails any gate runs sequentially in call order.
+        """
+        if len(tool_calls) < 2:
+            return False
+        if self._max_parallel_tool_calls() < 2:
+            return False
+        if not self._concurrent_tool_batches_supported:
+            return False
+        if self._extension_tool_hooks_installed():
+            return False
+        return all(
+            tool_execution_policy(call["tool"]) == EXECUTION_PARALLEL_SAFE
+            for call in tool_calls
+        )
+
+    def _begin_tool_result_window(self, tool_calls: list[dict[str, Any]]) -> None:
+        """Hold this batch's tool results so they commit in provider-call order.
+
+        Keys use the same normalization ``_run_tool_call`` applies to a supplied
+        call id, so the lookup and the stored id cannot disagree.
+        """
+        self._tool_result_window = {self._tool_result_slot_key(call["toolCallId"]): None for call in tool_calls}
+
+    @staticmethod
+    def _tool_result_slot_key(tool_call_id: Any) -> str:
+        return str(tool_call_id or "").strip()[:128]
+
+    def _append_tool_result_message(self, msg: dict[str, Any], tool_call_id: str | None) -> None:
+        """Commit one tool result, or hold it when a batch must replay in order.
+
+        Concurrent calls finish in completion order while ``messages`` and the
+        provider replay must show them in the order the provider asked for them.
+        A call id that is not part of the open window, or a second result for the
+        same id, falls back to the ordinary append so no result can be dropped.
+        """
+        window = self._tool_result_window
+        slot = self._tool_result_slot_key(tool_call_id) if tool_call_id else ""
+        if window is not None and slot and slot in window and window[slot] is None:
+            window[slot] = msg
+            return
+        self.messages.append(msg)
+        self.session_manager.append_message(msg)
+
+    def _flush_tool_result_window(self) -> None:
+        """Commit the held tool results in call order and close the window."""
+        window, self._tool_result_window = self._tool_result_window, None
+        if not window:
+            return
+        for msg in window.values():
+            if msg is None:
+                # A call whose execution never completed leaves no result, which
+                # is exactly what a sequential batch does when abort stops it.
+                continue
+            self.messages.append(msg)
+            self.session_manager.append_message(msg)
+
+    def _tool_batch_boundary_assistant(self, boundary: tuple[str, str]) -> dict[str, Any]:
+        """Turn a batch stop condition into the assistant message that ends the turn."""
+        kind, message = boundary
+        if kind == _ABORT_BATCH_BOUNDARY:
+            return self._abort_assistant_message()
+        self._emit({"type": "budget_exceeded", "kind": kind, "message": message})
+        return self._budget_exceeded_assistant_message(message)
+
+    async def _run_parallel_tool_batch(
+        self,
+        tool_calls: list[dict[str, Any]],
+        *,
+        native_batch: bool,
+        tool_timeout_sec: int | None,
+    ) -> tuple[list[dict[str, Any]], tuple[str, str] | None]:
+        """Run one batch of declared parallel-safe calls under a bounded semaphore.
+
+        Returns one payload per accepted call in the original call order plus a
+        stop condition when a boundary stopped the batch: ``(_ABORT_BATCH_BOUNDARY,
+        "")`` or the ``(kind, message)`` of a exceeded budget.
+
+        Abort, timeout, approval, tool-policy and budget checks stay inside
+        ``_run_tool_call``.  A call that had not started when a boundary was
+        reached is recorded as a cancelled result instead of being dropped, so the
+        committed batch still holds one result per accepted call.  Unfinished calls
+        are cancelled and joined here, so no background task outlives the batch.
+        """
+        semaphore = asyncio.Semaphore(max(1, self._max_parallel_tool_calls()))
+        results: list[dict[str, Any] | None] = [None] * len(tool_calls)
+        boundary: list[tuple[str, str]] = []
+
+        async def run_one(index: int) -> None:
+            tool_call = tool_calls[index]
+            async with semaphore:
+                # The boundary is re-checked at the moment this call would start,
+                # so a call queued behind the semaphore never runs after an abort
+                # or a budget limit.
+                budget_hit = None if self._abort_requested else self._budget_exceeded()
+                if self._abort_requested or budget_hit is not None:
+                    boundary.append((_ABORT_BATCH_BOUNDARY, "") if self._abort_requested else budget_hit)
+                    results[index] = self._record_cancelled_tool_call(
+                        tool_call, native_batch=native_batch, aborted=self._abort_requested,
+                    )
+                    return
+                results[index] = await self._run_tool_call(
+                    tool_call["tool"], tool_call["args"], timeout_sec=tool_timeout_sec,
+                    tool_call_id=tool_call.get("toolCallId"),
+                    native_replay_call_id=tool_call["toolCallId"] if native_batch else None,
+                )
+
+        self._begin_tool_result_window(tool_calls)
+        tasks = [asyncio.create_task(run_one(index)) for index in range(len(tool_calls))]
+        try:
+            # Cancellation of the owning prompt still propagates: a cancelled
+            # child re-raises here exactly as in the sequential loop.
+            await asyncio.gather(*tasks)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            self._flush_tool_result_window()
+        return (
+            [payload for payload in results if payload is not None],
+            boundary[0] if boundary else None,
+        )
+
     async def _run_tool_call(
         self,
         tool_name: str,
@@ -3504,8 +3712,7 @@ class AgentSession:
                 }
                 if native_replay_call_id:
                     msg["_nativeToolCallId"] = native_replay_call_id
-                self.messages.append(msg)
-                self.session_manager.append_message(msg)
+                self._append_tool_result_message(msg, tool_call_id)
                 rejected_args = _sanitise_tool_args(tool_name, args)
                 self._emit({"type": "tool_approval_rejected", "tool": tool_name, "args": rejected_args, "reason": reason, "toolCallId": tool_call_id, **self.approval_source_fields()})
                 # Keep durable raw output out of runtime events.
@@ -3544,8 +3751,7 @@ class AgentSession:
                 }
                 if native_replay_call_id:
                     msg["_nativeToolCallId"] = native_replay_call_id
-                self.messages.append(msg)
-                self.session_manager.append_message(msg)
+                self._append_tool_result_message(msg, tool_call_id)
                 # Sanitise sensitive arguments in both rejection events.
                 rej_args = _sanitise_tool_args(tool_name, args)
                 if tool_name == "read_image":
@@ -3758,8 +3964,7 @@ class AgentSession:
         }
         if native_replay_call_id:
             msg["_nativeToolCallId"] = native_replay_call_id
-        self.messages.append(msg)
-        self.session_manager.append_message(msg)
+        self._append_tool_result_message(msg, tool_call_id)
         if tool_name == "finish" and payload.get("ok"):
             # finish is a terminal task boundary: the handoff must not leak
             # into the next task.  The audit entry stays in the session.
@@ -7193,10 +7398,28 @@ class AgentSession:
             {"id": call["toolCallId"], "name": call["tool"], "arguments": call["args"]}
             for call in normalized
         ]
-        controls = [call for call in normalized if call["tool"] in {"finish", "ask_user"}]
+        # The control declaration lives in the tool index so the validator and the
+        # advertised classification cannot drift into two different sets.
+        controls = [call for call in normalized if call["tool"] in CONTROL_TOOL_NAMES]
         if controls and len(normalized) != 1:
             self._emit({"type": "tool_call_parse_failed", "reason": "control_tool_in_native_batch", "count": len(normalized)})
             return [], True
+        # Provider call ids are truncated to the wire limit wherever a result is
+        # correlated back to a call.  Two distinct ids that share their first 128
+        # characters would carry two results under one correlation id, so a result
+        # could not be attributed to its call in any dispatch order.  Reject the
+        # batch instead of guessing, exactly as a conflicting id is rejected.
+        slot_owners: dict[str, str] = {}
+        for call in normalized:
+            slot = self._tool_result_slot_key(call["toolCallId"])
+            if slot in slot_owners:
+                self._emit({
+                    "type": "tool_call_parse_failed",
+                    "reason": "colliding_native_tool_call_ids",
+                    "toolCallId": slot,
+                })
+                return [], True
+            slot_owners[slot] = call["toolCallId"]
         return normalized, True
 
     def _parse_text_tool_calls(
@@ -7256,8 +7479,7 @@ class AgentSession:
         }
         if native_batch:
             msg["_nativeToolCallId"] = tool_call["toolCallId"]
-        self.messages.append(msg)
-        self.session_manager.append_message(msg)
+        self._append_tool_result_message(msg, tool_call["toolCallId"])
         runtime_payload = _sanitise_runtime_tool_payload(payload)
         self._emit({
             "type": "tool_call_start",
@@ -8097,37 +8319,47 @@ class AgentSession:
                                         assistant_id = self.session_manager.append_message(assistant)
                                         self._commit_native(assistant_id)
                                     terminal_payload: dict[str, Any] | None = None
-                                    for call_index, tool_call in enumerate(tool_calls):
-                                        budget_hit = None if self._abort_requested else self._budget_exceeded()
-                                        if self._abort_requested or budget_hit is not None:
-                                            aborted = self._abort_requested
-                                            # A native replay must have one output per accepted
-                                            # call even when a terminal condition stops the batch.
-                                            for skipped in tool_calls[call_index:]:
-                                                tool_results.append(self._record_cancelled_tool_call(
-                                                    skipped, native_batch=native_batch, aborted=aborted,
-                                                ))
-                                            if aborted:
-                                                final_assistant = self._abort_assistant_message()
-                                            else:
-                                                assert budget_hit is not None
-                                                kind, message = budget_hit
-                                                self._emit({"type": "budget_exceeded", "kind": kind, "message": message})
-                                                final_assistant = self._budget_exceeded_assistant_message(message)
-                                            break
-                                        # spawn_subagent owns its child watchdog timeout.  Do not
-                                        # pass the normal tools.timeoutSec into it: direct callers
-                                        # may still pass timeout_sec as an intentional child override.
-                                        sub_timeout = None if tool_call["tool"] in {"ask_user", "spawn_subagent", "task_graph_create", "request_parent_input"} else tool_timeout_sec
-                                        tool_payload = await self._run_tool_call(
-                                            tool_call["tool"], tool_call["args"], timeout_sec=sub_timeout,
-                                            tool_call_id=tool_call.get("toolCallId"),
-                                            native_replay_call_id=tool_call["toolCallId"] if native_batch else None,
+                                    if self._batch_may_run_concurrently(tool_calls):
+                                        # Every call in this batch is a declared local read, so the
+                                        # calls may overlap under tools.maxParallelCalls.  The batch
+                                        # is still committed in the original provider-call order.
+                                        batch_results, batch_boundary = await self._run_parallel_tool_batch(
+                                            tool_calls, native_batch=native_batch,
+                                            tool_timeout_sec=tool_timeout_sec,
                                         )
-                                        tool_results.append(tool_payload)
-                                        if tool_call["tool"] == "finish" and tool_payload.get("ok"):
-                                            terminal_payload = tool_payload
+                                        tool_results.extend(batch_results)
+                                        if batch_boundary is not None:
+                                            final_assistant = self._tool_batch_boundary_assistant(batch_boundary)
                                             break
+                                    else:
+                                        for call_index, tool_call in enumerate(tool_calls):
+                                            budget_hit = None if self._abort_requested else self._budget_exceeded()
+                                            if self._abort_requested or budget_hit is not None:
+                                                boundary = (
+                                                    (_ABORT_BATCH_BOUNDARY, "") if self._abort_requested else budget_hit
+                                                )
+                                                # A native replay must have one output per accepted
+                                                # call even when a terminal condition stops the batch.
+                                                for skipped in tool_calls[call_index:]:
+                                                    tool_results.append(self._record_cancelled_tool_call(
+                                                        skipped, native_batch=native_batch,
+                                                        aborted=boundary[0] == _ABORT_BATCH_BOUNDARY,
+                                                    ))
+                                                final_assistant = self._tool_batch_boundary_assistant(boundary)
+                                                break
+                                            # spawn_subagent owns its child watchdog timeout.  Do not
+                                            # pass the normal tools.timeoutSec into it: direct callers
+                                            # may still pass timeout_sec as an intentional child override.
+                                            sub_timeout = None if tool_call["tool"] in {"ask_user", "spawn_subagent", "task_graph_create", "request_parent_input"} else tool_timeout_sec
+                                            tool_payload = await self._run_tool_call(
+                                                tool_call["tool"], tool_call["args"], timeout_sec=sub_timeout,
+                                                tool_call_id=tool_call.get("toolCallId"),
+                                                native_replay_call_id=tool_call["toolCallId"] if native_batch else None,
+                                            )
+                                            tool_results.append(tool_payload)
+                                            if tool_call["tool"] == "finish" and tool_payload.get("ok"):
+                                                terminal_payload = tool_payload
+                                                break
                                     if terminal_payload is not None:
                                         # Terminal tool: end the turn with the summary as the
                                         # final assistant message; no further provider calls.

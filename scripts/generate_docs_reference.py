@@ -63,11 +63,16 @@ Schemas below are provider-facing native JSON schemas; prompt syntax is listed
 separately and is not a substitute for execution validation. Availability depends
 on policy, mode and configuration. MCP and extension tools are dynamic and are
 not included. Defaults mark `DEFAULT_TOOL_NAMES`, not guaranteed availability.
+`Execution policy` is the declared concurrency safety of one native tool batch:
+`parallel_safe` may overlap with other calls of the same batch, `serial` may not,
+and `control` marks the tools that end or pause the turn. See
+[tool execution](../library/tool-execution.md).
 Consult `one/core/agent_session.py` and each implementation for execution semantics.
 """]
     for name, tool in all_tools.items():
         tools.append(f"## {name}\n\n{tool.description}\n\nDefault list: "
                      f"{'yes' if name in DEFAULT_TOOL_NAMES else 'no'}.\n\n"
+                     f"Execution policy: `{tool.execution_policy}`.\n\n"
                      f"Prompt syntax: `{TOOL_ARG_SCHEMAS.get(name, '(not declared)')}`\n\n"
                      "```json\n" + json.dumps(tool.schema, indent=2, ensure_ascii=False) + "\n```\n")
     write("tools", "Built-in tools reference", "\n".join(tools))
