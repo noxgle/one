@@ -119,7 +119,7 @@ async def test_codex_runtime_instructions_do_not_steal_image_message(
     """Runtime instructions stay outside input, so images attach to the real user turn."""
     storage_dir = str(tmp_path / "store")
     image_ref = import_image(storage_dir, str(png_path))
-    runtime_context = "<system-reminder>\\n# Active Plan\\n[>] inspect\\n</system-reminder>"
+    runtime_context = "<system-reminder>\n# Active Plan\n[>] inspect\n</system-reminder>"
 
     payload = CodexResponsesAdapter()._build_payload(
         "gpt-6.2-sol",
