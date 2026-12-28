@@ -39,7 +39,7 @@ async def test_system_prompt_includes_header_tools_and_project_context(tmp_path:
 
     # Tools listed with arg schemas.
     assert "- read {path, offset?, limit?, progress_summary?}" in prompt
-    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, background?, progress_summary?}" in prompt
     assert "- grep {pattern, path?, progress_summary?}" in prompt
     assert "- finish {summary, goal_success, report?}" in prompt
 

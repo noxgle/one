@@ -72,13 +72,13 @@ Prompt syntax: `{path}  # read an image file and return its content as a base64-
 
 ## bash
 
-Execute bash commands
+Execute bash commands. Default: bounded wait for the command. background:true = tracked background process group: returns at once with its PID and log path, and ONE terminates that group at the session boundary.
 
 Default list: yes.
 
 Execution policy: `serial`.
 
-Prompt syntax: `{command, timeout?, progress_summary?}  # timeout in seconds; default if omitted`
+Prompt syntax: `{command, timeout?, background?, progress_summary?}  # timeout in seconds; default if omitted; background:true = tracked background launch (PID and log path reported; group terminated at the session boundary)`
 
 ```json
 {
@@ -91,6 +91,10 @@ Prompt syntax: `{command, timeout?, progress_summary?}  # timeout in seconds; de
     "timeout": {
       "type": "integer",
       "minimum": 1
+    },
+    "background": {
+      "type": "boolean",
+      "description": "Start a tracked background process group."
     }
   },
   "required": [

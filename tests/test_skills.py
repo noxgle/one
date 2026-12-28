@@ -421,7 +421,10 @@ async def test_session_invoke_skill(tmp_path):
     auth = AuthStorage.in_memory()
     auth.set_runtime_api_key("openai", "dummy")
     registry = ModelRegistry.create(auth)
-    model = registry.find("openai", "gpt-4") or ModelInfo(provider="openai", id="gpt-4")
+    # Skill wiring is what this asserts, not the context-budget gate: gpt-4's 8192
+    # window sits exactly on the sendability edge of the default prompt, so the
+    # session here gets a model with normal headroom.
+    model = registry.find("openai", "gpt-4.1") or ModelInfo(provider="openai", id="gpt-4.1")
     mock_provider = _TestProvider()
 
     session = AgentSession(
@@ -516,7 +519,10 @@ async def test_invoke_skill_calls_provider_and_no_duplicate(tmp_path):
     auth = AuthStorage.in_memory()
     auth.set_runtime_api_key("openai", "dummy")
     registry = ModelRegistry.create(auth)
-    model = registry.find("openai", "gpt-4") or ModelInfo(provider="openai", id="gpt-4")
+    # Skill wiring is what this asserts, not the context-budget gate: gpt-4's 8192
+    # window sits exactly on the sendability edge of the default prompt, so the
+    # session here gets a model with normal headroom.
+    model = registry.find("openai", "gpt-4.1") or ModelInfo(provider="openai", id="gpt-4.1")
     mock_provider = _TestProvider()
 
     session = AgentSession(

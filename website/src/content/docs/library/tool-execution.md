@@ -11,6 +11,7 @@ none of them replaces another.
 | Native tool batching | Nothing by itself: several tool calls in one model response, validated and replayed as one batch | The model | One batch per assistant turn |
 | Bounded parallel tool execution | Direct tool calls inside one batch, when every call is declared `parallel_safe` | Explicit tool metadata plus `tools.maxParallelCalls` | `tools.maxParallelCalls` |
 | Task DAG and subagents | Whole child agent sessions, each with its own model loop and tools | `spawn_subagent`, `task_graph_create` | `subagents.maxConcurrent`, optional per-graph `maxConcurrent` |
+| Tracked background processes | One long-running command the agent started, owned as a process group | The model asks for it with `bash` `background: true`; the session owns its lifecycle | The session boundary, plus a per-call timeout when it is used |
 
 ## Native tool batching
 
@@ -137,6 +138,69 @@ interaction has not been audited are not parallelized. The model cannot opt a
 tool in, cannot raise the bound, and does not need a new call format; it just
 emits several calls, as before.
 
+## Tracked background processes
+
+A coding agent has to be able to run the software it is developing: a
+development or test server, a local database, a file watcher. ONE allows those,
+and only those, when it owns their lifecycle. The rule is not "no background
+processes"; it is "no background process without an owner".
+
+### The shell tool has two modes
+
+By default `bash` waits for the command and captures its output, bounded by the
+tool timeout. `background: true` does not wait: the command is started as its
+own process session (`start_new_session=True`), its stdout and stderr are
+redirected into one log file, and the result reports everything needed to
+manage it:
+
+- `processId` - the id this session tracks it under,
+- `pid` and `pgid` - the process and its process group,
+- `logPath` - the file that holds the output, also `fullOutputPath`,
+- `status` - `running` or `exited`. A short startup probe decides it, so a
+  service that dies instantly is reported as a failure and not as a success. A
+  tracked launch leads its own process group, so liveness is decided for the
+  whole group and not only for its leader: a leader that exits first while a
+  child it started stays inside the group is still a running tracked process.
+  The group is also what is signalled during escalation.
+- the log tail, so the first failure is visible in the tool result.
+
+Startup readiness is then inspected with ordinary tools: `kill -0 -<pgid>` for
+the group (`kill -0 <pid>` checks only the leader), or `read` on the reported log
+path. Polling needs a deadline; an unbounded wait is still prohibited.
+
+### Who owns the process
+
+`BackgroundProcessRegistry` in `one/core/background_processes.py` is created
+lazily per session and holds only the groups this session started. It
+terminates what it owns: `SIGTERM` to the process group, a bounded grace window
+(2 s), then `SIGKILL`; escalation is decided from the group, so a member that
+traps `SIGTERM` does not survive cleanup. `AgentSession.abort()` stops the groups
+while the session stays open, and `AgentSession.dispose()` runs the same cleanup
+with the registry closed at the session boundary - session close or switch,
+TUI/CLI exit, RPC session teardown, subagent teardown - and a process-exit net
+repeats it for anything still running. A tracked group therefore never outlives
+the agent, and a group the agent did not start is never signalled.
+
+The foreground path keeps its own guarantee, which is what makes the tracked
+mode necessary: `bash` already runs each command in a new process session and
+kills the whole group on timeout or cancellation. A command that backgrounds a
+child with a bare `&` while its output stays on the pipe makes the shell call
+wait for that child, so the timeout eventually kills the child too. The timeout
+result now says so instead of letting the agent re-read it as a mystery.
+
+What is deliberately not provided is a general supervisor: there is no restart,
+no health checking, no dependency ordering, and no way to launch a process the
+runtime does not track. `background: true` without a registry is refused rather
+than silently detached, and one session may hold at most 16 tracked groups; past
+that the launch fails with an instruction to stop one first.
+
+Persistent services - something meant to keep running after the session - are a
+user decision, not an agent default. The runtime offers no untracked launch path
+that would quietly create one, and the shared prompt keeps the rules that still
+apply: a detached process is not to be started unnecessarily, readiness is
+checked by polling with a deadline, and temporary processes are stopped when the
+task no longer needs them.
+
 ## Task DAG and subagent concurrency
 
 `spawn_subagent` and `task_graph_create` run child agents, not tool calls. Their
@@ -164,6 +228,18 @@ tool batches, so a child may itself overlap two of its reads under
   post-normalization colliding call ids).
   The overlap assertions use real threads with a shared barrier rather than
   timing: a barrier can only be crossed if the calls really overlap.
+- Background process lifecycle: `one/core/background_processes.py`
+  (`BackgroundProcessRegistry`, `ManagedProcess`, `process_log_dir`),
+  `AgentSession._background_process_registry` and `AgentSession.dispose`, and
+  `one/tools/bash.py` (`bash_tool(background=...)`).
+  `tests/test_background_processes.py` starts real processes and asserts that a
+  timeout, a cancellation, a termination, and a session dispose each remove the
+  group the agent started while leaving an unrelated group running; it also pins
+  the shared prompt policy in both prompt locations.
+- Shared prompt policy: `_MANAGED_PROCESS_POLICY_LINES` in
+  `one/resources/resource_loader.py`, injected through `_apply_prompt_placeholders`
+  into `_BASE_PROMPT` (`RESOURCE CONTROL`) and `_PRESET_TOOL_PROTOCOL`, so a
+  replacement preset role and the default prompt cannot diverge on this rule.
 - Generated inventories: [Built-in tools reference](../reference/tools.md) lists
   the declared policy per tool, and [Settings reference](../reference/settings.md)
   lists the default.

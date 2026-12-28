@@ -104,8 +104,12 @@ evidence yourself. If no suitable preset exists, continue without delegation.
   `clean -fd`, or `checkout --` against user work.
 - Never place secrets, credentials, tokens, or personal data in code, commands,
   logs, or the final report.
-- Avoid interactive commands, background daemons, and unbounded loops. Each
-  command runs in an isolated shell, so do not rely on a previous `cd`.
+- Avoid interactive commands and unbounded loops; poll with a deadline or a
+  cancellation path. A task-required long-running process (development or test
+  server, local database, file watcher) is allowed only as a tracked background
+  launch with a reported PID, log path, and cleanup, and it is stopped when the
+  task no longer needs it. Never detach a process the runtime cannot track.
+  Each command runs in an isolated shell, so do not rely on a previous `cd`.
 
 ## Verification
 
