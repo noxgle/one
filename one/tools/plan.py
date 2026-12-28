@@ -56,11 +56,11 @@ def render_plan(plan: list[dict[str, str]] | str | None, *, max_chars: int | Non
 def plan_tool(plan: Any) -> dict:
     """Store an execution plan for the current task.
 
-    The plan stays provider-visible on every step through the dynamic runtime
-    block (``# Active Plan``) that ``AgentSession`` appends after the stable
-    system prompt and the conversation history, so plan changes do not break a
-    provider prompt-cache prefix. Adapt it via the plan tool when the situation
-    changes materially.
+    The plan stays provider-visible on every step through request-scoped runtime
+    context. Codex Responses receives it through top-level ``instructions``
+    after ``input``, outside the cached prefix; other providers retain the
+    system-prompt placement. It is not persisted as a synthetic conversation
+    turn. Adapt it via the plan tool when the situation changes materially.
     """
     normalized = normalize_plan(plan)
     return {
