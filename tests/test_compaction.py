@@ -1395,13 +1395,9 @@ async def test_v2_preflight_accepts_candidate_above_trigger_but_within_budget(tm
 
         async def count_request_tokens(self, **kwargs):
             messages = kwargs["messages"]
-            # No conversation content: the fixed prompt overhead (the stable
-            # system prompt plus the trailing dynamic runtime message).
-            conversation = [
-                m for m in messages
-                if m.get("role") != "system"
-                and not str(m.get("content", "")).startswith("<system-reminder>")
-            ]
+            # The fixed prompt overhead is represented by the system message;
+            # dynamic runtime context stays in that system-role prompt here.
+            conversation = [m for m in messages if m.get("role") != "system"]
             if not conversation:
                 return 500
             return self.full_count
