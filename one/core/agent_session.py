@@ -7669,9 +7669,9 @@ class AgentSession:
     def _raw_provider_request(self, raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Provider-shaped request for the full canonical branch (no pruning).
 
-        Stable system prefix, flattened raw branch, then the dynamic tail.  The
-        native-compaction fallback request and its token bound must see the same
-        shape as the ordinary provider view.
+        Stable system prefix plus the provider-specific runtime context and
+        flattened raw branch. The native-compaction fallback request and its
+        token bound must see the same shape as the ordinary provider view.
         """
         request = [
             {"role": "system", "content": self._provider_request_system_prompt()},
