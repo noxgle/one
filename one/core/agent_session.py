@@ -1435,7 +1435,7 @@ class AgentSession:
         """Whether this Codex model appends Responses instructions after input."""
         if not self.model or self.model.provider != "chatgpt":
             return False
-        match = re.match(r"^gpt-(\\d+)\\.(\\d+)", self.model.id.lower())
+        match = re.match(r"^gpt-(\d+)\.(\d+)", self.model.id.lower())
         return bool(match and (int(match.group(1)), int(match.group(2))) >= (6, 2))
 
     def _provider_runtime_context(self, purpose: str) -> str | None:
