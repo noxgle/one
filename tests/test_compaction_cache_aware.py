@@ -225,6 +225,5 @@ async def test_normal_wire_projection_and_legacy_bytes(tmp_path, monkeypatch, pr
     assert agent.messages == before
     if provider_name == "codex":
         payload = adapter._build_payload("model", projected, "off", False)
-        # The runtime context is part of the system prompt for this non-Codex
-        # adapter; no synthetic user item follows the conversation.
+        # No synthetic user item follows the conversation in the Codex input.
         assert "SUMMARY_MARKER" in repr(payload["input"][-1])
