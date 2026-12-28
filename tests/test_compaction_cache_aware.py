@@ -51,8 +51,8 @@ async def test_cache_prefix_and_no_tool_dispatch(tmp_path):
     assert agent.messages[0]["customType"] == "compaction_summary"
     assert agent.session_manager.build_session_context()["messages"][0]["customType"] == "compaction_summary"
     projected = agent._flatten_messages_for_provider()
-    # The trailing dynamic runtime message (plan/date) is not part of the
-    # projected conversation.
+    # System/runtime context is kept outside the projected conversation; the
+    # first conversation item remains the extractive summary.
     assert projected[1:][-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
 
 
