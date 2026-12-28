@@ -646,7 +646,7 @@ class TestCodexPayload:
     def test_codex_breakpoint_marks_only_the_stable_block(self) -> None:
         """The stable developer block is cached; volatile state is request instructions."""
         adapter = CodexResponsesAdapter()
-        runtime_context = "<system-reminder>\\n# Active Plan\\n[>] x\\n</system-reminder>"
+        runtime_context = "<system-reminder>\n# Active Plan\n[>] x\n</system-reminder>"
         payload = adapter._build_payload(
             "gpt-6.2-sol",
             [
@@ -675,7 +675,7 @@ class TestCodexPayload:
     def test_codex_older_models_keep_runtime_context_as_developer_input(self) -> None:
         """Before GPT-6.2, volatile context stays in input as a late developer message."""
         adapter = CodexResponsesAdapter()
-        runtime_context = "<system-reminder>\\n# Active Plan\\n[>] inspect\\n</system-reminder>"
+        runtime_context = "<system-reminder>\n# Active Plan\n[>] inspect\n</system-reminder>"
         payload = adapter._build_payload(
             "gpt-5.6-sol",
             [
