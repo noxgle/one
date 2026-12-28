@@ -53,7 +53,7 @@ async def test_cache_prefix_and_no_tool_dispatch(tmp_path):
     projected = agent._flatten_messages_for_provider()
     # The trailing dynamic runtime message (plan/date) is not part of the
     # projected conversation.
-    assert projected[1:-1][-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
+    assert projected[1:][-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
 
 
 @pytest.mark.asyncio
@@ -73,7 +73,7 @@ def test_flag_off_preserves_summary_position(tmp_path):
     agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False}}, provider)
     agent.messages = [{"role": "custom", "customType": "compaction_summary", "content": "summary"},
                       {"role": "user", "content": "after"}]
-    assert agent._flatten_messages_for_provider()[1:-1] == agent._flatten_conversation(agent.messages)
+    assert agent._flatten_messages_for_provider()[1:] == agent._flatten_conversation(agent.messages)
 
 
 @pytest.mark.asyncio
@@ -210,9 +210,8 @@ async def test_normal_wire_projection_and_legacy_bytes(tmp_path, monkeypatch, pr
     agent.messages = [{"role": "custom", "customType": "compaction_summary", "content": "SUMMARY_MARKER"},
                       {"role": "user", "content": "HISTORY_MARKER"}]
     before = copy.deepcopy(agent.messages)
-    legacy = [{"role": "system", "content": agent._provider_system_prompt()},
-              *agent._flatten_conversation(agent.messages),
-              {"role": "user", "content": agent._dynamic_context_block()}]
+    legacy = [{"role": "system", "content": agent._provider_request_system_prompt()},
+              *agent._flatten_conversation(agent.messages)]
     for messages in (legacy, agent._flatten_messages_for_provider()):
         with pytest.raises(Captured):
             await adapter.chat("key", "model", messages, "off")
@@ -226,7 +225,6 @@ async def test_normal_wire_projection_and_legacy_bytes(tmp_path, monkeypatch, pr
     assert agent.messages == before
     if provider_name == "codex":
         payload = adapter._build_payload("model", projected, "off", False)
-        # The summary stays the last conversation item; the trailing dynamic
-        # runtime message follows it and carries no conversation content.
-        assert "SUMMARY_MARKER" in repr(payload["input"][-2])
-        assert "SUMMARY_MARKER" not in repr(payload["input"][-1])
+        # The runtime context is part of the system prompt for this non-Codex
+        # adapter; no synthetic user item follows the conversation.
+        assert "SUMMARY_MARKER" in repr(payload["input"][-1])
