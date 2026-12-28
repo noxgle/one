@@ -9,7 +9,10 @@ module is that owner.
 It is deliberately not a process supervisor.  It starts one command in its own
 process session, records what it started, reports the startup status, and
 terminates exactly the process groups it started - never a process it did not
-start.  Tracked processes do not outlive the session that started them.
+start.  Liveness and termination are decided for the group rather than for its
+leader, because a leader can exit first and leave children inside the group that
+ONE still has to stop.  Tracked groups do not outlive the session that started
+them: they are terminated on session abort and at the session boundary.
 """
 # Copyright (c) 2026 picon
 # SPDX-License-Identifier: MIT
@@ -66,42 +69,52 @@ class ManagedProcess:
     process: asyncio.subprocess.Process | None = field(default=None, repr=False)
     terminated_at: float | None = None
     exit_observed_at: float | None = None
+    leader_returncode: int | None = None
+    #: Liveness is decided for the whole group, never for the leader alone.
+    #: `sh -c 'sleep 60 & exit 0'` leaves the child inside the same group after
+    #: the leader is gone, and that child is still a process ONE started.
+    group_alive: bool = True
 
     def refresh(self) -> str:
-        """Return the current status, reaping the child when the loop can."""
-        code: int | None = None
+        """Re-read the group's liveness and reap the leader when the loop can.
+
+        Whether the runtime still owns something to terminate is a property of
+        the process group, not of the leader's exit code.  Only a group with no
+        remaining members counts as exited.
+        """
         if self.process is not None:
             try:
                 code = self.process.returncode
                 if code is None:
                     code = self.process.poll()
+                if code is not None:
+                    self.leader_returncode = code
             except Exception:
-                code = None
-            if code is not None:
-                self._mark_exit(code)
-                return self.status
-        if self.process is None and not _pid_alive(self.pid):
-            self._mark_exit(None)
+                pass
+        self.group_alive = _group_alive(self.pgid)
+        if not self.group_alive and self.exit_observed_at is None:
+            self._mark_exit(self.leader_returncode)
         return self.status
 
     @property
     def status(self) -> str:
+        if self.group_alive:
+            # Still ours to terminate, even when the leader already exited.
+            return STATUS_RUNNING
         if self.terminated_at is not None:
             return STATUS_TERMINATED
         if self.exit_observed_at is not None:
             return STATUS_EXITED
-        if self.process is not None and self.process.returncode is not None:
-            return STATUS_EXITED
-        if _pid_alive(self.pid):
-            return STATUS_RUNNING
         return STATUS_UNKNOWN
 
     @property
     def alive(self) -> bool:
-        return self.status == STATUS_RUNNING
+        return self.group_alive
 
     @property
     def returncode(self) -> int | None:
+        if self.leader_returncode is not None:
+            return self.leader_returncode
         if self.process is not None:
             return self.process.returncode
         return None
@@ -125,6 +138,7 @@ class ManagedProcess:
             "cwd": self.cwd,
             "logPath": self.log_path,
             "status": self.refresh(),
+            "groupAlive": self.group_alive,
             "exitCode": self.returncode,
             "startedAt": self.started_at,
             "endedAt": self.exit_observed_at,
@@ -209,7 +223,18 @@ class BackgroundProcessRegistry:
         )
         self._processes[process_id] = entry
 
-        status = await self._probe_startup(entry)
+        try:
+            status = await self._probe_startup(entry)
+        except asyncio.CancelledError:
+            # The group already exists and the launch result never reached the
+            # agent.  A cancelled call must not leave a live group that nothing
+            # reports any more, so this path stops it before propagating.
+            await self._stop_quietly(entry)
+            raise
+        if status == STATUS_RUNNING:
+            # The leader may have exited while the probe ran; only the group may
+            # be reported as running, and the group is still owned here.
+            status = entry.refresh()
         log_tail = _read_log_tail(log_path)
         text = _launch_text(entry, status, log_tail)
         payload: dict[str, Any] = {
@@ -223,6 +248,8 @@ class BackgroundProcessRegistry:
             "cwd": cwd,
             "status": status,
             "alive": status == STATUS_RUNNING,
+            "groupAlive": entry.group_alive,
+            "stopCommand": f"kill -TERM -{entry.pgid}",
             "exitCode": entry.returncode,
             "startedAt": entry.started_at,
             "output": log_tail,
@@ -238,6 +265,8 @@ class BackgroundProcessRegistry:
                 "pgid": entry.pgid,
                 "logPath": log_path,
                 "status": status,
+                "groupAlive": entry.group_alive,
+                "stopCommand": f"kill -TERM -{entry.pgid}",
                 "truncation": None,
                 "fullscreen": False,
                 "fullOutputPath": log_path,
@@ -283,27 +312,57 @@ class BackgroundProcessRegistry:
                 "error": f"Unknown background process id: {process_id}",
                 "errorType": "BackgroundProcessNotFound",
             }
-        before = entry.refresh()
-        if before != STATUS_RUNNING:
-            return {"ok": True, "status": before, "snapshot": entry.snapshot(), "reason": reason}
+        entry.refresh()
+        if not entry.group_alive:
+            # Nothing to signal: every member of the group is gone.  This is the
+            # already-exited path, and it is reported from the group, not from
+            # the leader's return code.
+            return {"ok": True, "status": entry.status, "snapshot": entry.snapshot(), "reason": reason}
 
         _signal_group(entry.pgid, signal.SIGTERM)
-        await self._wait_for_exit(entry, self.term_grace_sec)
-        if entry.refresh() == STATUS_RUNNING:
+        await self._wait_for_group(entry, self.term_grace_sec)
+        escalated = False
+        if entry.group_alive:
+            # A member survived SIGTERM (a trapped or ignored signal): escalate
+            # for the whole group, not only for the leader.
+            escalated = True
             _signal_group(entry.pgid, signal.SIGKILL)
             if entry.process is not None:
                 try:
                     entry.process.kill()
                 except Exception:
                     pass
-            await self._wait_for_exit(entry, 1.0)
+            await self._wait_for_group(entry, 1.0)
         entry.terminated_at = time.time()
         entry.refresh()
-        return {"ok": True, "status": entry.status, "snapshot": entry.snapshot(), "reason": reason}
+        result: dict[str, Any] = {
+            "ok": not entry.group_alive,
+            "status": entry.status,
+            "snapshot": entry.snapshot(),
+            "reason": reason,
+            "escalatedToSigkill": escalated,
+        }
+        if entry.group_alive:
+            result["error"] = (
+                "The tracked process group is still running after SIGTERM and SIGKILL. "
+                "ONE keeps the record because it still owns that group."
+            )
+            result["errorType"] = "BackgroundProcessStillRunning"
+        return result
 
-    async def terminate_all(self, *, reason: str = "session boundary") -> dict[str, Any]:
-        """Terminate every group this registry started.  Idempotent and bounded."""
-        self._closed = True
+    async def terminate_all(
+        self,
+        *,
+        reason: str = "session boundary",
+        close_registry: bool = True,
+    ) -> dict[str, Any]:
+        """Terminate every group this registry started.  Idempotent and bounded.
+
+        ``close_registry=False`` is the session-abort shape: everything that was
+        started is stopped, but the still-open session may launch again.
+        """
+        if close_registry:
+            self._closed = True
         terminated: list[dict[str, Any]] = []
         already: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
@@ -315,8 +374,13 @@ class BackgroundProcessRegistry:
                 terminated.append(result.get("snapshot") or {})
             else:
                 already.append(result.get("snapshot") or {})
+        # A group that survived both signals stays recorded: dropping it would
+        # lose the ownership that the next cleanup boundary still needs.
+        survivors = {pid: entry for pid, entry in self._processes.items() if entry.group_alive}
         self._processes.clear()
-        _unregister_live_registry(self)
+        self._processes.update(survivors)
+        if close_registry and not survivors:
+            _unregister_live_registry(self)
         return {
             "ok": not failed,
             "terminated": terminated,
@@ -335,17 +399,33 @@ class BackgroundProcessRegistry:
 
     # ---------------------------------------------------------------- internal
 
-    async def _wait_for_exit(self, entry: ManagedProcess, timeout: float) -> None:
-        if entry.process is None:
-            await asyncio.sleep(min(timeout, 0.2))
-            return
+    async def _stop_quietly(self, entry: ManagedProcess) -> None:
+        """Stop a group that was started but never reported, then drop its record."""
+        entry.terminated_at = time.time()
+        _signal_group(entry.pgid, signal.SIGKILL)
+        if entry.process is not None:
+            try:
+                entry.process.kill()
+            except Exception:
+                pass
         try:
-            await asyncio.wait_for(entry.process.wait(), timeout=timeout)
-        except (TimeoutError, asyncio.CancelledError):
+            await self._wait_for_group(entry, self.term_grace_sec)
+        except asyncio.CancelledError:
+            # Cleanup keeps going even while the calling task is being cancelled.
             pass
-        except Exception:
-            pass
-        entry.refresh()
+        self._processes.pop(entry.process_id, None)
+
+    async def _wait_for_group(self, entry: ManagedProcess, timeout: float) -> None:
+        """Bounded wait for the whole group to disappear, not only the leader."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            entry.refresh()
+            if not entry.group_alive:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return
+            await asyncio.sleep(min(0.05, remaining))
 
     def _evict_retired(self) -> None:
         """Drop the oldest exited records so the bookkeeping stays bounded."""
@@ -390,10 +470,12 @@ def _launch_text(entry: ManagedProcess, status: str, log_tail: str) -> str:
     ]
     if status == STATUS_RUNNING:
         lines.append(
-            "Lifecycle: ONE terminates this process group at the session boundary. "
-            f"Stop it now with 'kill {entry.pid}'. Check it with 'kill -0 {entry.pid}' "
-            f"or by reading {entry.log_path}. Poll readiness with a deadline; never wait "
-            "in an unbounded loop."
+            "Lifecycle: ONE terminates this process group on session abort and at the session "
+            "boundary. Stop it yourself with the group signal "
+            f"'kill -TERM -{entry.pgid}' - a plain 'kill {entry.pid}' reaches only the leader "
+            f"and can leave workers of the same group running. Check it with "
+            f"'kill -0 -{entry.pgid}' or by reading {entry.log_path}. Poll readiness with a "
+            "deadline; never wait in an unbounded loop."
         )
     else:
         lines.append(
@@ -431,6 +513,31 @@ def _pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _group_alive(pgid: int) -> bool:
+    """Is any member of the process group *pgid* still alive?
+
+    ``killpg(pgid, 0)`` is the probe: signal 0 sends nothing, succeeds while the
+    group has at least one member, and raises ``ProcessLookupError`` once the
+    group is empty.  Liveness has to be asked of the group because the leader can
+    exit first and leave children ONE still has to terminate.
+    """
+    if pgid <= 0:
+        return False
+    killpg = getattr(os, "killpg", None)
+    if callable(killpg):
+        try:
+            killpg(pgid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+    # No killpg on this platform: the recorded group id is the leader pid.
+    return _pid_alive(pgid)
 
 
 def _group_id(pid: int) -> int:
@@ -479,7 +586,7 @@ def _terminate_all_registrations() -> None:
     """Last-resort cleanup: a tracked group must not outlive the agent process."""
     for registry in list(_LIVE_REGISTRIES):
         for entry in list(registry._processes.values()):
-            if entry.refresh() == STATUS_RUNNING:
+            if entry.refresh() == STATUS_RUNNING and entry.group_alive:
                 _signal_group(entry.pgid, signal.SIGKILL)
                 if entry.process is not None:
                     try:

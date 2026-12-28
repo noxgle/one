@@ -156,24 +156,30 @@ manage it:
 - `processId` - the id this session tracks it under,
 - `pid` and `pgid` - the process and its process group,
 - `logPath` - the file that holds the output, also `fullOutputPath`,
-- `status` - `running` or `exited`, decided by a short startup probe so a
-  service that dies instantly is reported as a failure and not as a success,
+- `status` - `running` or `exited`. A short startup probe decides it, so a
+  service that dies instantly is reported as a failure and not as a success. A
+  tracked launch leads its own process group, so liveness is decided for the
+  whole group and not only for its leader: a leader that exits first while a
+  child it started stays inside the group is still a running tracked process.
+  The group is also what is signalled during escalation.
 - the log tail, so the first failure is visible in the tool result.
 
-Startup readiness is then inspected with ordinary tools: `kill -0 <pid>`, or
-`read` on the reported log path. Polling needs a deadline; an unbounded wait is
-still prohibited.
+Startup readiness is then inspected with ordinary tools: `kill -0 -<pgid>` for
+the group (`kill -0 <pid>` checks only the leader), or `read` on the reported log
+path. Polling needs a deadline; an unbounded wait is still prohibited.
 
 ### Who owns the process
 
 `BackgroundProcessRegistry` in `one/core/background_processes.py` is created
 lazily per session and holds only the groups this session started. It
 terminates what it owns: `SIGTERM` to the process group, a bounded grace window
-(2 s), then `SIGKILL`. `AgentSession.dispose()` runs that cleanup at the
-session boundary - session close or switch, TUI/CLI exit, RPC session teardown,
-subagent teardown - and a process-exit net repeats it for anything still
-running. A tracked group therefore never outlives the agent, and a group the
-agent did not start is never signalled.
+(2 s), then `SIGKILL`; escalation is decided from the group, so a member that
+traps `SIGTERM` does not survive cleanup. `AgentSession.abort()` stops the groups
+while the session stays open, and `AgentSession.dispose()` runs the same cleanup
+with the registry closed at the session boundary - session close or switch,
+TUI/CLI exit, RPC session teardown, subagent teardown - and a process-exit net
+repeats it for anything still running. A tracked group therefore never outlives
+the agent, and a group the agent did not start is never signalled.
 
 The foreground path keeps its own guarantee, which is what makes the tracked
 mode necessary: `bash` already runs each command in a new process session and

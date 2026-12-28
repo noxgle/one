@@ -239,6 +239,26 @@ async def test_background_launch_without_a_registry_is_refused(tmp_path: Path) -
 
 
 @pytest.mark.asyncio
+async def test_cancelling_the_launch_during_the_startup_probe_stops_the_group(tmp_path: Path) -> None:
+    """Review #100 (P2): a cancelled start() may not leave a live group behind."""
+    registry = BackgroundProcessRegistry(log_dir=str(tmp_path / "processes"), startup_probe_sec=1.0)
+    task = asyncio.create_task(registry.start(f"sleep {_SLEEP_SEC}", str(tmp_path)))
+    await asyncio.sleep(0.1)
+    entries = list(registry._processes.values())
+    assert entries, "the group is tracked before the startup probe finishes"
+    pid, pgid = entries[0].pid, entries[0].pgid
+    assert _alive(pid)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert registry.tracked_count == 0
+    assert await _wait_dead(pid), "cancellation must stop the group the launch already started"
+    assert not _group_pids(pgid)
+
+
+@pytest.mark.asyncio
 async def test_registry_limit_is_enforced_instead_of_dropping_a_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -299,6 +319,83 @@ async def test_terminate_stops_every_process_in_the_tracked_group(tmp_path: Path
         assert await _wait_dead(launched["pid"], child_pid), "a child in the group survived termination"
         assert not _group_pids(launched["pgid"])
         assert registry.status(launched["processId"])[0]["terminatedByRuntime"] is True
+    finally:
+        await _release(registry)
+
+
+@pytest.mark.asyncio
+async def test_a_leader_that_exits_first_keeps_its_group_owned(tmp_path: Path) -> None:
+    """Review #100 (P1): liveness and termination belong to the group, not the leader.
+
+    `sleep 60 & exit 0` leaves the child inside the same process group after the
+    leader is gone.  That child is still a process ONE started, so the launch is
+    not a failure and termination must reach it.
+    """
+    registry = _registry(tmp_path)
+    children = tmp_path / "child.txt"
+    try:
+        launched = await registry.start(
+            f"sleep {_SLEEP_SEC} & echo $! > {children}; exit 0", str(tmp_path)
+        )
+        child_pid = (await _read_pids(children))[0]
+        assert await _wait_dead(launched["pid"]), "the test command must let its leader exit first"
+
+        snapshot = registry.status(launched["processId"])[0]
+        assert snapshot["status"] == STATUS_RUNNING, "the group is alive through its remaining child"
+        assert snapshot["groupAlive"] is True
+        assert snapshot["exitCode"] == 0, "the leader's own exit is still reported"
+        assert launched["ok"] is True, "an exited leader with a live group is not a failed launch"
+
+        stopped = await registry.terminate(launched["processId"])
+        assert stopped["ok"] is True, stopped
+        assert stopped["status"] == STATUS_TERMINATED
+        assert await _wait_dead(child_pid), "termination skipped the live member of the group"
+        assert not _group_pids(launched["pgid"])
+    finally:
+        await _release(registry)
+
+
+@pytest.mark.asyncio
+async def test_sigterm_ignoring_member_is_killed_with_the_group(tmp_path: Path) -> None:
+    """Review #100 (P1): escalation is decided from the group, not the leader."""
+    registry = _registry(tmp_path)
+    try:
+        launched = await registry.start(f"trap '' TERM; sleep {_SLEEP_SEC}", str(tmp_path))
+        assert launched["status"] == STATUS_RUNNING
+        assert _alive(launched["pid"])
+
+        stopped = await registry.terminate(launched["processId"])
+        assert stopped["escalatedToSigkill"] is True, "a trapped SIGTERM must escalate"
+        assert stopped["ok"] is True, stopped
+        assert stopped["status"] == STATUS_TERMINATED
+        assert await _wait_dead(launched["pid"])
+        assert not _group_pids(launched["pgid"])
+    finally:
+        await _release(registry)
+
+
+@pytest.mark.asyncio
+async def test_the_advertised_stop_command_stops_the_whole_group(tmp_path: Path) -> None:
+    """Review #100 (P2): what the launch result tells the agent has to reach workers."""
+    registry = _registry(tmp_path)
+    workers = tmp_path / "worker.txt"
+    try:
+        launched = await registry.start(
+            f"sleep {_SLEEP_SEC} & echo $! > {workers}; wait", str(tmp_path)
+        )
+        worker_pid = (await _read_pids(workers))[0]
+        assert launched["status"] == STATUS_RUNNING
+
+        stop_command = launched["stopCommand"]
+        assert stop_command == f"kill -TERM -{launched['pgid']}"
+        text = launched["content"][0]["text"]
+        assert stop_command in text, "the group signal is what the agent is told to use"
+        assert "only the leader" in text, "the result must warn that a plain kill is not enough"
+
+        stopped = await bash_tool(str(tmp_path), stop_command, timeout=5)
+        assert stopped["ok"] is True, stopped
+        assert await _wait_dead(launched["pid"], worker_pid), "the documented stop path left the group"
+        assert not _group_pids(launched["pgid"])
     finally:
         await _release(registry)
 
@@ -445,6 +542,39 @@ async def test_session_dispose_terminates_tracked_processes(tmp_path: Path) -> N
 
 
 @pytest.mark.asyncio
+async def test_session_abort_terminates_tracked_processes(tmp_path: Path) -> None:
+    """Review #100 (P1): abort is a cleanup boundary too, not only dispose.
+
+    The launch has already returned, so cancelling the session's tool tasks does
+    not reach the group; abort has to stop it while leaving the session usable.
+    """
+    agent = _mk_agent(tmp_path)
+    pid: int | None = None
+    try:
+        launched = await agent._execute_tool_by_name(
+            "bash", {"command": f"sleep {_SLEEP_SEC}", "background": True}, timeout_sec=5
+        )
+        assert launched["status"] == STATUS_RUNNING
+        pid = launched["pid"]
+        assert _alive(pid)
+
+        await agent.abort()
+
+        assert await _wait_dead(pid), "abort must terminate the group the session started"
+        registry = agent._background_processes
+        assert registry is not None and registry.tracked_count == 0
+        assert registry.closed is False, "the aborted session stays open and may launch again"
+        pid = None
+    finally:
+        if pid is not None and _alive(pid):
+            try:
+                os.killpg(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        await agent.dispose()
+
+
+@pytest.mark.asyncio
 async def test_readonly_preset_never_reaches_the_background_launch(tmp_path: Path) -> None:
     """Capability policy still gates the shell tool, including background launches."""
     from one.core.tool_policy import ToolPolicy
@@ -584,6 +714,18 @@ def test_kill_group_helper_never_signals_a_bare_zero_group() -> None:
 # ----------------------------------------------------------------- documentation parity
 
 
+class _SyntheticEntry:
+    """Only the fields `_launch_text` reads, so the text can be checked without a process."""
+
+    def __init__(self, pid: int, pgid: int) -> None:
+        self.pid = pid
+        self.pgid = pgid
+        self.process_id = f"bp-{pid}"
+        self.command = "python3 -m http.server 8000"
+        self.cwd = "/tmp"
+        self.log_path = f"/tmp/processes/bp-{pid}.log"
+
+
 def test_docs_document_the_tracked_launch_and_the_ownership_rule() -> None:
     docs = Path(__file__).resolve().parents[1] / "website/src/content/docs/library/tool-execution.md"
     if not docs.exists():  # the docs portal is absent in the packaged test image
@@ -606,3 +748,17 @@ def test_docs_document_the_tracked_launch_and_the_ownership_rule() -> None:
     assert "unnecessarily" in joined and "deadline" in joined
     assert "unnecessarily" in text and "deadline" in text
     assert "no background daemons" not in text.lower()
+
+    # Review #100: the group - not its leader - is what stays alive, what gets
+    # signalled, and what both cleanup boundaries stop.
+    assert "not only for its leader" in text, "docs must describe group liveness"
+    assert "`kill -0 -<pgid>`" in text, "the documented readiness check is the group check"
+    assert "AgentSession.abort()" in text and "AgentSession.dispose()" in text
+
+    # the launch result steers the agent to the group signal as well
+    from one.core import background_processes as tracked
+
+    launch_text = tracked._launch_text(_SyntheticEntry(pgid=4242, pid=4242), tracked.STATUS_RUNNING, "")
+    assert "kill -TERM -4242" in launch_text
+    assert "only the leader" in launch_text
+    assert "kill -0 -4242" in launch_text

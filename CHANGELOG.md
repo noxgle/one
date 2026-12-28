@@ -32,29 +32,43 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   `processId`, `pid`, `pgid`, `logPath`, a `running`/`exited` startup status
   decided by a short probe (a service that dies instantly is reported as a
   failure with its log tail), and the stop path. Readiness is inspected with
-  ordinary tools - `kill -0 <pid>` or `read` on the reported log path.
+  ordinary tools - `kill -0 -<pgid>` for the group, or `read` on the reported log
+  path.
   `one/core/background_processes.py` adds `BackgroundProcessRegistry` and
   `ManagedProcess`: session-scoped, created lazily so a session that never
   launches anything never creates the log directory, holding at most 16 groups and
   evicting only its own old exited records. Termination is `SIGTERM` to the
   process group, a 2 s grace window, then `SIGKILL`, and it targets exactly the
-  groups the registry started. `AgentSession.dispose()` performs that cleanup at
-  the session boundary (close, switch, TUI/CLI exit, RPC teardown, subagent
+  groups the registry started. Liveness and escalation are group decisions rather
+  than leader decisions: a command such as `sleep 60 & exit 0` stays a running
+  tracked process while a child it started is inside the group, and a member that
+  traps `SIGTERM` is escalated to `SIGKILL` instead of being reported as stopped.
+  Every path that cancels a launch - the tool timeout, a session abort, or a
+  cancellation during the startup probe - stops the group the launch already
+  started. `AgentSession.abort()` and `AgentSession.dispose()` share that cleanup
+  (`dispose` closes the registry, `abort` leaves the session usable), covering the
+  session boundary (close, switch, TUI/CLI exit, RPC teardown, subagent
   teardown) behind a shielded 5 s window, and a process-exit net covers anything
-  still running if that window is cut short. `background: true` without a registry
+  still running if that window is cut short. The launch result and the
+  documentation give the group stop command `kill -TERM -<pgid>` and warn that a
+  plain `kill <pid>` reaches only the leader. `background: true` without a registry
   is refused rather than silently detached, the tracked limit reports an
   actionable error instead of dropping a process, and a foreground timeout on a
   command containing a bare `&` now explains that the pipe wait killed the group
   and points at the tracked path. Capability policy is unchanged: a preset that
   does not allow `bash` cannot reach the background launch either.
-  Tests: new `tests/test_background_processes.py` (28 tests, added to the `tools`
+  Tests: new `tests/test_background_processes.py` (33 tests, added to the `tools`
   suite and to the change selector) starts real processes and asserts that a
-  foreground timeout, a cancellation, a registry termination, and a session dispose
-  each remove the whole group the agent started - children included - while an
-  unrelated process group it did not start survives; plus launch status, log
+  foreground timeout, a cancellation, a registry termination, a session abort, and
+  a session dispose each remove the whole group the agent started - children
+  included - while an unrelated process group it did not start survives; plus
+  launch status, log
   capture, immediate-failure reporting, refusal without a registry, the tracked
   limit, log-directory placement for transient versus persistent sessions, the
-  readonly-policy block, and prompt regression tests that pin the identical policy
+  readonly-policy block, a leader that exits first while its group stays alive, a
+  `SIGTERM`-ignoring group member, a launch cancelled during the startup probe,
+  the advertised group stop command as an executed command, and prompt regression
+  tests that pin the identical policy
   block in both prompt locations and the advertised `bash` schema against the
   dispatched arguments. The three existing prompt assertions that pinned the old
   `bash` schema line were updated. Two budget-edge fixtures were given slack

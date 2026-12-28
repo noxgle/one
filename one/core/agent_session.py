@@ -9794,6 +9794,33 @@ class AgentSession:
         finally:
             self._active_bash_tasks.discard(task)
 
+    async def _terminate_background_processes(
+        self,
+        *,
+        reason: str,
+        close_registry: bool,
+    ) -> None:
+        """Stop every background process group this session started.
+
+        Shared by the two cleanup boundaries.  `dispose()` closes the registry;
+        `abort()` keeps it usable because the session itself stays open.  A group
+        this session did not start is never touched.
+        """
+        registry = self._background_processes
+        if registry is None or registry.closed:
+            return
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(registry.terminate_all(reason=reason, close_registry=close_registry)),
+                timeout=5.0,
+            )
+        except (TimeoutError, asyncio.CancelledError):
+            # Keep the registry registered: the process-exit net still owns any
+            # group that did not stop inside this window.
+            pass
+        except Exception:
+            pass
+
     def _background_process_registry(self) -> BackgroundProcessRegistry:
         """The session-scoped owner of the tracked background process groups.
 
@@ -9853,6 +9880,10 @@ class AgentSession:
             entry["event"].set()
         for waiter in list(self._parent_input_waiters.values()):
             waiter.set()
+        # A background launch has already returned, so cancelling the current
+        # tool tasks would not reach it.  Abort stops every group this session
+        # started; the session itself stays open and may launch again.
+        await self._terminate_background_processes(reason="session aborted", close_registry=False)
 
     async def navigate_tree(self, target_id: str, options: dict[str, Any] | None = None) -> dict[str, Any]:
         options = options or {}
@@ -10637,21 +10668,8 @@ class AgentSession:
 
     async def dispose(self) -> None:
         # Session boundary: every background process group this session started
-        # is terminated here.  Processes this session did not start are never
-        # touched.
-        background_registry = self._background_processes
-        if background_registry is not None and not background_registry.closed:
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(background_registry.terminate_all(reason="session disposed")),
-                    timeout=5.0,
-                )
-            except (TimeoutError, asyncio.CancelledError):
-                # Keep the registry registered: the process-exit net still owns
-                # any group that did not stop inside this window.
-                pass
-            except Exception:
-                pass
+        # is terminated here.
+        await self._terminate_background_processes(reason="session disposed", close_registry=True)
         checkpoint = getattr(self, "_checkpoint_manager", None)
         if checkpoint is not None:
             checkpoint.tokens.clear()
