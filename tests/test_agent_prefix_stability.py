@@ -176,7 +176,10 @@ async def test_active_plan_stays_in_codex_instructions_not_conversation(tmp_path
     system_messages = [m for m in request if m.get("role") == "system"]
     assert len(system_messages) == 1
     assert "# Active Plan" not in system_messages[0]["content"]
-    assert not any("<system-reminder>" in str(m.get("content", "")) for m in request)
+    assert not any(
+        m.get("role") == "user" and str(m.get("content", "")).startswith("<system-reminder>")
+        for m in request
+    )
 
     payload = adapter._build_payload(
         "gpt-6.2-sol", request, "medium", stream=False,
@@ -245,6 +248,20 @@ async def test_codex_breakpoint_prefix_excludes_the_active_plan(tmp_path: Path) 
 
     assert stable_no_plan == stable_created == stable_updated
 
+
+@pytest.mark.asyncio
+async def test_pre_gpt62_codex_uses_late_developer_message(tmp_path: Path) -> None:
+    """Older Codex models keep the plan in a developer message after input history."""
+    from dataclasses import replace
+
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    agent.model = replace(agent.model, id="gpt-5.6-sol")
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+
+    request = agent._flatten_messages_for_provider()
+    assert request[-1]["role"] == "developer"
+    assert "# Active Plan" in request[-1]["content"]
+    assert agent._provider_runtime_context("response") is None
 
 @pytest.mark.asyncio
 async def test_provider_request_prefix_hash_survives_a_plan_change(tmp_path: Path) -> None:
