@@ -8,6 +8,41 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Bounded parallel execution for concurrency-safe native tool batches (Issue #98,
+  2026-12-28).** Independent reads that one model response asks for no longer pay the
+  sum of their latencies. Every built-in tool now declares an execution policy in
+  `one/tools/index.py`: `parallel_safe` (the audited read-only allowlist `read`,
+  `read_image`, `grep`, `find`, `ls`, `evidence_read`), `serial` (the default, which
+  keeps `bash`, `write`, `edit`, `apply_patch`, `web_connect`, the orchestration
+  tools, and every MCP or extension tool with no declaration), and `control`
+  (`finish`, `ask_user`, `request_parent_input`). A batch is dispatched concurrently
+  only when **every** call in it is `parallel_safe`; one mutating or undeclared call
+  keeps the whole batch sequential in call order, so a mixed batch never reorders
+  side effects. `tools.maxParallelCalls` (default 4, minimum 1, and `1` reproduces
+  the previous sequential dispatch) is a semaphore bound, not a request for that many
+  calls. The batch protocol is unchanged: one assistant turn, exactly one `toolResult`
+  per accepted call, the original `toolCallId` correlation, and results committed in
+  the provider's call order even when they finish in a different order. A failing call
+  produces its own error result and does not discard successful independent siblings.
+  Abort, timeout, approval, tool-policy and budget checks stay per call: a call queued
+  behind the semaphore is recorded as a cancelled result rather than starting after a
+  boundary, in-flight read-only calls are drained, and unfinished tasks are cancelled
+  and joined before the batch is committed. `tool_call_start` events still arrive in
+  call order but no longer strictly alternate with `tool_call_end` inside a concurrent
+  batch, so the two existing abort/budget pairing tests now pin
+  `maxParallelCalls: 1`; `tests/test_parallel_tool_execution.py` covers the concurrent
+  contract (19 tests) with barrier-synchronized threads instead of timing assertions.
+  The new [tool execution](website/src/content/docs/library/tool-execution.md) page
+  separates native batching, parallel tool execution and Task DAG/subagent
+  concurrency, and the generated `reference/tools.md` prints each tool's declared
+  policy. Verification on 2026-12-28: the full ONE suite `4653 passed, 2 skipped in
+  738.67 s` (previous recorded baseline `4634 passed, 2 skipped in 716.72 s`: 19 more
+  tests, nothing removed), FONE `546 passed, 14 deselected in 28.91 s`, `fone-rpc`
+  `165 passed in 4.21 s`, `.venv/bin/ruff check .` and `git diff --check` clean, and the
+  regenerated TUI snapshots show only the sidebar version line. The Astro portal build and
+  `npm run check:links` require Node.js 22.23.4+ and were not run on this host (Node 20);
+  the docs CI runs them.
+
 - **Two-stage test validation and slow-tier audit (Issue #101, 2026-12-27).** The
   contributor rules no longer contradict each other: `AGENTS.md`,
   `services/fone/AGENTS.md`, `CONTRIBUTING.md` and

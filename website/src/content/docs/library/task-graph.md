@@ -40,6 +40,10 @@ ordered by priority, creation order and `task_id`, subject to available
 subagent capacity (`subagents.maxConcurrent` and
 `runBudget.maxActiveSubagents`), deadline and budget.
 
+This section is about child agents. Concurrency inside one batch of direct tool
+calls is a different mechanism with its own bound; see
+[tool execution](tool-execution.md).
+
 ### Concurrency limit contract and diagnostics
 
 `subagents.maxConcurrent` is the **session-wide** limit for all subagent

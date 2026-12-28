@@ -130,6 +130,7 @@ case "$suite" in
             tests/test_tool_text_protocols.py tests/test_agent_tool_calls.py \
             tests/test_agent_tool_parsing.py tests/test_subagents.py tests/test_spawn_subagent_errors.py \
             tests/test_web_connect.py tests/test_web_connect_runtime.py \
+            tests/test_parallel_tool_execution.py \
             tests/test_clipboard_image.py tests/test_image_attachments.py \
             tests/test_subagent_metadata_header.py tests/test_subagent_model_availability.py \
             tests/test_subagent_monitor.py tests/test_task_graph_tools.py \
@@ -166,6 +167,7 @@ case "$suite" in
             tests/test_subagent_policy.py tests/test_parent_input.py \
             tests/test_budget.py tests/test_capability_error_policy.py tests/test_context_budget.py \
             tests/test_elapsed_timing.py tests/test_event_snapshots.py tests/test_settings.py \
+            tests/test_parallel_tool_execution.py \
             tests/test_settings_prompt_cache.py tests/test_steering_mode_queue.py \
             tests/test_stream_suppression.py tests/test_system_prompt.py \
             tests/test_unlimited_steps.py "$@"

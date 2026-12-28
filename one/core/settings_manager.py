@@ -92,7 +92,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     # nested validation (and doctor discovery) must not assume a fixed map.
     "providerProfiles": {},
     "shellCommandPrefix": None,
-    "tools": {"maxSteps": 100, "timeoutSec": 30, "approval": False, "approvalTools": ["bash", "write", "edit", "plan", "apply_patch"]},
+    "tools": {"maxSteps": 100, "timeoutSec": 30, "maxParallelCalls": 4, "approval": False, "approvalTools": ["bash", "write", "edit", "plan", "apply_patch"]},
     # Independent autonomy axis: whether the agent may work without asking a
     # human question.  It is never derived from tools.approval at runtime; the
     # only derivation is the read-time compatibility rule below for settings
@@ -907,6 +907,19 @@ class SettingsManager:
 
     def get_tool_timeout_sec(self) -> int:
         return int(self.get_tool_settings().get("timeoutSec", 30))
+
+    def get_tool_max_parallel_calls(self) -> int:
+        """Fan-out bound for a native tool batch of explicitly parallel-safe calls.
+
+        ``1`` is the sequential dispatch ONE had before this setting existed, and
+        an unusable value falls back to that default rather than to a guessed
+        fan-out.  The bound is a semaphore, not a request for that many calls.
+        """
+        try:
+            value = int(self.get_tool_settings().get("maxParallelCalls", 4))
+        except (TypeError, ValueError):
+            return 4
+        return max(1, value)
 
     def get_tool_approval(self) -> bool:
         return bool(self.get_tool_settings().get("approval", False))

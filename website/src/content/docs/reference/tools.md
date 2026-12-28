@@ -7,6 +7,10 @@ Schemas below are provider-facing native JSON schemas; prompt syntax is listed
 separately and is not a substitute for execution validation. Availability depends
 on policy, mode and configuration. MCP and extension tools are dynamic and are
 not included. Defaults mark `DEFAULT_TOOL_NAMES`, not guaranteed availability.
+`Execution policy` is the declared concurrency safety of one native tool batch:
+`parallel_safe` may overlap with other calls of the same batch, `serial` may not,
+and `control` marks the tools that end or pause the turn. See
+[tool execution](../library/tool-execution.md).
 Consult `one/core/agent_session.py` and each implementation for execution semantics.
 
 ## read
@@ -14,6 +18,8 @@ Consult `one/core/agent_session.py` and each implementation for execution semant
 Read a text file with original 1-based line numbers. The 'N: ' prefixes are not file content; omit them from edits. Args: 'path' (absolute or workspace-relative); optional 'offset' (1-based starting line) and 'limit' (maximum lines). Output may be bounded or truncated. Use the separate read_image tool instead for image files.
 
 Default list: yes.
+
+Execution policy: `parallel_safe`.
 
 Prompt syntax: `{path, offset?, limit?, progress_summary?} # Read text with original 1-based line numbers; offset=1-based line. 'N: ' prefixes are not file content; omit them from edits. May truncate. Images: read_image.`
 
@@ -44,6 +50,8 @@ Load a local PNG/JPEG/WebP image for vision inspection. Args: 'path' (absolute o
 
 Default list: yes.
 
+Execution policy: `parallel_safe`.
+
 Prompt syntax: `{path}  # read an image file and return its content as a base64-encoded blob with metadata`
 
 ```json
@@ -67,6 +75,8 @@ Prompt syntax: `{path}  # read an image file and return its content as a base64-
 Execute bash commands
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{command, timeout?, progress_summary?}  # timeout in seconds; default if omitted`
 
@@ -95,6 +105,8 @@ Prompt syntax: `{command, timeout?, progress_summary?}  # timeout in seconds; de
 Replace a short unique block in an existing file. path is top-level; oldString must be non-empty and unique; newString may be empty to delete. For literal JSON tool calls, escape newlines as JSON newline escapes, quotes as JSON quote escapes and backslashes as JSON backslash escapes. If a long replacement is hard to encode, prefer apply_patch, not write (which overwrites the file).
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL; match a short, non-empty, unique oldString; newString may be empty to delete. In literal JSON escape newlines, quotes and backslashes according to JSON rules. For long/hard-to-escape edits prefer apply_patch over overwriting the whole file with write. Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}`
 
@@ -157,6 +169,8 @@ Overwrite one complete file. path and content must be explicit strings; content:
 
 Default list: yes.
 
+Execution policy: `serial`.
+
 Prompt syntax: `{path, content, progress_summary?}  # content must be an explicit string; overwrites the file and content:'' deliberately empties it. Never pass writeContentOmitted or '[omitted from model context]' as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. In bash, <<'ONE_EOF' with a unique delimiter preserves literal text; verify the file.`
 
 ```json
@@ -185,6 +199,8 @@ Search file contents
 
 Default list: yes.
 
+Execution policy: `parallel_safe`.
+
 Prompt syntax: `{pattern, path?, progress_summary?}`
 
 ```json
@@ -211,6 +227,8 @@ Find files by pattern
 
 Default list: yes.
 
+Execution policy: `parallel_safe`.
+
 Prompt syntax: `{pattern?, path?, progress_summary?}`
 
 ```json
@@ -234,6 +252,8 @@ List directory contents
 
 Default list: yes.
 
+Execution policy: `parallel_safe`.
+
 Prompt syntax: `{path?}`
 
 ```json
@@ -253,6 +273,8 @@ Prompt syntax: `{path?}`
 Read a bounded chunk of durable tool evidence by evidenceId; never re-runs the original tool
 
 Default list: yes.
+
+Execution policy: `parallel_safe`.
 
 Prompt syntax: `{evidenceId, offset?, maxChars?}  # retrieve a bounded chunk of prior durable tool evidence; use nextOffset to continue`
 
@@ -282,6 +304,8 @@ Prompt syntax: `{evidenceId, offset?, maxChars?}  # retrieve a bounded chunk of 
 End the task with a terminal summary and success flag. When ask_user is available and agent autonomy is off, do not use finish to ask for missing information or escalate a question. Optional report is a structured JSON object (e.g. {findings:[...], findingsCount:N}); counters must match list lengths.
 
 Default list: yes.
+
+Execution policy: `control`.
 
 Prompt syntax: `{summary, goal_success, report?}  # terminal task result; report is optional JSON with matching counters; do not ask if ask_user is available`
 
@@ -313,6 +337,8 @@ Store an execution plan for the current task; visible on every step
 
 Default list: yes.
 
+Execution policy: `serial`.
+
 Prompt syntax: `{plan: [{step, status}]}  # status is pending|in_progress|completed|blocked; send the complete plan on every update`
 
 ```json
@@ -338,6 +364,8 @@ Prompt syntax: `{plan: [{step, status}]}  # status is pending|in_progress|comple
 Ask the human necessary decisions and wait for their answer, then continue the same task. Use for preferences, materially ambiguous requirements after available context is read, or unapproved destructive, security, account, or authorization decisions; not routine details or approvals handled elsewhere. Args: either the legacy open 'question' (str) with optional 'timeoutSec' (int), or 'questions' (1-8). Each question needs 'id', 'question', exactly 3 distinct 'options' ({id,label}), one 'recommended_option' id and 'recommendation_reason'. Give concrete context-specific choices, never generic Yes/No for design decisions. The runtime adds a fourth 'custom' free-text choice per question and optional shared 'additional_text'.
 
 Default list: yes.
+
+Execution policy: `control`.
 
 Prompt syntax: `{question} or {questions:[{id, question, options:[{id,label}]x3, recommended_option, recommendation_reason}], timeoutSec?}  # 1-8 grouped decisions; runtime adds a 'custom' choice and shared additional_text; questions never approve tools`
 
@@ -449,6 +477,8 @@ Subagent-only internal channel: ask your parent chain for missing context or a t
 
 Default list: no.
 
+Execution policy: `control`.
+
 Prompt syntax: `{question, reason?, blocking?, recommendation?, alternatives?}  # Subagent-only internal channel to the parent chain (never the human UI). Ask your parent for missing context or a task decision; does not approve tools and does not open ask_user`
 
 ```json
@@ -488,6 +518,8 @@ Prompt syntax: `{question, reason?, blocking?, recommendation?, alternatives?}  
 Delegate a subtask to an isolated subagent. For smaller/less capable models, prefer one child with exactly one non-empty 'task' string. Use non-empty 'tasks' (list[str]) only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of 'task' or 'tasks'; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. Optional 'model' ('provider/model'); optional 'tools' (non-empty list of tool names; 'finish' is added automatically if omitted); optional 'mcp_servers' is a list of known server names: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy; optional 'preset' selects a named child configuration, while explicit model/tools override it; optional 'timeout' (seconds, overrides the child idle timeout; 0 selects the configured idle timeout rather than disabling it). Returns the subagent summary, success flag and session id.
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{task, tasks?, model?, tools?, mcp_servers?, preset?, temperature?, temperatureMode?, timeout?}  # For smaller/less capable models, prefer one child with exactly one non-empty task string. Use tasks as a non-empty list only when multiple independent parallel subtasks are explicitly requested. Provide exactly one of task or tasks; never both. Examples: {"task":"inspect X"}; {"tasks":["inspect X","inspect Y"]}. mcp_servers: omit to inherit, [] denies MCP, and named servers restrict access within the parent ceiling and tool policy. A preset supplies child configuration; model and temperature overrides take precedence. timeout overrides child idle timeout (0=configured idle timeout, never disables); temperature overrides temperatureMode, else inherits parent`
 
@@ -564,6 +596,8 @@ Apply an OpenCode patch-format patch, NOT a standard ---/+++ unified diff. patch
 
 Default list: yes.
 
+Execution policy: `serial`.
+
 Prompt syntax: `{patchText, progress_summary?}  # OpenCode patch format, NOT ---/+++ unified diff. Example: *** Begin Patch
 *** Update File: file.txt
 @@
@@ -592,6 +626,8 @@ Prompt syntax: `{patchText, progress_summary?}  # OpenCode patch format, NOT ---
 Fetch one HTTP(S) URL with GET. Args: required 'url'; optional mode 'auto', 'raw', or 'text'.
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text`
 
@@ -624,6 +660,8 @@ Prompt syntax: `{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text`
 Create a durable Task DAG plan (tasks with dependencies) and execute it through the existing subagent lifecycle. Main Agent only. Args: tasks (1-64 objects: id, title, description (non-empty subagent prompt naming the goal and target paths), dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?), optional title, optional dependencies, optional execute (default true), optional maxConcurrent, optional worktree (default false: create an isolated git worktree for this graph). Returns bounded task results and the persisted graphId/revision.
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{title?, execute?, maxConcurrent?, worktree?, tasks:[{id, title, description, dependsOn?, maxAttempts?, preset?, model?, tools?, mcpServers?, timeoutSec?, retryBackoffSec?}], dependencies?:[{taskId, dependsOn, condition?}]} # condition is success|completed|failed; dependsOn is one id or a list # Create and run a durable Task DAG (Main Agent only); execute=false only persists it. Use for multi-step work with dependencies, unrelated to the session parent/child tree`
 
@@ -780,6 +818,8 @@ Read the persisted Task DAG status (tasks with attemptsUsed/attemptsRemaining/ma
 
 Default list: yes.
 
+Execution policy: `serial`.
+
 Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: derived states, attempts (retryDisposition, counters), dependencies; paged response carries hasMore/nextOffset`
 
 ```json
@@ -809,6 +849,8 @@ Prompt syntax: `{graphId?, offset?, limit?}  # Read persisted Task DAG status: d
 Durably resolve a task attempt whose external_state is unknown (Main Agent only). Closed decisions: confirmed_no_effects, effects_verified, compensated, still_unknown. Arguments: graphId, taskId, attemptId, decision; optional evidence, resolutionId. It never dispatches a new attempt or consumes maxAttempts; resume/retry is a separate operation.
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{graphId, taskId, attemptId, decision: confirmed_no_effects|effects_verified|compensated|still_unknown, evidence?, resolutionId?}  # resolve an unknown external_state attempt (Main Agent only); no dispatch, no retry budget`
 
@@ -862,6 +904,8 @@ Idempotently resume a safely-terminated Task DAG task (failed/interrupted with k
 
 Default list: yes.
 
+Execution policy: `serial`.
+
 Prompt syntax: `{graphId, taskId, resumeId?}  # idempotent resume of a safely-terminated task (Main Agent only)`
 
 ```json
@@ -895,6 +939,8 @@ Prompt syntax: `{graphId, taskId, resumeId?}  # idempotent resume of a safely-te
 Controlled replan of a durable Task DAG: add/update/remove pending tasks and dependencies with DAG validation and incrementing revision. Active (running) and completed tasks are immutable. Main Agent only. Args: graphId, execute? (omitted = inherit the graph execute mode; false = persist without dispatch; true = allow dispatch), maxConcurrent? (optional lower per-graph concurrency limit), addTasks?, updateTasks? (one entry per task id; dependsOn replaces that task's predecessors), removeTasks?, dependencies? (dependsOn accepts one id or a list of ids and expands to one edge per id).
 
 Default list: yes.
+
+Execution policy: `serial`.
 
 Prompt syntax: `{graphId, execute?, maxConcurrent?, addTasks?, updateTasks?, removeTasks?, dependencies?}  # Controlled replan; active/completed tasks are immutable (Main Agent only); execute omitted inherits graph mode`
 

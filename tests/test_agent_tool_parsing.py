@@ -706,6 +706,10 @@ async def test_codex_native_batch_abort_persists_ordered_cancelled_pairs(tmp_pat
     (tmp_path / "c.txt").write_text("c\n", encoding="utf-8")
     session = SessionManager.in_memory(str(tmp_path))
     agent = _chatgpt_agent(session, tmp_path)
+    # This test asserts the strict start/end pairing of the sequential dispatch,
+    # so it pins tools.maxParallelCalls to 1.  tests/test_parallel_tool_execution.py
+    # covers the same boundary with a concurrent batch.
+    agent.settings_manager = SettingsManager.in_memory({"tools": {"maxSteps": 3, "maxParallelCalls": 1}})
     provider = _RecordingCodex([ChatResult(text="", raw={}, usage={}, native_tool_calls=[
         {"id": "call-a", "name": "read", "arguments": {"path": "a.txt"}},
         {"id": "call-b", "name": "read", "arguments": {"path": "b.txt"}},
@@ -763,7 +767,9 @@ async def test_codex_native_batch_budget_stop_cancels_remaining_calls(tmp_path: 
     (tmp_path / "b.txt").write_text("b\n", encoding="utf-8")
     session = SessionManager.in_memory(str(tmp_path))
     agent = _chatgpt_agent(session, tmp_path)
-    agent.settings_manager = SettingsManager.in_memory({"tools": {"maxSteps": 3}, "budget": {"maxTimeSec": 1}})
+    agent.settings_manager = SettingsManager.in_memory({
+        "tools": {"maxSteps": 3, "maxParallelCalls": 1}, "budget": {"maxTimeSec": 1},
+    })
     provider = _RecordingCodex([ChatResult(text="", raw={}, usage={}, native_tool_calls=[
         {"id": "call-a", "name": "read", "arguments": {"path": "a.txt"}},
         {"id": "call-b", "name": "read", "arguments": {"path": "b.txt"}},

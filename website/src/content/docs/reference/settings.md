@@ -127,6 +127,7 @@ See [configuration and security](../guides/configuration-security.md).
   "tools": {
     "maxSteps": 100,
     "timeoutSec": 30,
+    "maxParallelCalls": 4,
     "approval": false,
     "approvalTools": [
       "bash",

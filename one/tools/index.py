@@ -40,6 +40,28 @@ PROGRESS_SUMMARY_TOOL_NAMES: frozenset[str] = frozenset(
     {"read", "grep", "find", "bash", "edit", "write", "apply_patch"}
 )
 
+#: Execution policies for one native tool batch (Issue #98).  A model response
+#: may return several tool calls at once.  The batch is dispatched concurrently
+#: only when *every* call in it is declared ``parallel_safe``; anything else
+#: keeps the whole batch sequential.  ``control`` names the control-flow tools
+#: that end or pause the turn and are never mixed with other calls.
+EXECUTION_SERIAL = "serial"
+EXECUTION_PARALLEL_SAFE = "parallel_safe"
+EXECUTION_CONTROL = "control"
+
+#: Audited allowlist of built-in tools that are independent local reads.  A
+#: tool is serial unless it is declared here: neither the tool name nor a
+#: preset is evidence that a tool is side-effect free, and tools that are not
+#: built-ins (MCP, extensions) have no declaration at all and stay serial.
+PARALLEL_SAFE_TOOL_NAMES: frozenset[str] = frozenset(
+    {"read", "read_image", "grep", "find", "ls", "evidence_read"}
+)
+
+#: Control-flow tools.  Classified separately from the concurrency policy: they
+#: remain single-call batches, which ``AgentSession._native_tool_calls`` already
+#: enforces for native provider output.
+CONTROL_TOOL_NAMES: frozenset[str] = frozenset({"finish", "ask_user", "request_parent_input"})
+
 
 class ToolDef:
     def __init__(
@@ -50,6 +72,7 @@ class ToolDef:
         schema: dict[str, Any] | None = None,
         *,
         supports_progress_summary: bool = False,
+        execution_policy: str = EXECUTION_SERIAL,
     ) -> None:
         self.name = name
         self.description = description
@@ -58,6 +81,9 @@ class ToolDef:
         # ``progress_summary`` is orchestration metadata, not a tool argument:
         # it is advertised here and stripped by AgentSession before execution.
         self.supports_progress_summary = supports_progress_summary
+        # Concurrency safety of this tool inside a native batch.  The default is
+        # the safe one; only the audited allowlist below may change it.
+        self.execution_policy = execution_policy
 
 
 def _with_progress_summary(schema: dict[str, Any], max_chars: int) -> dict[str, Any]:
@@ -299,6 +325,28 @@ all_tools: dict[str, ToolDef] = {
         },"required":["graphId"],"additionalProperties":False},
     ),
 }
+
+# Apply the declared policies to the tool definitions.  This is the only place
+# a built-in tool becomes ``parallel_safe``: a name listed in the allowlist that
+# has no tool definition fails here, at import time, rather than falling back to
+# an inferred policy.
+for _tool_name in sorted(PARALLEL_SAFE_TOOL_NAMES):
+    all_tools[_tool_name].execution_policy = EXECUTION_PARALLEL_SAFE
+for _tool_name in sorted(CONTROL_TOOL_NAMES):
+    all_tools[_tool_name].execution_policy = EXECUTION_CONTROL
+
+
+def tool_execution_policy(name: str) -> str:
+    """Return the declared execution policy of a built-in tool.
+
+    Unknown tools — MCP tools, extension tools, typos — have no declaration and
+    are serial.  A declaration is never inferred from the name.
+    """
+    tool = all_tools.get(name)
+    if tool is None:
+        return EXECUTION_SERIAL
+    return tool.execution_policy or EXECUTION_SERIAL
+
 
 coding_tools = [all_tools["read"], all_tools["read_image"], all_tools["bash"], all_tools["edit"], all_tools["write"], all_tools["apply_patch"]]
 read_only_tools = [all_tools["read"], all_tools["read_image"], all_tools["grep"], all_tools["find"], all_tools["ls"]]
