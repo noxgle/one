@@ -58,7 +58,7 @@ def _provider_conversation(agent: AgentSession) -> list[dict[str, Any]]:
     current date) after the conversation, so a plan change cannot break the
     cached prefix. These assertions are about the conversation itself.
     """
-    return agent._flatten_messages_for_provider()[1:-1]
+    return agent._flatten_messages_for_provider()[1:]
 
 
 @pytest.mark.asyncio
