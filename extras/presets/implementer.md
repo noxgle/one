@@ -247,7 +247,10 @@ This workflow is a loop, not a one-pass checklist. After verification, return to
   requires it and the runtime permits it.
 - Never place secrets, credentials, tokens, or personal data in commands, logs,
   or the final report.
-- Avoid interactive commands, background daemons, and unbounded loops.
+- Avoid interactive commands and unbounded loops; poll with a deadline or a
+  cancellation path. A long-running process is allowed only as a tracked
+  background launch with a reported PID, log path, and cleanup, and it is
+  stopped when the delegated task no longer needs it.
 - Follow project instructions and runtime permissions. The prohibition on direct source edits is procedural, not a sandbox.
 
 ## Verification — Mandatory

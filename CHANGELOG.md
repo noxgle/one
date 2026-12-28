@@ -8,6 +8,62 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Managed background processes instead of a blanket prohibition (Issue #100,
+  2026-12-28).** `RESOURCE CONTROL` used to say `No background daemons or
+  infinite loops`, which discouraged an agent from starting the very server, test
+  server, local database, or file watcher its task required - while the shared
+  preset protocol repeated the same ban. The prohibition is replaced by a
+  managed-process policy that is injected verbatim into both shared prompt
+  locations from one constant, `_MANAGED_PROCESS_POLICY_LINES` in
+  `one/resources/resource_loader.py` through the new `_apply_prompt_placeholders`,
+  so a replacement preset role cannot inherit a rule the default prompt does not
+  have. Task-required long-running services are allowed; detached launches and
+  unbounded waits are still prohibited, and readiness is polled with a deadline.
+  The shipped
+  `coder-junior`, `coder-senior`, and `implementer` presets carry the same policy
+  instead of the old blanket line.
+  Prompt wording alone was not sufficient: the audit showed that `sleep 5 & echo
+  started` blocked `bash` until the timeout because the backgrounded child kept
+  the output pipe open, and the timeout's process-group kill then destroyed that
+  child, so the agent could not run a service at all and got a bare
+  `Command timed out` back. `bash` now has a tracked background mode,
+  `background: true`: the command starts in its own process session with stdout
+  and stderr redirected into a per-launch log file, and the result reports
+  `processId`, `pid`, `pgid`, `logPath`, a `running`/`exited` startup status
+  decided by a short probe (a service that dies instantly is reported as a
+  failure with its log tail), and the stop path. Readiness is inspected with
+  ordinary tools - `kill -0 <pid>` or `read` on the reported log path.
+  `one/core/background_processes.py` adds `BackgroundProcessRegistry` and
+  `ManagedProcess`: session-scoped, created lazily so a session that never
+  launches anything never creates the log directory, holding at most 16 groups and
+  evicting only its own old exited records. Termination is `SIGTERM` to the
+  process group, a 2 s grace window, then `SIGKILL`, and it targets exactly the
+  groups the registry started. `AgentSession.dispose()` performs that cleanup at
+  the session boundary (close, switch, TUI/CLI exit, RPC teardown, subagent
+  teardown) behind a shielded 5 s window, and a process-exit net covers anything
+  still running if that window is cut short. `background: true` without a registry
+  is refused rather than silently detached, the tracked limit reports an
+  actionable error instead of dropping a process, and a foreground timeout on a
+  command containing a bare `&` now explains that the pipe wait killed the group
+  and points at the tracked path. Capability policy is unchanged: a preset that
+  does not allow `bash` cannot reach the background launch either.
+  Tests: new `tests/test_background_processes.py` (28 tests, added to the `tools`
+  suite and to the change selector) starts real processes and asserts that a
+  foreground timeout, a cancellation, a registry termination, and a session dispose
+  each remove the whole group the agent started - children included - while an
+  unrelated process group it did not start survives; plus launch status, log
+  capture, immediate-failure reporting, refusal without a registry, the tracked
+  limit, log-directory placement for transient versus persistent sessions, the
+  readonly-policy block, and prompt regression tests that pin the identical policy
+  block in both prompt locations and the advertised `bash` schema against the
+  dispatched arguments. The three existing prompt assertions that pinned the old
+  `bash` schema line were updated. Two budget-edge fixtures were given slack
+  rather than weakened assertions: the two skill-invocation tests in
+  `tests/test_skills.py` now run on a model with normal context headroom (gpt-4's
+  8192 window sat exactly on the sendability edge of the default prompt) and the
+  L5 truncation-planner test in `tests/test_compaction.py` uses a 9000 window that
+  still forces tail truncation. Verification: see the PR evidence note.
+
 - **Bounded parallel execution for concurrency-safe native tool batches (Issue #98,
   2026-12-28).** Independent reads that one model response asks for no longer pay the
   sum of their latencies. Every built-in tool now declares an execution policy in

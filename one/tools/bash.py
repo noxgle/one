@@ -9,7 +9,7 @@ import re
 import signal
 import tempfile
 from collections.abc import Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from .common import strip_ansi, truncate_tail
 
@@ -21,6 +21,12 @@ if TYPE_CHECKING:
 _FULLSCREEN_MARKERS = ("\x1b[?1049h", "\x1b[?1049l", "\x1b[?1047h", "\x1b[?1047l", "\x1b[?47h", "\x1b[?47l")
 
 _FULLSCREEN_CTRL_RE = re.compile(r"\x1b\[[0-9;?]*[HfJKG]")
+
+#: A command that starts a child with a bare `&` while its output stays on the
+#: shell pipe.  The shell call then keeps waiting for that child, so a
+#: foreground timeout kills the whole process group (Issue #100).  `&&` is not
+#: a match.
+_BACKGROUND_JOB_RE = re.compile(r"(?<![&])&(?![&])")
 
 
 def _looks_fullscreen(text: str) -> bool:
@@ -46,8 +52,27 @@ def _looks_fullscreen(text: str) -> bool:
     return len(sequences) >= 3 and (raw_bytes - stripped_bytes) / raw_bytes > 0.3
 
 
-async def bash_tool(cwd: str, command: str, timeout: int | None = None, command_prefix: str | None = None) -> dict:
+async def bash_tool(
+    cwd: str,
+    command: str,
+    timeout: int | None = None,
+    command_prefix: str | None = None,
+    background: bool = False,
+    process_registry: Any | None = None,
+) -> dict:
+    """Run *command* in the foreground, or start it as a tracked background process.
+
+    ``background=True`` hands the command to the session's
+    :class:`~one.core.background_processes.BackgroundProcessRegistry`, which owns
+    the process group, the log file, the startup status, and the cleanup path.
+    Without a registry the launch is refused: ONE never detaches a process whose
+    lifecycle it cannot track, log, and terminate.
+    """
     final_command = f"{command_prefix}; {command}" if command_prefix else command
+    if background:
+        if process_registry is None:
+            return _refuse_untracked_launch()
+        return await process_registry.start(final_command, cwd)
     proc = await asyncio.create_subprocess_shell(
         final_command,
         cwd=cwd,
@@ -57,7 +82,30 @@ async def bash_tool(cwd: str, command: str, timeout: int | None = None, command_
         start_new_session=True,
     )
 
-    return await _communicate_process(proc, timeout)
+    return await _communicate_process(proc, timeout, command=final_command)
+
+
+def _refuse_untracked_launch() -> dict:
+    """An actionable refusal instead of a silently detached process."""
+    message = (
+        "background=true needs the session process registry, which is unavailable here. "
+        "ONE does not start a detached process it cannot track, log, and terminate."
+    )
+    return {
+        "ok": False,
+        "background": False,
+        "output": message,
+        "exitCode": None,
+        "timedOut": False,
+        "cancelled": False,
+        "truncated": False,
+        "fullscreen": False,
+        "fullOutputPath": None,
+        "content": [{"type": "text", "text": message}],
+        "details": None,
+        "error": message,
+        "errorType": "BackgroundRegistryUnavailable",
+    }
 
 
 def _manual_environment(tweaks: Mapping[str, str | None]) -> dict[str, str]:
@@ -98,7 +146,11 @@ async def manual_command_tool(plan: ManualCommandPlan, timeout: int | None = Non
     return await _communicate_process(proc, timeout)
 
 
-async def _communicate_process(proc: asyncio.subprocess.Process, timeout: int | None) -> dict:
+async def _communicate_process(
+    proc: asyncio.subprocess.Process,
+    timeout: int | None,
+    command: str | None = None,
+) -> dict:
     output = b""
     full_path = None
     try:
@@ -144,6 +196,12 @@ async def _communicate_process(proc: asyncio.subprocess.Process, timeout: int | 
             # Avoid hanging forever on buggy shell/process states.
             pass
         output += b"\n\nCommand timed out"
+        if _BACKGROUND_JOB_RE.search(command or ""):
+            output += (
+                b"\n\n[This command backgrounded a child with '&' while its output stayed on the "
+                b"pipe, so the shell call kept waiting and the timeout killed the whole process "
+                b"group. Start long-running services with a tracked background launch instead.]"
+            )
     else:
         timed_out = False
 

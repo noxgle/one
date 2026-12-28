@@ -234,12 +234,14 @@ RULES: tuple[Rule, ...] = (
             "tests/test_web_connect_runtime.py",
             "tests/test_write_tool_diagnostic.py",
             "tests/test_progress_summary.py",
+            "tests/test_background_processes.py",
         ),
     ),
     Rule(
         "agent-loop",
         (
             "one/core/agent_session.py",
+            "one/core/background_processes.py",
             "one/core/event_bus.py",
             "one/core/types.py",
             "one/core/tool_text_protocols.py",
@@ -257,6 +259,7 @@ RULES: tuple[Rule, ...] = (
             "tests/test_system_prompt.py",
             "tests/test_progress_summary.py",
             "tests/test_unlimited_steps.py",
+            "tests/test_background_processes.py",
         ),
     ),
     Rule(

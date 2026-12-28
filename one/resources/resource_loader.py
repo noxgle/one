@@ -217,7 +217,7 @@ def _build_header(cwd: str) -> str:
 
 TOOL_ARG_SCHEMAS: dict[str, str] = {
     "read": "{path, offset?, limit?, progress_summary?} # Read text with original 1-based line numbers; offset=1-based line. 'N: ' prefixes are not file content; omit them from edits. May truncate. Images: read_image.",
-    "bash": "{command, timeout?, progress_summary?}  # timeout in seconds; default if omitted",
+    "bash": "{command, timeout?, background?, progress_summary?}  # timeout in seconds; default if omitted; background:true = tracked background launch (PID and log path reported; group terminated at the session boundary)",
     "edit": "{path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL; match a short, non-empty, unique oldString; newString may be empty to delete. In literal JSON escape newlines, quotes and backslashes according to JSON rules. For long/hard-to-escape edits prefer apply_patch over overwriting the whole file with write."
             r' Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}',
     "write": "{path, content, progress_summary?}  # content must be an explicit string; overwrites the file and content:'' deliberately empties it. Never pass writeContentOmitted or '[omitted from model context]' as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. In bash, <<'ONE_EOF' with a unique delimiter preserves literal text; verify the file.",
@@ -239,6 +239,18 @@ TOOL_ARG_SCHEMAS: dict[str, str] = {
     "read_image": "{path}  # read an image file and return its content as a base64-encoded blob with metadata",
     "web_connect": "{url, mode?}  # GET one HTTP(S) URL; mode is auto, raw, or text",
 }
+
+# Managed-process policy (Issue #100).  ONE block of rules, injected verbatim
+# into both shared prompt locations, so a replacement preset role cannot inherit
+# a contradictory blanket prohibition while the default prompt allows a task-
+# required development server.  The runtime half of this contract lives in
+# `one/core/background_processes.py` and `one.tools.bash`.
+_MANAGED_PROCESS_POLICY_LINES: tuple[str, ...] = (
+    "- Do not start detached background processes unnecessarily.",
+    "- A long-running service the task requires must be a tracked background launch (bash 'background': true), never a bare '&' whose timeout kills the whole group.",
+    "- Manage it from its launch result (PID, log path, startup status), poll readiness with a deadline, stop temporary ones when no longer needed; ONE terminates every tracked group at the session boundary.",
+)
+_MANAGED_PROCESS_POLICY = "\n".join(_MANAGED_PROCESS_POLICY_LINES)
 
 # Injected via replace() (not str.format) because the text contains literal JSON braces.
 _BASE_PROMPT = """You are ONE an autonomous terminal agent. Solve the task via shell/file ops.
@@ -309,7 +321,7 @@ RESOURCE CONTROL
 - Default timeout __DEFAULT_TOOL_TIMEOUT__s if not specified.
 - Avoid recursive filesystem scans unless required.
 - Avoid unbounded output.
-- No background daemons or infinite loops.
+__MANAGED_PROCESS_POLICY__
 
 CONSTRAINTS
 - Each command runs in an isolated shell (no persistent cd).
@@ -344,8 +356,22 @@ Return ONLY one JSON dict per response: {"tool":"<name>","args":{...}}.
 For a final answer use {"tool":"finish","args":{"summary":"<answer text>","goal_success":true}}; finish is terminal and must not ask for missing information.
 Do not output prose, reasoning, extra fields, or text outside that JSON call.
 Inspect tool results before claiming success; preserve evidence/result safety and do not invent verification.
-Never retry identical failing commands; no interactive tools, background daemons, or infinite loops.
+Never retry identical failing commands; no interactive tools, and no unbounded loops or waits: poll with a deadline or a cancellation path.
+__MANAGED_PROCESS_POLICY__
 """
+
+
+def _apply_prompt_placeholders(text: str, tools_list: str, default_timeout: Any) -> str:
+    """Fill one prompt template with the shared runtime values.
+
+    Both shared prompt locations go through here, so the managed-process policy
+    cannot diverge between the default prompt and the preset tool protocol.
+    """
+    return (
+        text.replace("__TOOLS__", tools_list)
+        .replace("__DEFAULT_TOOL_TIMEOUT__", str(default_timeout))
+        .replace("__MANAGED_PROCESS_POLICY__", _MANAGED_PROCESS_POLICY)
+    )
 
 
 class DefaultResourceLoader:
@@ -624,9 +650,13 @@ class DefaultResourceLoader:
         default_timeout = getattr(self.settings_manager, "get_tool_timeout_sec", lambda: 30)()
         role = base_role if base_role is not None else self.system_prompt
         custom_preset_role = base_role is not None
-        prompt = f"{_build_header(self.cwd)}\n\n{role}" if role else _build_header(self.cwd) + _BASE_PROMPT.replace("__TOOLS__", tools_list).replace("__DEFAULT_TOOL_TIMEOUT__", str(default_timeout))
+        prompt = (
+            f"{_build_header(self.cwd)}\n\n{role}"
+            if role
+            else _build_header(self.cwd) + _apply_prompt_placeholders(_BASE_PROMPT, tools_list, default_timeout)
+        )
         if custom_preset_role:
-            prompt += "\n\n" + _PRESET_TOOL_PROTOCOL.replace("__TOOLS__", tools_list).replace("__DEFAULT_TOOL_TIMEOUT__", str(default_timeout))
+            prompt += "\n\n" + _apply_prompt_placeholders(_PRESET_TOOL_PROTOCOL, tools_list, default_timeout)
         # Preserve the historical --system-prompt branch byte-for-byte: it did
         # not append project/skill context. Preset roles intentionally retain
         # the invariant context below.

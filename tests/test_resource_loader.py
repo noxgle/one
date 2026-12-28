@@ -152,7 +152,7 @@ def test_prompt_includes_all_schemas_regression():
     prompt = loader.get_system_prompt(selected_tools=tools)
     # Regression guards for existing schemas
     assert "- read {path, offset?, limit?, progress_summary?}" in prompt
-    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, background?, progress_summary?}" in prompt
     assert '- edit {path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL' in prompt
     assert 'newString may be empty to delete' in prompt
     assert 'prefer apply_patch over overwriting the whole file with write' in prompt
@@ -200,7 +200,7 @@ def test_get_system_prompt_default_tools():
     loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent", settings=settings)
     prompt = loader.get_system_prompt()  # defaults to ["read", "bash", "edit", "write"]
     assert "- read {path, offset?, limit?, progress_summary?}" in prompt
-    assert "- bash {command, timeout?, progress_summary?}" in prompt
+    assert "- bash {command, timeout?, background?, progress_summary?}" in prompt
     assert '- edit {path, edits: [{oldString, newString}], progress_summary?}  # path is TOP-LEVEL' in prompt
     assert 'newString may be empty to delete' in prompt
     assert 'prefer apply_patch over overwriting the whole file with write' in prompt

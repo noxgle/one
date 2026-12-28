@@ -131,6 +131,7 @@ case "$suite" in
             tests/test_agent_tool_parsing.py tests/test_subagents.py tests/test_spawn_subagent_errors.py \
             tests/test_web_connect.py tests/test_web_connect_runtime.py \
             tests/test_parallel_tool_execution.py \
+            tests/test_background_processes.py \
             tests/test_clipboard_image.py tests/test_image_attachments.py \
             tests/test_subagent_metadata_header.py tests/test_subagent_model_availability.py \
             tests/test_subagent_monitor.py tests/test_task_graph_tools.py \

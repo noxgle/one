@@ -1772,8 +1772,12 @@ async def test_v2_sendable_skip_does_not_exhaust_preflight_guard(tmp_path):
 
 def test_v2_l5_planner_shrinks_tail_to_newest_messages(tmp_path):
     """T021: _plan_projection_truncation keeps the newest replay-safe suffix."""
+    # 9000 rather than 8000: the planner budgets the whole request, including the
+    # advertised tool schemas, and this test only asserts *that* the tail is shrunk
+    # to the newest suffix - 9000 still forces truncation (the 40k-char tail is
+    # well over the window) without sitting exactly on the tool-schema edge.
     agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
-                      model=ModelInfo("openai", "small", context_window=8000))
+                      model=ModelInfo("openai", "small", context_window=9000))
     summary = {"role": "custom", "customType": "compaction_summary", "content": "s"}
     tail = [{"role": "assistant", "content": "a" * 2000} for _ in range(20)]
     budget = agent._context_budget()

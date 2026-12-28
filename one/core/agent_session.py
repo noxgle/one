@@ -27,6 +27,7 @@ from typing import Any, Protocol
 from urllib.parse import urlsplit, urlunsplit
 
 from one.core.activity_watchdog import ActivityWatchdog
+from one.core.background_processes import BackgroundProcessRegistry, process_log_dir
 from one.core.compaction.checkpoint import CheckpointFailure, generate_checkpoint
 from one.core.compaction.constraints import extract_constraints_with_archive, render_ledger
 from one.core.compaction.fidelity import restore_recent_elisions
@@ -1019,6 +1020,12 @@ class AgentSession:
         self._last_output_request: dict[str, Any] | None = None
         self._active_bash_tasks: set[asyncio.Task] = set()
         self._active_tool_tasks: set[asyncio.Task] = set()
+        #: Long-running processes this session started through
+        #: ``bash background:true``.  The registry owns their process groups,
+        #: logs, and cleanup, and ``dispose()`` terminates every group it
+        #: started.  Created lazily, so sessions that never launch anything
+        #: never create the log directory.
+        self._background_processes: BackgroundProcessRegistry | None = None
         #: Tool results of one concurrently dispatched batch, buffered by call id
         #: so the provider replay keeps the original call order.  ``None`` when
         #: no concurrent batch is in flight.
@@ -2178,7 +2185,7 @@ class AgentSession:
         # Do not turn arbitrary JSON mentioned in assistant prose into an action.
         # These names mirror the registered tool argument schemas.
         flat_argument_fields = {
-            "bash": frozenset({"command", "timeout"}),
+            "bash": frozenset({"command", "timeout", "background"}),
             "spawn_subagent": frozenset({"task", "tasks", "model", "tools", "mcp_servers", "preset", "temperature", "temperatureMode", "timeout"}),
             "task_graph_create": frozenset({"tasks", "title", "execute", "dependencies"}),
             "task_graph_status": frozenset({"graphId", "offset", "limit"}),
@@ -3197,7 +3204,25 @@ class AgentSession:
         elif tool_name == "ls":
             result = await asyncio.to_thread(fn, cwd, args.get("path", "."))
         elif tool_name == "bash":
-            result = fn(cwd, args.get("command", ""), effective_timeout, self.settings_manager.get_shell_command_prefix())
+            if self._background_launch_requested(args):
+                # Only a tracked background launch needs the session registry and
+                # the extra arguments; the foreground path keeps its existing
+                # call shape (and its existing tool-stub compatibility).
+                result = fn(
+                    cwd,
+                    args.get("command", ""),
+                    effective_timeout,
+                    self.settings_manager.get_shell_command_prefix(),
+                    background=True,
+                    process_registry=self._background_process_registry(),
+                )
+            else:
+                result = fn(
+                    cwd,
+                    args.get("command", ""),
+                    effective_timeout,
+                    self.settings_manager.get_shell_command_prefix(),
+                )
         elif tool_name == "finish":
             result = fn(args.get("summary", ""), bool(args.get("goal_success", True)),
                        report=args.get("report"))
@@ -9769,6 +9794,37 @@ class AgentSession:
         finally:
             self._active_bash_tasks.discard(task)
 
+    def _background_process_registry(self) -> BackgroundProcessRegistry:
+        """The session-scoped owner of the tracked background process groups.
+
+        Created lazily: a session that never launches a long-running process
+        never creates the log directory.
+        """
+        if self._background_processes is None:
+            agent_dir = getattr(self.resource_loader, "agent_dir", None)
+            # A transient session already removes its own storage directory on
+            # dispose; a persistent session keeps its logs under the agent
+            # state directory so the reported paths stay inspectable.
+            storage_dir = self._storage_dir if getattr(self, "_owns_temp_dir", False) else ""
+            self._background_processes = BackgroundProcessRegistry(
+                log_dir=process_log_dir(
+                    agent_dir if isinstance(agent_dir, str) and agent_dir else None,
+                    storage_dir,
+                    str(getattr(self, "session_id", "") or ""),
+                )
+            )
+        return self._background_processes
+
+    @staticmethod
+    def _background_launch_requested(args: dict[str, Any]) -> bool:
+        """Only a real ``true`` requests a tracked background launch."""
+        raw = args.get("background", False)
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, str):
+            return raw.strip().lower() in {"true", "1", "yes"}
+        return bool(raw)
+
     def abort_bash(self) -> None:
         for task in list(self._active_bash_tasks):
             if not task.done():
@@ -10580,6 +10636,22 @@ class AgentSession:
         return result
 
     async def dispose(self) -> None:
+        # Session boundary: every background process group this session started
+        # is terminated here.  Processes this session did not start are never
+        # touched.
+        background_registry = self._background_processes
+        if background_registry is not None and not background_registry.closed:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(background_registry.terminate_all(reason="session disposed")),
+                    timeout=5.0,
+                )
+            except (TimeoutError, asyncio.CancelledError):
+                # Keep the registry registered: the process-exit net still owns
+                # any group that did not stop inside this window.
+                pass
+            except Exception:
+                pass
         checkpoint = getattr(self, "_checkpoint_manager", None)
         if checkpoint is not None:
             checkpoint.tokens.clear()
