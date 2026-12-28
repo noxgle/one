@@ -57,10 +57,11 @@ def plan_tool(plan: Any) -> dict:
     """Store an execution plan for the current task.
 
     The plan stays provider-visible on every step through request-scoped runtime
-    context. Codex Responses receives it through top-level ``instructions``
-    after ``input``, outside the cached prefix; other providers retain the
-    system-prompt placement. It is not persisted as a synthetic conversation
-    turn. Adapt it via the plan tool when the situation changes materially.
+    context. GPT-6.2+ Codex Responses receives it through top-level
+    ``instructions`` after ``input``, outside the cached prefix; earlier Codex
+    models receive a later developer message, and other providers retain the
+    system-prompt placement. It is not persisted as a synthetic user turn.
+    Adapt it via the plan tool when the situation changes materially.
     """
     normalized = normalize_plan(plan)
     return {
