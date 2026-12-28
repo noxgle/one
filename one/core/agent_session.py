@@ -4525,20 +4525,32 @@ class AgentSession:
                 summary["capacity"] = capacity_note
             summary["content"] = [{"type": "text", "text": _bounded_graph_summary_text(summary)}]
             return summary
-        if self._run_context is None:
-            # Own the graph run through the normal run-operation lifecycle so
-            # run history, cancellation, cleanup and final state are tracked.
-            outcome = await self._run_operation(
-                lambda: self._run_task_graph(graph),
-                final_state=_task_graph_node_state,
-            )
-            summary = outcome if isinstance(outcome, dict) else {
-                "ok": False, "graphId": graph.graph_id, "executed": True,
-                "error": "Task graph run was cancelled", "cancelled": True,
-            }
-        else:
-            # Main Agent task graph runs inside the current run context.
-            summary = await self._run_task_graph(graph)
+        # The execution manager owns the lifecycle in the background. Returning
+        # the graph id here lets the Main Agent continue coordinating while
+        # task_graph_status exposes durable progress; this tool never waits for
+        # the slowest child attempt to finish.
+        from one.core.task_graph_execution_manager import execution_manager
+        from one.core.task_graph_service import execution_state
+
+        scheduling = await execution_manager(self).start(graph, await_dispatch=False)
+        state = execution_state(self, graph)
+        summary = {
+            "ok": bool(scheduling.get("scheduled")),
+            "graphId": graph.graph_id,
+            "revision": graph.revision,
+            "executed": bool(scheduling.get("scheduled")),
+            "scheduled": bool(scheduling.get("scheduled")),
+            # The non-blocking contract deliberately does not wait for proof
+            # that the first attempt was dispatched; poll task_graph_status.
+            "dispatched": False,
+            "readyCount": state["readyCount"],
+            "finished": state["finished"],
+            "executionState": state["executionState"],
+            "statusCounts": graph.to_summary()["statusCounts"],
+            "reason": scheduling.get("reason") or (
+                "execution_scheduled" if scheduling.get("scheduled") else "execution_not_scheduled"
+            ),
+        }
         if capacity_note is not None:
             summary.setdefault("capacity", capacity_note)
         summary.setdefault("content", [{"type": "text", "text": _bounded_graph_summary_text(summary)}])

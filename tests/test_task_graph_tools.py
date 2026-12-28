@@ -4,6 +4,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
@@ -37,12 +38,19 @@ async def test_task_graph_create_executes_via_subagent_lifecycle(tmp_path: Path)
         _tool("finish", summary="second done", goal_success=True),
         _tool("finish", summary="parent done", goal_success=True),
     ])}
-    # The provider is shared by parent and children; scripted sequence matches lifecycle.
+    # The create tool returns as soon as the manager owns the graph. The
+    # parent turn and graph lifecycle may then progress independently.
     await agent.prompt("plan and execute")
     assert agent.get_last_finish_result()["finished"] is True
-    # Sidecar persists the graph.
     assert agent.session_manager.session_file is not None
     graph = load_task_graph(agent)
+    assert graph is not None
+    from one.core.task_graph_execution_manager import execution_manager
+
+    background = execution_manager(agent)._tasks.get(graph.graph_id)
+    if background is not None:
+        await background
+    graph = load_task_graph(agent, graph.graph_id)
     assert graph is not None
     assert [t.task_id for t in graph.tasks] == ["t1", "t2"]
     assert graph.task("t1").status is TaskStatus.COMPLETED
@@ -50,6 +58,59 @@ async def test_task_graph_create_executes_via_subagent_lifecycle(tmp_path: Path)
     attempt = graph.latest_attempt_for("t2")
     assert attempt is not None and attempt.run_node_id and attempt.session_id
     assert attempt.run_node_id != attempt.session_id
+
+
+@pytest.mark.asyncio
+async def test_task_graph_create_returns_after_scheduling_background_execution(tmp_path: Path) -> None:
+    from one.core.run_context import NodeState, RunContext
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph_execution_manager import execution_manager
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    # Simulate the Main Agent's active prompt root while the graph is scheduled.
+    parent_context = RunContext(agent.session_id, agent.settings_manager.get_run_limits())
+    parent_task = asyncio.create_task(asyncio.sleep(0))
+    parent_context.start(parent_context.root_id, parent_task)
+    agent._run_context = parent_context
+    agent._run_node_id = parent_context.root_id
+
+    async def wait_for_release(graph: Any, **kwargs: Any) -> dict[str, Any]:
+        started.set()
+        await release.wait()
+        return {"finished": False}
+
+    agent._run_graph_lifecycle = wait_for_release  # type: ignore[method-assign]
+    created = await agent._task_graph_create({
+        "execute": True,
+        "tasks": [{"id": "slow", "title": "Slow", "description": "wait for background"}],
+    })
+    assert created["ok"] is True
+    assert created["scheduled"] is True
+    assert created["dispatched"] is False
+    assert created["executionState"] == "running"
+    assert created["finished"] is False
+    await started.wait()
+    manager = execution_manager(agent)
+    background = manager._tasks[created["graphId"]]
+    runtime = manager._runtime_sessions[created["graphId"]]
+    assert not background.done()
+    assert runtime is not agent
+    assert runtime._run_context is None
+    assert agent._run_context is parent_context
+    # The Main Agent can finish its prompt root while the DAG run remains live.
+    await parent_task
+    parent_context.finalize(parent_context.root_id, NodeState.COMPLETED)
+    assert not background.done()
+    release.set()
+    await background
+    persisted = load_task_graph(agent, created["graphId"])
+    assert persisted is not None
 
 
 def test_task_graph_tools_are_registered_with_schemas_and_prompt() -> None:

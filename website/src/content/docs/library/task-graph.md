@@ -35,6 +35,16 @@ subtree cancellation. Only `TaskAttempt` links the two (`run_node_id` +
 
 ## Execution
 
+\`task_graph_create(execute=true)\` persists the DAG and hands its run to the
+per-session \`TaskGraphExecutionManager\`. The manager runs the graph with an isolated `RunContext` while sharing
+session-level admission and provider cooldown registries with the Main Agent.
+The tool returns once the run is scheduled; it does not wait for the slowest
+child or for the graph to finish. The response includes \`graphId\`, \`scheduled\`, \`dispatched\`, \`readyCount\`
+and \`executionState\`. A \`dispatched=false\` response means the tool did not
+wait for dispatch confirmation, not that the graph was discarded. Use
+\`task_graph_status(graphId)\` to inspect durable progress and final outcome.
+\`execute=false\` still persists a plan without scheduling execution.
+
 `GraphScheduler` is deterministic code (no model calls): ready tasks are
 ordered by priority, creation order and `task_id`, subject to available
 subagent capacity (`subagents.maxConcurrent` and

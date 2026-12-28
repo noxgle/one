@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
@@ -73,11 +74,17 @@ class TaskGraphExecutionManager:
         self._graphs: dict[str, Any] = {}
         self._expectations: list[_Expectation] = []
         self._last_outcome: dict[str, dict[str, Any]] = {}
+        # A detached AgentSession view owns each background graph's RunContext.
+        # The public session may continue accepting Main Agent turns while a
+        # graph is running; sharing its root context would let the prompt's
+        # finalizer close a root that still has active DAG children.
+        self._runtime_sessions: dict[str, Any] = {}
 
     # ── Introspection ───────────────────────────────────────────────────
     def executor_for(self, graph_id: str) -> Any | None:
         """Return the live executor for *graph_id*, if a run is in progress."""
-        executor = getattr(self.session, "_task_graph_executor", None)
+        runtime = self._runtime_sessions.get(graph_id, self.session)
+        executor = getattr(runtime, "_task_graph_executor", None)
         graph = getattr(executor, "graph", None) if executor is not None else None
         if graph is not None and getattr(graph, "graph_id", None) == graph_id:
             return executor
@@ -338,8 +345,24 @@ class TaskGraphExecutionManager:
             self.notify_task_result(graph_id, task_id, result)
 
         error: Exception | None = None
+        runtime = copy.copy(self.session)
+        # Background graph work must not attach descendants to a Main Agent
+        # prompt's RunContext: that root is finalized when the prompt returns.
+        # Give the graph its own lifecycle context while sharing session-level
+        # admission/cooldown registries, event listeners, stores and settings.
+        runtime._run_context = None  # noqa: SLF001
+        runtime._run_node_id = None  # noqa: SLF001
+        runtime._last_run_context = None  # noqa: SLF001
+        runtime._task_graph_executor = None  # noqa: SLF001
+        runtime._task_graph_execution_manager = self  # noqa: SLF001
+        from one.core.provider_rate_limit import provider_rate_limiter
+        from one.core.task_dispatcher import session_admission
+
+        runtime._task_graph_admission = session_admission(self.session)  # noqa: SLF001
+        runtime._provider_rate_limiter = provider_rate_limiter(self.session)  # noqa: SLF001
+        self._runtime_sessions[graph_id] = runtime
         try:
-            await self.session._run_graph_lifecycle(  # noqa: SLF001
+            await runtime._run_graph_lifecycle(  # noqa: SLF001
                 graph, on_dispatch=on_dispatch, on_task_result=on_task_result,
             )
         except Exception as exc:  # noqa: BLE001 - surfaced through the run state
@@ -355,12 +378,15 @@ class TaskGraphExecutionManager:
             for expectation in list(self._expectations):
                 if expectation.graph_id == graph_id:
                     expectation.resolve(dispatched=False, reason=reason)
+            if self._runtime_sessions.get(graph_id) is runtime:
+                self._runtime_sessions.pop(graph_id, None)
 
     def _discard(self, graph_id: str) -> None:
         task = self._tasks.get(graph_id)
         if task is not None and task.done():
             self._tasks.pop(graph_id, None)
             self._graphs.pop(graph_id, None)
+            self._runtime_sessions.pop(graph_id, None)
 
 
 def execution_manager(session: Any) -> TaskGraphExecutionManager:

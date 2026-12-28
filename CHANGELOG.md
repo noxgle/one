@@ -8,6 +8,15 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG #89 — non-blocking graph creation.** \`task_graph_create(execute=true)\`
+  now hands the persisted DAG to the per-session \`TaskGraphExecutionManager\`
+  and returns its graph id and scheduling state instead of awaiting every
+  child attempt. The manager uses a detached `AgentSession` view with its own
+  `RunContext`, while sharing the session-wide child-admission and provider
+  cooldown registries. The Main Agent can continue coordinating and inspect progress
+  through \`task_graph_status\`; the existing manager/run lifecycle remains the
+  sole owner of execution.
+
 - **Task DAG #92 — classify provider rate limits and retain safe evidence.**
   Provider failures carrying HTTP 429/rate-limit evidence are now treated as
   transient, receive an explicit \`retryAfterSec\` (provider delay or bounded
