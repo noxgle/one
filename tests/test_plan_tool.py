@@ -152,17 +152,16 @@ async def test_plan_sets_session_plan_and_dynamic_context(tmp_path: Path):
     assert plan_events[0]["plan"] == "[>] read file\n[ ] edit content\n[ ] finish"
     assert plan_events[0]["planItems"][0] == {"step": "read file", "status": "in_progress"}
 
-    # The next provider call carries the plan in its trailing dynamic segment.
-    # The stable system prompt must stay free of it so the cached prefix does
-    # not change when the plan changes (issue #93).
+    # Providers without the Codex request-scoped instructions path retain the
+    # legacy system-role placement for volatile plan/date context.
     provider = agent.providers["openai"]  # type: ignore[index]
     assert len(provider.requests) >= 2  # type: ignore[attr-defined]
     second_req = provider.requests[1]  # type: ignore[attr-defined]
     system_text = "".join(str(m.get("content", "")) for m in second_req if m.get("role") == "system")
-    dynamic_text = str(second_req[-1].get("content", ""))
-    assert "# Active Plan" not in system_text
-    assert "# Active Plan" in dynamic_text
-    assert "[>] read file" in dynamic_text
+    assert "# Active Plan" in system_text
+    assert "[>] read file" in system_text
+    assert "# Current Date" in system_text
+    assert not any("<system-reminder>" in str(m.get("content", "")) for m in second_req if m.get("role") == "user")
 
 
 @pytest.mark.asyncio
@@ -477,8 +476,7 @@ async def test_completed_plan_update_before_action_keeps_finish_guard(tmp_path: 
     assert len(rejected) == 2
     assert agent.providers["openai"].calls == 6  # type: ignore[index,union-attr]
     requests = agent.providers["openai"].requests  # type: ignore[index,union-attr]
-    assert "# Active Plan" in str(requests[3][-1].get("content", ""))
-    assert not any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
+    assert any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
     assert agent._plan is None
 
 
