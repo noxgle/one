@@ -644,19 +644,19 @@ class TestCodexPayload:
         assert "prompt_cache_key" not in payload
 
     def test_codex_breakpoint_marks_only_the_stable_block(self) -> None:
-        """Only the stable developer block is marked; the dynamic tail stays unmarked."""
+        """The stable developer block is cached; volatile state is request instructions."""
         adapter = CodexResponsesAdapter()
+        runtime_context = "<system-reminder>\\n# Active Plan\\n[>] x\\n</system-reminder>"
         payload = adapter._build_payload(
             "gpt-6.2-sol",
             [
                 {"role": "system", "content": "stable instructions"},
                 {"role": "user", "content": "hi"},
-                {"role": "assistant", "content": "hello"},
-                {"role": "user", "content": "<system-reminder>\n# Active Plan\n[>] x\n</system-reminder>"},
             ],
             "medium", stream=False,
             prompt_cache={"enabled": True, "ttl": "30m", "stableBreakpoint": True,
                           "toolResultBreakpoints": False, "key": "off", "prewarm": False},
+            runtime_context=runtime_context,
         )
         marked = [
             block
@@ -666,10 +666,11 @@ class TestCodexPayload:
         ]
         assert len(marked) == 1
         assert marked[0]["text"] == "stable instructions"
-        # The volatile tail is the last item and is not part of the cached prefix.
         assert payload["input"][-1]["role"] == "user"
-        assert "Active Plan" in payload["input"][-1]["content"][0]["text"]
-        assert "prompt_cache_breakpoint" not in payload["input"][-1]["content"][0]
+        assert payload["input"][-1]["content"][0]["text"] == "hi"
+        assert "Active Plan" not in repr(payload["input"])
+        assert "Active Plan" in payload["instructions"]
+        assert "[>] x" in payload["instructions"]
 
     def test_codex_payload_without_stable_breakpoint(self) -> None:
         """stableBreakpoint false: caching options stay on, no explicit breakpoint."""
