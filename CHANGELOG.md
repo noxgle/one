@@ -31,7 +31,11 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   call order but no longer strictly alternate with `tool_call_end` inside a concurrent
   batch, so the two existing abort/budget pairing tests now pin
   `maxParallelCalls: 1`; `tests/test_parallel_tool_execution.py` covers the concurrent
-  contract (19 tests) with barrier-synchronized threads instead of timing assertions.
+  contract (19 tests) with barrier-synchronized threads and explicit event rendezvous
+  instead of timing assertions: a boundary test waits until a call has really started
+  before it requests the abort or exhausts the budget, so it never pins which call wins
+  a scheduling race (the first draft of that assertion failed on the CI Python 3.13
+  runner and was replaced by the data dependency).
   The new [tool execution](website/src/content/docs/library/tool-execution.md) page
   separates native batching, parallel tool execution and Task DAG/subagent
   concurrency, and the generated `reference/tools.md` prints each tool's declared

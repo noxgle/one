@@ -233,8 +233,10 @@ async def test_parallel_safe_batch_overlaps_execution(tmp_path: Path, monkeypatc
 async def test_concurrency_stays_below_max_parallel_calls(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # A three-party barrier cannot be crossed while only two calls may run.
-    probe = _BarrierProbe(parties=3, timeout=1.0)
+    # A three-party barrier cannot be crossed while only two calls may run.  The
+    # generous timeout is only a safety valve: the bound itself is proven by the
+    # barrier never being crossable, and by the observed concurrency counter.
+    probe = _BarrierProbe(parties=3, timeout=3.0)
     _use_probe(monkeypatch, probe)
     agent, _ = _codex_agent(
         tmp_path,
@@ -474,21 +476,28 @@ async def test_partial_failure_keeps_sibling_results(tmp_path: Path, monkeypatch
 
 
 class _AbortProbe:
+    """Records what each call really did, relative to the abort boundary."""
+
     def __init__(self) -> None:
         self.started: list[str] = []
-        self.finished: list[str] = []
+        self.started_after_abort: list[str] = []
+        self.admitted = threading.Event()
         self.hold = threading.Event()
+        self.abort_requested = threading.Event()
+        self.second_admitted_before_abort = False
         self._lock = threading.Lock()
 
     def run(self, cwd: str, pattern: str, path: str) -> dict[str, Any]:
         with self._lock:
             self.started.append(pattern)
+            if self.abort_requested.is_set():
+                self.started_after_abort.append(pattern)
+            if pattern == "in-flight":
+                self.admitted.set()
         if pattern == "in-flight":
-            # Still running when the abort arrives: a read-only call is drained
-            # instead of being left as an orphaned task.
-            self.hold.wait(2.0)
-        with self._lock:
-            self.finished.append(pattern)
+            # Blocked until the batch releases it, so this call is genuinely in
+            # flight when the abort arrives rather than an imagined one.
+            self.hold.wait(5.0)
         return {"content": [{"type": "text", "text": f"grep {pattern}"}], "details": None}
 
 
@@ -512,29 +521,43 @@ async def test_abort_boundary_cancels_queued_calls_without_orphans(
     )
     execute = agent._execute_tool_by_name
 
-    async def abort_after_first(
+    async def abort_after_second_call_started(
         name: str, args: dict[str, Any], timeout_sec: int | None = None,
     ) -> dict[str, Any]:
         result = await execute(name, args, timeout_sec=timeout_sec)
         if args.get("pattern") == "aborts":
-            probe.hold.set()
+            # A data dependency, not a sleep: the abort is requested only after the
+            # second admitted call has really begun, so no assertion here depends on
+            # which call happens to win a scheduling race.
+            probe.second_admitted_before_abort = await asyncio.to_thread(probe.admitted.wait, 5.0)
+            probe.abort_requested.set()
             await agent.abort()
+            probe.hold.set()
         return result
 
-    agent._execute_tool_by_name = abort_after_first  # type: ignore[method-assign]
+    agent._execute_tool_by_name = abort_after_second_call_started  # type: ignore[method-assign]
     events: list[dict[str, Any]] = []
     agent.subscribe(events.append)
+    try:
+        await agent.prompt("search")
+    finally:
+        probe.hold.set()
 
-    await agent.prompt("search")
-
-    # Only two calls may run at once, so the third never started work.
-    assert "queued" not in probe.started
+    assert probe.second_admitted_before_abort, "the second admitted call never began before the abort"
+    # The boundary is enforced: no call began work after the abort was requested,
+    # and the call queued behind the semaphore never started at all.
+    assert probe.started_after_abort == []
     assert sorted(probe.started) == ["aborts", "in-flight"]
-    # An abort inside the batch drains the in-flight call and records the queued
-    # one as cancelled: the batch still has one result per accepted call.
+
+    # The committed batch still holds exactly one result per accepted call: the
+    # in-flight call is drained to its own result, the queued one is recorded as
+    # cancelled, and neither is silently dropped.
     results = _tool_results(agent)
     assert len(results) == 3
     assert results[0]["ok"] is True
+    # The message payload keeps the projection the provider sees: `cancelled` for a
+    # call that never started; the drained call keeps its own successful result.
+    assert results[1].get("cancelled") is not True
     assert results[1]["ok"] is True
     assert results[2]["cancelled"] is True
     assert results[2]["error"] == "aborted before execution"
@@ -550,6 +573,7 @@ async def test_abort_boundary_cancels_queued_calls_without_orphans(
     # No second provider request, and no background task outlived the batch.
     assert len(provider.payloads) == 1
     assert agent._tool_result_window is None
+    assert agent._active_tool_tasks == set()
 
 
 @pytest.mark.asyncio
@@ -573,31 +597,43 @@ async def test_budget_boundary_stops_queued_calls_in_the_batch(tmp_path: Path) -
         "tools": {"maxSteps": 3, "timeoutSec": 20, "maxParallelCalls": 2},
         "budget": {"maxTimeSec": 1},
     })
-    drained = threading.Event()
+    admitted = threading.Event()
+    boundary_crossed = threading.Event()
+    admitted_before_boundary = False
     execute = agent._execute_tool_by_name
 
-    async def exhaust_time_after_first(
+    async def exhaust_time_after_second_call_started(
         name: str, args: dict[str, Any], timeout_sec: int | None = None,
     ) -> dict[str, Any]:
+        nonlocal admitted_before_boundary
         path = args.get("path")
         if path == "b.txt":
-            # b stays in flight until the budget has been crossed, so the call
-            # queued behind the semaphore is the one that meets the boundary.
-            await asyncio.to_thread(drained.wait, 5)
+            # b is admitted, then stays in flight until the budget has really been
+            # crossed, so the call queued behind the semaphore is the one that
+            # meets the boundary.
+            admitted.set()
+            await asyncio.to_thread(boundary_crossed.wait, 5.0)
         result = await execute(name, args, timeout_sec=timeout_sec)
         if path == "a.txt":
+            # Same rule as the abort test: wait for the observed fact instead of
+            # assuming the second admitted call had started.
+            admitted_before_boundary = await asyncio.to_thread(admitted.wait, 5.0)
             agent._session_started_at = time.monotonic() - 2
-            drained.set()
+            boundary_crossed.set()
         return result
 
-    agent._execute_tool_by_name = exhaust_time_after_first  # type: ignore[method-assign]
+    agent._execute_tool_by_name = exhaust_time_after_second_call_started  # type: ignore[method-assign]
     events: list[dict[str, Any]] = []
     agent.subscribe(events.append)
+    try:
+        await agent.prompt("read all three")
+    finally:
+        boundary_crossed.set()
 
-    await agent.prompt("read all three")
-
+    assert admitted_before_boundary, "the second admitted call never began before the budget boundary"
     results = _tool_results(agent)
-    # The two admitted calls drained; the queued one never started.
+    # The two admitted calls each keep their own result; the queued one is recorded
+    # as a budget cancellation instead of disappearing from the replay.
     assert [result["ok"] for result in results] == [True, True, False]
     assert results[2]["cancelled"] is True
     assert results[2]["error"] == "budget exceeded before execution"
@@ -612,6 +648,8 @@ async def test_budget_boundary_stops_queued_calls_in_the_batch(tmp_path: Path) -
     final = [message for message in agent.messages if message.get("role") == "assistant"][-1]
     assert final["stopReason"] == "budget_exceeded"
     assert len(provider.payloads) == 1
+    assert agent._tool_result_window is None
+    assert agent._active_tool_tasks == set()
 
 
 # --- Control tools and the DSML path ----------------------------------------
