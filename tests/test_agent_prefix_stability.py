@@ -163,9 +163,12 @@ async def test_plan_create_update_clear_keep_stable_prefix_fingerprint(tmp_path:
 
 
 @pytest.mark.asyncio
-async def test_active_plan_stays_visible_in_the_dynamic_tail(tmp_path: Path) -> None:
-    """The plan remains provider-visible on every step, outside the stable prefix."""
+async def test_active_plan_stays_in_codex_instructions_not_conversation(tmp_path: Path) -> None:
+    """Codex receives volatile state as request-scoped instructions, not a fake user turn."""
+    from one.providers.codex_responses import CodexResponsesAdapter
+
     agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    adapter = CodexResponsesAdapter()
     await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
     assert agent._plan is not None
 
@@ -173,19 +176,26 @@ async def test_active_plan_stays_visible_in_the_dynamic_tail(tmp_path: Path) -> 
     system_messages = [m for m in request if m.get("role") == "system"]
     assert len(system_messages) == 1
     assert "# Active Plan" not in system_messages[0]["content"]
+    assert not any("<system-reminder>" in str(m.get("content", "")) for m in request)
 
-    tail = request[-1]
-    assert tail["role"] == "user"
-    assert "# Active Plan" in tail["content"]
-    assert "[>] inspect" in tail["content"]
-    assert "# Current Date" in tail["content"]
+    payload = adapter._build_payload(
+        "gpt-6.2-sol", request, "medium", stream=False,
+        runtime_context=agent._provider_runtime_context("response"),
+    )
+    assert "# Active Plan" in payload["instructions"]
+    assert "[>] inspect" in payload["instructions"]
+    assert "# Current Date" in payload["instructions"]
+    assert all("Active Plan" not in repr(item) for item in payload["input"])
 
     await agent._run_tool_call("read", {"path": "missing.txt"})
     await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
 
-    cleared_tail = agent._flatten_messages_for_provider()[-1]
-    assert "# Active Plan" not in cleared_tail["content"]
-    assert "# Current Date" in cleared_tail["content"]
+    cleared_payload = adapter._build_payload(
+        "gpt-6.2-sol", agent._flatten_messages_for_provider(), "medium", stream=False,
+        runtime_context=agent._provider_runtime_context("response"),
+    )
+    assert "# Active Plan" not in cleared_payload["instructions"]
+    assert "# Current Date" in cleared_payload["instructions"]
 
 
 @pytest.mark.asyncio
@@ -200,13 +210,14 @@ async def test_codex_breakpoint_prefix_excludes_the_active_plan(tmp_path: Path) 
     settings = agent.settings_manager.get_prompt_cache_settings("chatgpt")
     adapter = CodexResponsesAdapter()
 
-    async def stable_block() -> tuple[str, dict]:
+    async def stable_block() -> tuple[str, str]:
         payload = adapter._build_payload(
             "gpt-6.2-sol",
             agent._flatten_messages_for_provider(),
             "medium",
             stream=False,
             prompt_cache=settings,
+            runtime_context=agent._provider_runtime_context("response"),
         )
         developer = payload["input"][0]
         assert developer["role"] == "developer"
@@ -214,24 +225,23 @@ async def test_codex_breakpoint_prefix_excludes_the_active_plan(tmp_path: Path) 
         assert block["type"] == "input_text"
         assert block["prompt_cache_breakpoint"] == {"mode": "explicit"}
         assert "# Active Plan" not in block["text"]
-        tail = payload["input"][-1]
-        assert tail["role"] == "user"
-        assert "prompt_cache_breakpoint" not in tail["content"][0]
-        return block["text"], tail["content"][0]["text"]
+        assert all("Active Plan" not in repr(item) for item in payload["input"])
+        return block["text"], payload["instructions"]
 
-    stable_no_plan, tail_no_plan = await stable_block()
-    assert "# Active Plan" not in tail_no_plan
+    stable_no_plan, instructions_no_plan = await stable_block()
+    assert "# Active Plan" not in instructions_no_plan
+    assert "# Current Date" in instructions_no_plan
 
     await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
-    stable_created, tail_created = await stable_block()
-    assert "# Active Plan" in tail_created and "[>] inspect" in tail_created
+    stable_created, instructions_created = await stable_block()
+    assert "# Active Plan" in instructions_created and "[>] inspect" in instructions_created
 
     await agent._run_tool_call(
         "plan",
         {"plan": [{"step": "inspect", "status": "completed"}, {"step": "fix", "status": "pending"}]},
     )
-    stable_updated, tail_updated = await stable_block()
-    assert "[>] inspect" not in tail_updated and "[x] inspect" in tail_updated
+    stable_updated, instructions_updated = await stable_block()
+    assert "[>] inspect" not in instructions_updated and "[x] inspect" in instructions_updated
 
     assert stable_no_plan == stable_created == stable_updated
 
