@@ -39,7 +39,7 @@ class EnabledAdapter(CodexResponsesAdapter):
 def test_native_payload_gate_and_replay() -> None:
     items = [{"type": "compaction", "encrypted_content": "secret-marker"}]
     adapter = EnabledAdapter()
-    runtime_context = "<system-reminder>\\n# Active Plan\\n[>] inspect\\n</system-reminder>"
+    runtime_context = "<system-reminder>\n# Active Plan\n[>] inspect\n</system-reminder>"
     payload = adapter._build_payload(
         "fake", [], "off", True, native_compaction_threshold=100,
         native_input_items=items, runtime_context=runtime_context,
@@ -72,7 +72,7 @@ async def test_native_stream_order_replay_and_redaction(monkeypatch: pytest.Monk
     result = await adapter.chat("key", "fake", [], "off", native_compaction_threshold=10)
     assert result.native_output_items == items
     assert "secret-one" not in repr(result) and "secret-one" not in repr(result.raw)
-    runtime_context = "<system-reminder>\\n# Active Plan\\n[>] replay\\n</system-reminder>"
+    runtime_context = "<system-reminder>\n# Active Plan\n[>] replay\n</system-reminder>"
     await adapter.chat(
         "key", "fake", [], "off", native_input_items=result.native_output_items,
         runtime_context=runtime_context,
