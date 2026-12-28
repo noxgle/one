@@ -233,9 +233,9 @@ class CodexResponsesAdapter(ProviderAdapter):
         paired_calls, paired_outputs = native_tool_replay_pairs(messages)
         # An explicit breakpoint is only meaningful on the block that ends the
         # reusable prefix: everything after it may change without invalidating
-        # the cached prefix.  AgentSession keeps the system message stable and
-        # sends volatile state (plan, date) as a trailing message, so the first
-        # developer block is the stable prefix (issue #93).
+        # the cached prefix. AgentSession keeps the first system/developer block
+        # stable; GPT-6.2+ gets volatile state in top-level instructions, while
+        # older Codex models get a later developer input message (issue #93).
         stable_breakpoint = bool(
             prompt_cache and prompt_cache.get("enabled") and prompt_cache.get("stableBreakpoint")
         )
