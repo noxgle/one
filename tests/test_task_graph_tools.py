@@ -906,16 +906,24 @@ def test_bounded_status_text_includes_block_details_and_sheds_them_before_metric
         "reason": "condition_not_met:verify:success", "predecessorTaskId": "verify",
         "rootCauseTaskId": "verify", "condition": "success",
     }
+    interrupted_row = {
+        "taskId": "extra", "derived": "blocked_by_interrupted",
+        "reason": "dependency_interrupted:merge", "predecessorTaskId": "merge",
+        "rootCauseTaskId": "merge", "condition": "success",
+    }
     compact = json.loads(_bounded_graph_status_text({
         "graphId": "graph-1",
         "metrics": {
             "blockedByFailure": 1,
+            "blockedByInterrupted": 1,
             "blockedByCondition": 1,
             "blockedByFailureTasks": [failure_row],
+            "blockedByInterruptedTasks": [interrupted_row],
             "blockedByConditionTasks": [condition_row],
         },
     }))
     assert compact["metrics"]["blockedByFailureTasks"][0]["rootCauseTaskId"] == "bench"
+    assert compact["metrics"]["blockedByInterruptedTasks"][0]["rootCauseTaskId"] == "merge"
     assert compact["metrics"]["blockedByConditionTasks"][0]["predecessorTaskId"] == "verify"
 
     long_rows = [{
@@ -932,17 +940,21 @@ def test_bounded_status_text_includes_block_details_and_sheds_them_before_metric
         "dependencies": [{"taskId": "task", "dependsOn": "root", "condition": "success"}],
         "metrics": {
             "blockedByFailure": 8,
+            "blockedByInterrupted": 8,
             "blockedByCondition": 8,
-            "attemptCount": 16,
+            "attemptCount": 24,
             "blockedByFailureTasks": long_rows,
+            "blockedByInterruptedTasks": long_rows,
             "blockedByConditionTasks": long_rows,
         },
     }, limit=1200))
     assert oversized["textTruncated"] is True
     assert oversized["blockedTaskDetailsOmittedForSize"] is True
     assert oversized["metrics"]["blockedByFailure"] == 8
+    assert oversized["metrics"]["blockedByInterrupted"] == 8
     assert oversized["metrics"]["blockedByCondition"] == 8
     assert "blockedByFailureTasks" not in oversized["metrics"]
+    assert "blockedByInterruptedTasks" not in oversized["metrics"]
     assert "blockedByConditionTasks" not in oversized["metrics"]
 
 
@@ -985,6 +997,49 @@ async def test_quickcheck_status_text_exposes_block_predecessor_and_root_cause(t
     assert middle["rootCauseTaskId"] == "root"
     assert leaf["predecessorTaskId"] == "middle"
     assert leaf["rootCauseTaskId"] == "root"
+
+
+@pytest.mark.asyncio
+async def test_task_graph_status_surfaces_interrupted_predecessor_diagnostics(tmp_path: Path) -> None:
+    import json as _json
+
+    from one.core.session_manager import SessionManager
+    from one.core.task_graph import TaskNode, TaskStatus
+    from one.core.task_graph_service import load_task_graph
+
+    agent = _mk_agent(tmp_path, tools=["task_graph_create", "task_graph_status", "finish"])
+    agent.session_manager = SessionManager.create(str(tmp_path), str(tmp_path / "sessions"))
+    agent.session_manager.append_message({"role": "user", "content": "seed"})
+    agent.session_manager.ensure_run_session()
+    created = await agent._execute_tool_by_name("task_graph_create", {
+        "execute": False,
+        "tasks": [
+            {"id": "merge", "title": "Merge", "description": "merge"},
+            {"id": "extra", "title": "Extra", "description": "extra", "dependsOn": ["merge"]},
+            {"id": "tail", "title": "Tail", "description": "tail", "dependsOn": ["extra"]},
+        ],
+    })
+    stored = load_task_graph(agent, created["graphId"])
+    assert stored is not None
+    stored.tasks = tuple(
+        TaskNode.from_dict({
+            **task.to_dict(),
+            "status": TaskStatus.INTERRUPTED.value,
+            "externalState": "unknown",
+        }) if task.task_id == "merge" else task
+        for task in stored.tasks
+    )
+    agent.session_manager.task_graph_store().save_graph(stored)
+
+    status = await agent._execute_tool_by_name("task_graph_status", {"graphId": created["graphId"]})
+    document = _json.loads(status["content"][0]["text"])
+    assert document["metrics"]["blockedByInterrupted"] == 2
+    rows = {item["taskId"]: item for item in document["metrics"]["blockedByInterruptedTasks"]}
+    assert rows["extra"]["predecessorTaskId"] == "merge"
+    assert rows["extra"]["rootCauseTaskId"] == "merge"
+    assert rows["tail"]["predecessorTaskId"] == "extra"
+    assert rows["tail"]["rootCauseTaskId"] == "merge"
+    assert document["states"]["extra"]["derived"] == "blocked_by_interrupted"
 
 
 @pytest.mark.asyncio

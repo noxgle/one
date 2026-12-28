@@ -379,6 +379,90 @@ def test_provider_rate_limit_failure_keeps_429_evidence_and_redacts_account_id()
     assert DEFAULT_COOLDOWN_SEC > 0
 
 
+def test_interrupted_predecessor_has_distinct_block_state_and_root_cause() -> None:
+    from one.core.task_graph import TaskNode
+    from one.core.task_graph_metrics import graph_diagnostics, graph_metrics
+    from one.core.task_graph_validator import graph_is_finished, graph_outcome
+
+    graph = build_graph("interrupted-session", [
+        {"id": "merge", "title": "Merge", "description": "merge"},
+        {"id": "extra", "title": "Extra", "description": "extra"},
+        {"id": "tail", "title": "Tail", "description": "tail"},
+        {"id": "cleanup", "title": "Cleanup", "description": "cleanup"},
+        {"id": "audit", "title": "Audit", "description": "audit"},
+    ], dependencies=[
+        {"taskId": "extra", "dependsOn": "merge", "condition": "success"},
+        {"taskId": "tail", "dependsOn": "extra", "condition": "success"},
+        {"taskId": "cleanup", "dependsOn": "merge", "condition": "failed"},
+        {"taskId": "audit", "dependsOn": "merge", "condition": "completed"},
+    ])
+    graph.tasks = tuple(
+        TaskNode.from_dict({
+            **task.to_dict(),
+            "status": TaskStatus.INTERRUPTED.value,
+            "externalState": "unknown",
+        }) if task.task_id == "merge" else task
+        for task in graph.tasks
+    )
+
+    states = derived_states(graph)
+    assert states["merge"]["derived"] == "interrupted"
+    assert states["extra"]["derived"] == "blocked_by_interrupted"
+    assert states["extra"]["reason"] == "dependency_interrupted:merge"
+    assert states["tail"]["derived"] == "blocked_by_interrupted"
+    assert states["tail"]["reason"] == "dependency_interrupted:extra"
+    # Explicit cleanup/after-completion dependencies retain their semantics.
+    assert states["cleanup"]["derived"] == "ready"
+    assert states["audit"]["derived"] == "ready"
+    # Runnable cleanup/after-completion tasks keep the graph in progress.
+    assert graph_is_finished(graph, states=states) is False
+    assert graph_outcome(graph, states=states) == "in_progress"
+
+    # When no runnable cleanup branch remains, interrupted blocks are terminal.
+    terminal_graph = build_graph("interrupted-terminal-session", [
+        {"id": "merge", "title": "Merge", "description": "merge"},
+        {"id": "extra", "title": "Extra", "description": "extra"},
+        {"id": "tail", "title": "Tail", "description": "tail"},
+    ], dependencies=[
+        {"taskId": "extra", "dependsOn": "merge", "condition": "success"},
+        {"taskId": "tail", "dependsOn": "extra", "condition": "success"},
+    ])
+    terminal_graph.tasks = tuple(
+        TaskNode.from_dict({
+            **task.to_dict(),
+            "status": TaskStatus.INTERRUPTED.value,
+            "externalState": "unknown",
+        }) if task.task_id == "merge" else task
+        for task in terminal_graph.tasks
+    )
+    terminal_states = derived_states(terminal_graph)
+    assert graph_is_finished(terminal_graph, states=terminal_states) is True
+    assert graph_outcome(terminal_graph, states=terminal_states) == "blocked"
+
+    metrics = graph_metrics(graph, states=states)
+    assert metrics["blockedByInterrupted"] == 2
+    diagnostics = graph_diagnostics(graph, states=states)
+    assert diagnostics["blockedByInterrupted"] == 2
+    rows = {item["taskId"]: item for item in diagnostics["blockedByInterruptedTasks"]}
+    assert rows["extra"]["predecessorTaskId"] == "merge"
+    assert rows["extra"]["rootCauseTaskId"] == "merge"
+    assert rows["tail"]["predecessorTaskId"] == "extra"
+    assert rows["tail"]["rootCauseTaskId"] == "merge"
+
+    events: list[dict[str, object]] = []
+    event_executor = TaskGraphExecutor(
+        object(), dispatcher=_GateDispatcher(), emit=events.append,  # type: ignore[arg-type]
+    )
+    event_executor._emit_ready_and_blocked(terminal_graph)
+    assert any(
+        event.get("type") == "task_blocked"
+        and event.get("taskId") == "extra"
+        and event.get("derived") == "blocked_by_interrupted"
+        and event.get("reason") == "dependency_interrupted:merge"
+        for event in events
+    )
+
+
 @pytest.mark.asyncio
 async def test_t111_failed_attempt_side_effects_are_visible_and_not_success(tmp_path: Path) -> None:
     """T111: failed attempt artifacts/effects are reported, counters unchanged."""

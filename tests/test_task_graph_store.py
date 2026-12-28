@@ -180,7 +180,7 @@ def test_database_is_sqlite_and_schema_has_no_prompt_columns(tmp_path: Path) -> 
     assert "prompt" not in " ".join(tables)
 
 
-def test_recovery_chain_is_finished_with_derived_blocked_by_failure(tmp_path: Path) -> None:
+def test_recovery_chain_is_finished_with_derived_blocked_by_interrupted(tmp_path: Path) -> None:
     """M7: recovered failure chain is treated as finished, not as a deadlock."""
     from one.core.task_graph_scheduler import GraphScheduler
     from one.core.task_graph_validator import derived_states
@@ -197,8 +197,8 @@ def test_recovery_chain_is_finished_with_derived_blocked_by_failure(tmp_path: Pa
     recovered = TaskGraphStore(path).recover_interrupted("g1")
     assert recovered is not None
     states = derived_states(recovered)
-    assert states["b"]["derived"] == "blocked_by_failure"
-    assert states["c"]["derived"] == "blocked_by_failure"
+    assert states["b"]["derived"] == "blocked_by_interrupted"
+    assert states["c"]["derived"] == "blocked_by_interrupted"
     assert GraphScheduler().is_finished(recovered) is True
 
 

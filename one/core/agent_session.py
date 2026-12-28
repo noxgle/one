@@ -575,13 +575,14 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
         document["metrics"] = {
             key: metrics[key] for key in (
                 "outcome", "attemptCount", "retryCount", "readyCount",
-                "blockedByFailure", "blockedByCondition", "unknownExternalState",
+                "blockedByFailure", "blockedByInterrupted", "blockedByCondition", "unknownExternalState",
                 "retryDispositionCounts", "attemptsWithSideEffects",
                 "sideEffectsHint",
                 "completedAttemptsWithoutArtifactsCount",
                 "completedAttemptsWithoutArtifactsHint",
                 "completedAttemptsWithoutCapturedEffectsCount",
                 "completedAttemptsWithoutCapturedEffectsHint",
+                "blockedByInterruptedHint",
             ) if key in metrics
         }
         # The structured graph diagnostics are useful only if the Main Agent can
@@ -592,7 +593,9 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
             "taskId", "derived", "reason", "predecessorTaskId",
             "rootCauseTaskId", "condition",
         )
-        for key in ("blockedByFailureTasks", "blockedByConditionTasks"):
+        for key in (
+            "blockedByFailureTasks", "blockedByInterruptedTasks", "blockedByConditionTasks",
+        ):
             entries = metrics.get(key)
             if not isinstance(entries, list):
                 continue
@@ -654,7 +657,9 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
     metric_document = document.get("metrics")
     if isinstance(metric_document, dict):
         block_details_omitted = False
-        for key in ("blockedByFailureTasks", "blockedByConditionTasks"):
+        for key in (
+            "blockedByFailureTasks", "blockedByInterruptedTasks", "blockedByConditionTasks",
+        ):
             details = metric_document.pop(key, None)
             metric_document.pop(key + "OmittedCount", None)
             if details:
