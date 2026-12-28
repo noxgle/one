@@ -308,17 +308,13 @@ class CodexResponsesAdapter(ProviderAdapter):
                     }
                 )
                 continue
-            if role == "system":
-                # GPT-6.2+ never caches top-level `instructions`; the stable
-                # system prompt must live as the first `developer` message in
-                # `input` so it participates in prompt caching. `instructions`
-                # is left as a short, constant text (the backend rejects an
-                # empty value).
+            if role in {"system", "developer"}:
+                # Keep both the stable system prompt and any volatile
+                # developer-context suffix at developer authority. Only the
+                # stable system block receives the explicit cache breakpoint.
                 if str(content).strip():
                     text_block: dict[str, Any] = {"type": "input_text", "text": str(content)}
-                    if stable_breakpoint and not stable_breakpoint_used:
-                        # Marked on the content block itself: this block and all
-                        # prompt content before it form the reusable prefix.
+                    if role == "system" and stable_breakpoint and not stable_breakpoint_used:
                         text_block["prompt_cache_breakpoint"] = {"mode": "explicit"}
                         stable_breakpoint_used = True
                     input_items.append(
