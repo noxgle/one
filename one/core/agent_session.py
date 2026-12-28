@@ -1431,14 +1431,21 @@ class AgentSession:
         """Render volatile context as a marked, request-scoped instruction block."""
         return f"<system-reminder>\n{self._dynamic_context_text()}\n</system-reminder>"
 
-    def _provider_runtime_context(self, purpose: str) -> str | None:
-        """Return Codex-only volatile instructions for requests that need live task state.
+    def _codex_instructions_follow_input(self) -> bool:
+        """Whether this Codex model appends Responses instructions after input."""
+        if not self.model or self.model.provider != "chatgpt":
+            return False
+        match = re.match(r"^gpt-(\\d+)\\.(\\d+)", self.model.id.lower())
+        return bool(match and (int(match.group(1)), int(match.group(2))) >= (6, 2))
 
-        GPT-6.2+ appends top-level Responses ``instructions`` after ``input``,
-        outside the cached prefix. Other providers retain the legacy system-prompt
-        placement through ``_provider_request_system_prompt()``.
+    def _provider_runtime_context(self, purpose: str) -> str | None:
+        """Return volatile context in top-level instructions on GPT-6.2+ only.
+
+        Older Codex models receive a trailing developer message instead, because
+        only GPT-6.2+ guarantees that top-level Responses instructions are
+        appended after input and therefore outside the cached prefix.
         """
-        if self.model and self.model.provider == "chatgpt" and purpose not in {"prewarm", "compaction"}:
+        if self._codex_instructions_follow_input() and purpose not in {"prewarm", "compaction"}:
             return self._dynamic_context_block()
         return None
 
@@ -7407,9 +7414,9 @@ class AgentSession:
 
         Used for offline cache diagnostics: a change between requests in the
         same turn signals a prefix break (e.g. tool list or effort drift).
-        Volatile state (active plan, current date) is deliberately excluded:
-        it is sent in the trailing dynamic segment, so a plan change must not
-        move this fingerprint (issue #93).
+        For GPT-6.2+ Codex, volatile state (active plan, current date) is sent
+        through top-level instructions after input, so it is deliberately
+        excluded from this fingerprint (issue #93).
         """
         import hashlib
 
@@ -7651,6 +7658,8 @@ class AgentSession:
             {"role": "system", "content": self._provider_request_system_prompt()},
             *self._flatten_conversation(conversation),
         ]
+        if self.model and self.model.provider == "chatgpt" and not self._codex_instructions_follow_input():
+            request.append({"role": "developer", "content": self._dynamic_context_block()})
         # One current handoff, appended last: near the end of the prompt (away
         # from the stable cache prefix) and never inside the untrusted boundary.
         if include_handoff and self._working_context_enabled() and self._working_context_inject_summary():
@@ -7664,10 +7673,13 @@ class AgentSession:
         native-compaction fallback request and its token bound must see the same
         shape as the ordinary provider view.
         """
-        return [
+        request = [
             {"role": "system", "content": self._provider_request_system_prompt()},
             *self._flatten_conversation(raw),
         ]
+        if self.model and self.model.provider == "chatgpt" and not self._codex_instructions_follow_input():
+            request.append({"role": "developer", "content": self._dynamic_context_block()})
+        return request
 
     def _handoff_for_purpose(self, purpose: str) -> bool:
         """Whether a request with ``purpose`` may carry the handoff (§5)."""
