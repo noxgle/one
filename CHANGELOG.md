@@ -9,17 +9,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 ## Unreleased
 
 - **Prompt cache prefix stability (#93).** Creating, updating, or clearing the
-  `plan` no longer changes the provider-visible system prompt. The active plan
-  and the current date now travel in one trailing dynamic context message after
-  the conversation history, so the stable system/developer prefix and
-  `provider_request_start.prefixHash` stay byte-identical across plan changes
-  while the plan remains visible to the model on every step. Plan persistence
-  and restore behavior are unchanged. For ChatGPT/Codex GPT-6.2 with
-  `providerProfiles.<provider>.promptCache.stableBreakpoint`, the explicit
-  `prompt_cache_breakpoint` is now attached to the stable `developer` content
-  block instead of the request body, which is the documented request shape and
-  the only placement that lets content after the breakpoint change without
-  invalidating the cached prefix.
+  `plan` no longer changes the stable Codex developer prefix. Codex Responses
+  receives the active plan and current date through top-level `instructions`,
+  which GPT-6.2+ appends after `input`, outside the cached prefix. No synthetic
+  conversation turn is added, native replay retains the same runtime context,
+  and image attachments remain associated with the actual user turn. Other
+  providers retain the legacy system-prompt placement. The explicit
+  `prompt_cache_breakpoint` remains attached to the stable `developer` content
+  block. Plan persistence and restore behavior are unchanged.
 
 - **Task DAG #90 — distinguish tasks blocked by interrupted predecessors.**
   Derived state now reports \`blocked_by_interrupted\` separately from
