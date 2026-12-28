@@ -88,6 +88,26 @@ def test_result_from_subagent_never_treats_text_as_success() -> None:
     assert good.ok is True and good.run_node_id == "n" and good.external_state == "none"
 
 
+def test_failed_provider_result_with_captured_effects_is_unknown_external_state() -> None:
+    from one.core.task_graph import classify_retry_disposition
+
+    result = TaskResult.from_subagent_result({
+        "ok": False,
+        "finished": False,
+        "error": "Provider/model unavailable after a write",
+        "errorType": "SubagentProviderUnavailable",
+        "externalState": "none",
+        "externalEffects": [{"tool": "write", "status": "completed"}],
+    })
+    assert result.external_state == "unknown"
+    assert result.external_effects == ({"tool": "write", "status": "completed"},)
+    assert classify_retry_disposition(
+        ok=False,
+        error_type=result.error_type,
+        external_state=result.external_state,
+    ) == "unknown_external_state"
+
+
 def test_build_graph_accepts_compact_spec_and_validates() -> None:
     graph = build_graph("s", [
         {"id": "t1", "title": "Root"},

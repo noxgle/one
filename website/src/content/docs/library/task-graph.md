@@ -134,6 +134,13 @@ failure. `task_graph_status` and every task row/summary expose consistent
 `graph_metrics` adds `retryDispositionCounts`, `refusedAttempts` and
 `attemptBudgetExhaustedTasks`.
 
+A failed provider/child result with any captured `externalEffects` is
+classified as `external_state=unknown`, even when the provider error class
+would otherwise indicate a pre-execution failure. The attempt must be
+explicitly reconciled with `task_graph_resolve` before it can be resumed;
+provider failures before any effect is captured retain their existing
+classification.
+
 **Effect evidence (T116).** The runtime records effecting tools by the attempt
 (`write`, `edit`, `apply_patch`, `bash` and MCP tools) in `externalEffects` per
 `attemptId`: a `started` record before the call, updated to `completed` or

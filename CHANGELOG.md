@@ -8,6 +8,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG #91 — preserve external-effect evidence on failed provider attempts.**
+  A failed child result with any captured `externalEffects` now has
+  `external_state=unknown`, even when the error class would otherwise imply
+  a pre-execution provider failure. The attempt remains visible to
+  `task_graph_resolve` and cannot be retried until its external effects are
+  explicitly reconciled. Provider failures before any effect is captured keep
+  their existing classification.
+
 - **Managed background processes instead of a blanket prohibition (Issue #100,
   2026-12-28).** `RESOURCE CONTROL` used to say `No background daemons or
   infinite loops`, which discouraged an agent from starting the very server, test
