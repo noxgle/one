@@ -33,8 +33,11 @@ every tool call that reached execution (including cancelled/aborted calls).
 
 GPT-6.2 models (`gpt-6.2-sol`, `gpt-6.2-astra`) never cache top-level
 `instructions`, so `one` moves the system prompt into the first `developer`
-message where it participates in provider-side prompt caching. Prompt caching
-is off by default and changes nothing until enabled:
+message where it participates in provider-side prompt caching. That developer
+block is deliberately stable: volatile runtime state (the active plan, the
+current date) travels as its own trailing message after the conversation
+history, so calling `plan` or a clock tick cannot invalidate the cached prefix.
+Prompt caching is off by default and changes nothing until enabled:
 
 ```json
 {
@@ -55,9 +58,12 @@ is off by default and changes nothing until enabled:
 
 - `ttl` accepts `30m` (default) or `12h` (Responses only). `24h` is legacy and
   rejected for GPT-6.2.
-- `stableBreakpoint` adds an explicit `prompt_cache_breakpoint` after the
-  stable developer block so the dynamic tail (plan, date, tools) does not
-  invalidate the cached prefix.
+- `stableBreakpoint` marks the stable `developer` content block with an
+  explicit `prompt_cache_breakpoint`. That marker ends the reusable prefix:
+  everything after it (the conversation history and the dynamic plan/date tail)
+  may change without invalidating the cached prefix. It is attached to the
+  block rather than to the request, because a request-wide flag has no position
+  and cannot isolate the stable prefix from the dynamic tail.
 - `key` is `off` (default, no per-session key) or `account` (a stable,
   non-secret key derived from the credential so all sessions of one account
   share a cache partition).

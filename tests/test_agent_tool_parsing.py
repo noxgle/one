@@ -111,11 +111,14 @@ async def test_codex_native_tool_replay_survives_flattening_and_session_reload(t
     await agent.prompt("read a.txt")
 
     replay = provider.payloads[1]["input"]
-    assert [item["type"] for item in replay if item["type"] != "message"] == [
+    # The provider request ends with the trailing dynamic runtime message, so
+    # select the replay items instead of assuming they are last.
+    non_message = [item for item in replay if item["type"] != "message"]
+    assert [item["type"] for item in non_message] == [
         "function_call", "function_call_output"
     ]
-    assert replay[-2]["call_id"] == replay[-1]["call_id"] == "call_native_read"
-    assert replay[-1]["output"].startswith("<untrusted-tool-output>")
+    assert non_message[-2]["call_id"] == non_message[-1]["call_id"] == "call_native_read"
+    assert non_message[-1]["output"].startswith("<untrusted-tool-output>")
     assert not any(
         item["type"] == "message" and "safe contents" in str(item["content"])
         for item in replay
@@ -159,7 +162,11 @@ async def test_codex_native_rejected_tool_replays_matching_output(tmp_path: Path
         ("function_call", "call_rejected"),
         ("function_call_output", "call_rejected"),
     ]
-    assert "User rejected the command: not now" in replay[-1]["output"]
+    outputs = [
+        item for item in replay
+        if item["type"] == "function_call_output" and item.get("call_id") == "call_rejected"
+    ]
+    assert "User rejected the command: not now" in outputs[-1]["output"]
 
 
 @pytest.mark.asyncio
@@ -184,7 +191,13 @@ async def test_native_write_failure_then_correction_replays_original_arguments(t
     assert [(item["type"], item.get("call_id")) for item in first_replay if item["type"] != "message"] == [
         ("function_call", "call_bad_write"), ("function_call_output", "call_bad_write"),
     ]
-    assert "requires explicit string" in first_replay[-1]["output"]
+    # Select the correlated output item: the provider request ends with the
+    # trailing dynamic runtime message, not with the last tool output.
+    outputs = [
+        item for item in first_replay
+        if item["type"] == "function_call_output" and item.get("call_id") == "call_bad_write"
+    ]
+    assert "requires explicit string" in outputs[-1]["output"]
     second_replay = provider.payloads[2]["input"]
     calls = [item for item in second_replay if item["type"] == "function_call"]
     assert json.loads(calls[0]["arguments"]) == {"path": "page.txt"}

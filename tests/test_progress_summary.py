@@ -1055,7 +1055,8 @@ async def test_compaction_candidate_accounting_excludes_the_handoff(tmp_path: Pa
     measured = agent._estimate_request_tokens(candidate)
     literal = agent._estimate_wire_request_tokens(
         [{"role": "system", "content": agent._provider_system_prompt()},
-         *agent._flatten_conversation(candidate)]
+         *agent._flatten_conversation(candidate),
+         {"role": "user", "content": agent._dynamic_context_block()}]
     )
     assert measured == literal
 

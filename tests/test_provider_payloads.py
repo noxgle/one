@@ -627,7 +627,7 @@ class TestCodexPayload:
         assert payload.get("reasoning") == ({"effort": effort, "summary": "auto"} if effort else None)
 
     def test_codex_payload_with_cache_flags(self) -> None:
-        """Cache-enabled payload carries options + breakpoint, no per-session key."""
+        """Cache-enabled payload carries options + a breakpoint on the stable block."""
         adapter = CodexResponsesAdapter()
         payload = adapter._build_payload(
             "gpt-6.2-sol",
@@ -637,8 +637,58 @@ class TestCodexPayload:
                           "toolResultBreakpoints": False, "key": "off", "prewarm": False},
         )
         assert payload["prompt_cache_options"] == {"mode": "implicit", "ttl": "30m"}
-        assert payload["prompt_cache_breakpoint"] == {"mode": "explicit"}
+        # The breakpoint marks the end of the reusable prefix on the block that
+        # holds the stable developer text; it is not a request-wide flag.
+        assert "prompt_cache_breakpoint" not in payload
+        assert payload["input"][0]["content"][0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
         assert "prompt_cache_key" not in payload
+
+    def test_codex_breakpoint_marks_only_the_stable_block(self) -> None:
+        """Only the stable developer block is marked; the dynamic tail stays unmarked."""
+        adapter = CodexResponsesAdapter()
+        payload = adapter._build_payload(
+            "gpt-6.2-sol",
+            [
+                {"role": "system", "content": "stable instructions"},
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "hello"},
+                {"role": "user", "content": "<system-reminder>\n# Active Plan\n[>] x\n</system-reminder>"},
+            ],
+            "medium", stream=False,
+            prompt_cache={"enabled": True, "ttl": "30m", "stableBreakpoint": True,
+                          "toolResultBreakpoints": False, "key": "off", "prewarm": False},
+        )
+        marked = [
+            block
+            for item in payload["input"]
+            for block in item.get("content", [])
+            if isinstance(block, dict) and "prompt_cache_breakpoint" in block
+        ]
+        assert len(marked) == 1
+        assert marked[0]["text"] == "stable instructions"
+        # The volatile tail is the last item and is not part of the cached prefix.
+        assert payload["input"][-1]["role"] == "user"
+        assert "Active Plan" in payload["input"][-1]["content"][0]["text"]
+        assert "prompt_cache_breakpoint" not in payload["input"][-1]["content"][0]
+
+    def test_codex_payload_without_stable_breakpoint(self) -> None:
+        """stableBreakpoint false: caching options stay on, no explicit breakpoint."""
+        adapter = CodexResponsesAdapter()
+        payload = adapter._build_payload(
+            "gpt-6.2-sol",
+            [{"role": "system", "content": "sys"}, {"role": "user", "content": "hi"}],
+            "medium", stream=False,
+            prompt_cache={"enabled": True, "ttl": "30m", "stableBreakpoint": False,
+                          "toolResultBreakpoints": False, "key": "off", "prewarm": False},
+        )
+        assert payload["prompt_cache_options"] == {"mode": "implicit", "ttl": "30m"}
+        assert "prompt_cache_breakpoint" not in payload
+        assert all(
+            "prompt_cache_breakpoint" not in block
+            for item in payload["input"]
+            for block in item.get("content", [])
+            if isinstance(block, dict)
+        )
 
     def test_codex_payload_without_cache_flags_unchanged(self) -> None:
         """Flags off: no cache fields in the payload (zero diff vs legacy)."""
@@ -653,6 +703,12 @@ class TestCodexPayload:
         assert "prompt_cache_options" not in payload
         assert "prompt_cache_breakpoint" not in payload
         assert "prompt_cache_key" not in payload
+        assert all(
+            "prompt_cache_breakpoint" not in block
+            for item in payload["input"]
+            for block in item.get("content", [])
+            if isinstance(block, dict)
+        )
 
     def test_codex_text_only_payload(self) -> None:
         """Text-only payload: system becomes a developer message, no image parts."""

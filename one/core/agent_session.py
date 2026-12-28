@@ -1403,19 +1403,48 @@ class AgentSession:
                 description = getattr(t, "description", "")
                 lines.append(f"- {name} (server: {server}): {description} args={schema}")
             prompt = f"{prompt}\n" + "\n".join(lines)
+        return prompt
+
+    def _dynamic_context_block(self) -> str:
+        """Render the volatile runtime state that must stay out of the stable prefix.
+
+        The active plan and the current date change while a session runs.
+        Appending them to the system prompt changed the provider-visible
+        system/developer block, which is exactly what invalidates a prefix
+        cache (issue #93).  They are rendered here and sent as one trailing
+        message after the stable prefix and the conversation history instead.
+        """
+        blocks: list[str] = []
         if self._plan is not None:
-            active_plan = self._plan
-            plan_text = render_plan(active_plan, max_chars=self._TOOL_RESULT_MAX_CHARS)
-            prompt = f"{prompt}\n\n# Active Plan\n{plan_text}\nFollow this plan; adapt it via the plan tool only when the situation changes materially."
+            plan_text = render_plan(self._plan, max_chars=self._TOOL_RESULT_MAX_CHARS)
+            blocks.append(
+                "# Active Plan\n"
+                f"{plan_text}\n"
+                "Follow this plan; adapt it via the plan tool only when the situation changes materially."
+            )
         now = datetime.now().astimezone()
         offset = now.strftime("%z") or "+0000"
         offset_fmt = f"{offset[:3]}:{offset[3:]}"
         tz_name = now.tzname() or "UTC"
-        prompt = (
-            f"{prompt}\n\n# Current Date\n"
+        blocks.append(
+            "# Current Date\n"
             f"Today is {now:%Y-%m-%d} ({now:%A}), local time ({tz_name}, UTC{offset_fmt})."
         )
-        return prompt
+        # A dedicated message keeps this state outside the cached prefix and
+        # outside any untrusted tool-output boundary.  The wrapper marks it as
+        # injected runtime context so the model does not read it as a new user
+        # request; the ``# Active Plan`` and ``# Current Date`` headers stay
+        # recognizable to the model, sessions, and tests.
+        return "<system-reminder>\n" + "\n\n".join(blocks) + "\n</system-reminder>"
+
+    def _append_dynamic_context(self, request: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Append the volatile runtime block after the stable prefix and history.
+
+        The caller's request list and ``self.messages`` are never mutated; only
+        the returned list carries the extra trailing message.  Callers append
+        it last so a later handoff stays the final item.
+        """
+        return [*request, {"role": "user", "content": self._dynamic_context_block()}]
 
     def _preset_discoverability(self) -> str:
         """Return a small, cached, literal-only preset index for child selection."""
@@ -6995,8 +7024,7 @@ class AgentSession:
                     chat_kwargs["native_input_items"] = native_input
                 else:
                     raw = self.session_manager.build_session_context(raw_messages=True)["messages"]
-                    messages = [{"role": "system", "content": self._provider_system_prompt()},
-                                *self._flatten_conversation(raw)]
+                    messages = self._raw_provider_request(raw)
                     chat_kwargs["messages"] = messages
         request_tokens = self._current_request_tokens(messages)
         if view is not None and not view.disabled:
@@ -7364,6 +7392,9 @@ class AgentSession:
 
         Used for offline cache diagnostics: a change between requests in the
         same turn signals a prefix break (e.g. tool list or effort drift).
+        Volatile state (active plan, current date) is deliberately excluded:
+        it is sent in the trailing dynamic segment, so a plan change must not
+        move this fingerprint (issue #93).
         """
         import hashlib
 
@@ -7600,11 +7631,27 @@ class AgentSession:
             {"role": "system", "content": self._provider_system_prompt()},
             *self._flatten_conversation(conversation),
         ]
+        # Volatile runtime state (active plan, current date) travels in its own
+        # trailing message: it must stay visible on every step, but never
+        # inside the stable system/developer prefix that providers cache.
+        request = self._append_dynamic_context(request)
         # One current handoff, appended last: near the end of the prompt (away
         # from the stable cache prefix) and never inside the untrusted boundary.
         if include_handoff and self._working_context_enabled() and self._working_context_inject_summary():
             request = append_handoff(request, self._progress_summary)
         return request
+
+    def _raw_provider_request(self, raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Provider-shaped request for the full canonical branch (no pruning).
+
+        Stable system prefix, flattened raw branch, then the dynamic tail.  The
+        native-compaction fallback request and its token bound must see the same
+        shape as the ordinary provider view.
+        """
+        return self._append_dynamic_context([
+            {"role": "system", "content": self._provider_system_prompt()},
+            *self._flatten_conversation(raw),
+        ])
 
     def _handoff_for_purpose(self, purpose: str) -> bool:
         """Whether a request with ``purpose`` may carry the handoff (§5)."""
@@ -7793,8 +7840,7 @@ class AgentSession:
                 items = view.prepare(raw, self.session_manager.get_message_entry_ids(), settings,
                                      thinking_level=self.thinking_level, images=images, storage_dir=self._storage_dir or "")
                 if not view.disabled:
-                    request = [{"role": "system", "content": self._provider_system_prompt()},
-                               *self._flatten_conversation(raw)]
+                    request = self._raw_provider_request(raw)
                     tokens = self._native_input_bound(view.adapter, request, items, images)
                     if tokens <= self._context_budget().input_budget:
                         return

@@ -225,6 +225,15 @@ class CodexResponsesAdapter(ProviderAdapter):
         instructions = ""
         input_items: list[dict[str, Any]] = []
         paired_calls, paired_outputs = native_tool_replay_pairs(messages)
+        # An explicit breakpoint is only meaningful on the block that ends the
+        # reusable prefix: everything after it may change without invalidating
+        # the cached prefix.  AgentSession keeps the system message stable and
+        # sends volatile state (plan, date) as a trailing message, so the first
+        # developer block is the stable prefix (issue #93).
+        stable_breakpoint = bool(
+            prompt_cache and prompt_cache.get("enabled") and prompt_cache.get("stableBreakpoint")
+        )
+        stable_breakpoint_used = False
 
         # Validate all image blobs BEFORE building the payload (no HTTP).
         if images:
@@ -300,11 +309,17 @@ class CodexResponsesAdapter(ProviderAdapter):
                 # is left as a short, constant text (the backend rejects an
                 # empty value).
                 if str(content).strip():
+                    text_block: dict[str, Any] = {"type": "input_text", "text": str(content)}
+                    if stable_breakpoint and not stable_breakpoint_used:
+                        # Marked on the content block itself: this block and all
+                        # prompt content before it form the reusable prefix.
+                        text_block["prompt_cache_breakpoint"] = {"mode": "explicit"}
+                        stable_breakpoint_used = True
                     input_items.append(
                         {
                             "type": "message",
                             "role": "developer",
-                            "content": [{"type": "input_text", "text": str(content)}],
+                            "content": [text_block],
                         }
                     )
                 continue
@@ -368,10 +383,11 @@ class CodexResponsesAdapter(ProviderAdapter):
             if prompt_cache.get("prewarm"):
                 options["prewarm"] = True
             payload["prompt_cache_options"] = options
-            # Explicit breakpoint after the stable developer block protects it
-            # from the dynamic tail (plan/date/tools) invalidating the prefix.
-            if prompt_cache.get("stableBreakpoint"):
-                payload["prompt_cache_breakpoint"] = {"mode": "explicit"}
+            # `stableBreakpoint` marks the stable developer block above, not a
+            # request-wide flag: a breakpoint with no block cannot isolate the
+            # stable prefix from the dynamic tail (issue #93).  Native replay
+            # replaces `input` with durable items and therefore carries no
+            # developer block; nothing is added there.
             key = prompt_cache.get("key")
             if key and key != "off":
                 # `account` maps to a stable, non-secret key derived from the

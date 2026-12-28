@@ -21,7 +21,11 @@ class _Loader:
         return "test"
 
 
-def _agent(tmp_path: Path, settings: dict[str, Any] | None = None) -> AgentSession:
+def _agent(
+    tmp_path: Path,
+    settings: dict[str, Any] | None = None,
+    tools: list[str] | None = None,
+) -> AgentSession:
     auth = AuthStorage.in_memory()
     auth.set_runtime_api_key("chatgpt", "test")
     registry = ModelRegistry.create(auth)
@@ -34,7 +38,7 @@ def _agent(tmp_path: Path, settings: dict[str, Any] | None = None) -> AgentSessi
         _Loader(),
         model,
         "off",
-        tools=[],
+        tools=tools if tools is not None else [],
     )
 
 
@@ -124,3 +128,129 @@ async def test_prewarm_skipped_when_disabled(tmp_path: Path) -> None:
 
     purposes = [e.get("purpose") for e in events if e["type"] == "provider_request_start"]
     assert "prewarm" not in purposes
+
+# ---------------------------------------------------------------------------
+# Issue #93: plan changes must not invalidate the provider prompt-cache prefix
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plan_create_update_clear_keep_stable_prefix_fingerprint(tmp_path: Path) -> None:
+    """Creating, updating, and clearing the plan must not move the prefix hash."""
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    before = agent._stable_prefix_hash()
+    assert "# Active Plan" not in agent._provider_system_prompt()
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    created = agent._stable_prefix_hash()
+    assert agent._plan == [{"step": "inspect", "status": "in_progress"}]
+
+    await agent._run_tool_call(
+        "plan",
+        {"plan": [{"step": "inspect", "status": "completed"}, {"step": "fix", "status": "pending"}]},
+    )
+    updated = agent._stable_prefix_hash()
+    assert agent._plan == [{"step": "inspect", "status": "completed"}, {"step": "fix", "status": "pending"}]
+
+    # A real tool step disarms the plan-just-created finish guard, so this
+    # exercises the ordinary clear-on-finish path.
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+    cleared = agent._stable_prefix_hash()
+
+    assert agent._plan is None
+    assert created == updated == cleared == before
+
+
+@pytest.mark.asyncio
+async def test_active_plan_stays_visible_in_the_dynamic_tail(tmp_path: Path) -> None:
+    """The plan remains provider-visible on every step, outside the stable prefix."""
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    assert agent._plan is not None
+
+    request = agent._flatten_messages_for_provider()
+    system_messages = [m for m in request if m.get("role") == "system"]
+    assert len(system_messages) == 1
+    assert "# Active Plan" not in system_messages[0]["content"]
+
+    tail = request[-1]
+    assert tail["role"] == "user"
+    assert "# Active Plan" in tail["content"]
+    assert "[>] inspect" in tail["content"]
+    assert "# Current Date" in tail["content"]
+
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+
+    cleared_tail = agent._flatten_messages_for_provider()[-1]
+    assert "# Active Plan" not in cleared_tail["content"]
+    assert "# Current Date" in cleared_tail["content"]
+
+
+@pytest.mark.asyncio
+async def test_codex_breakpoint_prefix_excludes_the_active_plan(tmp_path: Path) -> None:
+    """Wire shape: the breakpoint closes the stable developer block, the plan follows it."""
+    from one.providers.codex_responses import CodexResponsesAdapter
+
+    agent = _agent(tmp_path, {
+        "tools": {"maxSteps": 2},
+        "providerProfiles": {"chatgpt": {"promptCache": {"enabled": True}}},
+    }, ["plan", "read", "finish"])
+    settings = agent.settings_manager.get_prompt_cache_settings("chatgpt")
+    adapter = CodexResponsesAdapter()
+
+    async def stable_block() -> tuple[str, dict]:
+        payload = adapter._build_payload(
+            "gpt-6.2-sol",
+            agent._flatten_messages_for_provider(),
+            "medium",
+            stream=False,
+            prompt_cache=settings,
+        )
+        developer = payload["input"][0]
+        assert developer["role"] == "developer"
+        block = developer["content"][0]
+        assert block["type"] == "input_text"
+        assert block["prompt_cache_breakpoint"] == {"mode": "explicit"}
+        assert "# Active Plan" not in block["text"]
+        tail = payload["input"][-1]
+        assert tail["role"] == "user"
+        assert "prompt_cache_breakpoint" not in tail["content"][0]
+        return block["text"], tail["content"][0]["text"]
+
+    stable_no_plan, tail_no_plan = await stable_block()
+    assert "# Active Plan" not in tail_no_plan
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    stable_created, tail_created = await stable_block()
+    assert "# Active Plan" in tail_created and "[>] inspect" in tail_created
+
+    await agent._run_tool_call(
+        "plan",
+        {"plan": [{"step": "inspect", "status": "completed"}, {"step": "fix", "status": "pending"}]},
+    )
+    stable_updated, tail_updated = await stable_block()
+    assert "[>] inspect" not in tail_updated and "[x] inspect" in tail_updated
+
+    assert stable_no_plan == stable_created == stable_updated
+
+
+@pytest.mark.asyncio
+async def test_provider_request_prefix_hash_survives_a_plan_change(tmp_path: Path) -> None:
+    """provider_request_start.prefixHash stays identical when a plan appears."""
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    provider = _Provider()
+    agent.providers = {"chatgpt": provider}  # type: ignore[assignment]
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent.prompt("hello")
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    assert agent._plan is not None
+    await agent.prompt("world")
+
+    starts = [e for e in events if e["type"] == "provider_request_start"]
+    assert len(starts) >= 2
+    # Every request after the plan change reports the same stable prefix.
+    assert {e["prefixHash"] for e in starts} == {starts[0]["prefixHash"]}

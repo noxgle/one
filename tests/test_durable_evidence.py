@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -45,6 +46,16 @@ def _agent(manager: SessionManager, tmp_path: Path) -> AgentSession:
     return AgentSession(manager, SettingsManager.in_memory(), registry, _Loader(), model, "off", tools=["read", "write", "evidence_read"])
 
 
+def _provider_conversation(agent: AgentSession) -> list[dict[str, Any]]:
+    """Provider conversation messages: no stable system prefix, no dynamic tail.
+
+    ``AgentSession`` appends one trailing dynamic runtime message (active plan,
+    current date) after the conversation, so a plan change cannot break the
+    cached prefix. These assertions are about the conversation itself.
+    """
+    return agent._flatten_messages_for_provider()[1:-1]
+
+
 @pytest.mark.asyncio
 async def test_read_line_numbers_reach_provider_context(tmp_path: Path) -> None:
     (tmp_path / "numbered.txt").write_text("alpha\nbeta\ngamma", encoding="utf-8")
@@ -55,7 +66,7 @@ async def test_read_line_numbers_reach_provider_context(tmp_path: Path) -> None:
     assert result["ok"] is True
     message = json.loads(agent.messages[-1]["content"])
     assert message["result"] == "2: beta\n3: gamma"
-    provider_content = agent._flatten_messages_for_provider()[-1]["content"]
+    provider_content = _provider_conversation(agent)[-1]["content"]
     assert json.dumps(message["result"]) in provider_content
 
 
@@ -96,7 +107,7 @@ async def test_write_content_is_omitted_from_context_but_retained_in_evidence(tm
     assert "text" not in message["args"]
     assert "writeContentOmitted" not in message["args"]
     assert message["writeContentOmitted"] is True
-    assert expected not in agent._flatten_messages_for_provider()[-1]["content"]
+    assert expected not in _provider_conversation(agent)[-1]["content"]
     evidence = manager.read_evidence(result["evidenceId"])
     assert evidence is not None
     assert evidence["args"]["content"] == expected
@@ -142,7 +153,7 @@ def test_parsed_write_call_source_is_omitted_before_next_provider_request(tmp_pa
     assistant = {"role": "assistant", "content": [{"type": "text", "text": source}]}
     agent.messages.append(assistant)
     agent._omit_write_call_from_assistant_context(assistant, {"tool": "write", "args": {"path": "x", "content": source}})
-    visible = agent._flatten_messages_for_provider()[-1]["content"]
+    visible = _provider_conversation(agent)[-1]["content"]
     assert source not in visible
     assert "Historical write call" in visible
     assert '"tool": "write"' not in visible

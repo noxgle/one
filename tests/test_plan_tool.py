@@ -131,8 +131,8 @@ def test_render_plan_handles_none_and_respects_truncation_bounds(
 
 
 @pytest.mark.asyncio
-async def test_plan_sets_session_plan_and_system_prompt(tmp_path: Path):
-    """Calling plan sets session._plan, emits plan_update, and the next system prompt contains the plan."""
+async def test_plan_sets_session_plan_and_dynamic_context(tmp_path: Path):
+    """Calling plan sets session._plan, emits plan_update, and the next request carries the plan."""
     agent = _make_agent(
         tmp_path,
         [
@@ -152,16 +152,17 @@ async def test_plan_sets_session_plan_and_system_prompt(tmp_path: Path):
     assert plan_events[0]["plan"] == "[>] read file\n[ ] edit content\n[ ] finish"
     assert plan_events[0]["planItems"][0] == {"step": "read file", "status": "in_progress"}
 
-    # Next provider call's system prompt contains the plan
+    # The next provider call carries the plan in its trailing dynamic segment.
+    # The stable system prompt must stay free of it so the cached prefix does
+    # not change when the plan changes (issue #93).
     provider = agent.providers["openai"]  # type: ignore[index]
     assert len(provider.requests) >= 2  # type: ignore[attr-defined]
     second_req = provider.requests[1]  # type: ignore[attr-defined]
-    system_text = ""
-    for m in second_req:
-        if m.get("role") == "system":
-            system_text += str(m.get("content", ""))
-    assert "# Active Plan" in system_text
-    assert "[>] read file" in system_text
+    system_text = "".join(str(m.get("content", "")) for m in second_req if m.get("role") == "system")
+    dynamic_text = str(second_req[-1].get("content", ""))
+    assert "# Active Plan" not in system_text
+    assert "# Active Plan" in dynamic_text
+    assert "[>] read file" in dynamic_text
 
 
 @pytest.mark.asyncio
@@ -261,7 +262,7 @@ def test_legacy_string_plan_restores_and_renders_in_context(tmp_path: Path):
     agent = AgentSession(session, SettingsManager.in_memory(), registry, _Loader(), model, "medium")
 
     assert agent._plan == "1. legacy step"
-    assert "1. legacy step" in agent._build_runtime_system_prompt()
+    assert "1. legacy step" in agent._dynamic_context_block()
     assert not any(message.get("customType") == "plan" for message in agent.messages)
 
 
@@ -476,7 +477,8 @@ async def test_completed_plan_update_before_action_keeps_finish_guard(tmp_path: 
     assert len(rejected) == 2
     assert agent.providers["openai"].calls == 6  # type: ignore[index,union-attr]
     requests = agent.providers["openai"].requests  # type: ignore[index,union-attr]
-    assert any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
+    assert "# Active Plan" in str(requests[3][-1].get("content", ""))
+    assert not any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
     assert agent._plan is None
 
 
