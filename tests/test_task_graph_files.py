@@ -429,14 +429,51 @@ async def test_executor_emits_task_file_conflict_when_an_attempt_proves_one() ->
 
 
 @pytest.mark.asyncio
-async def test_read_tool_records_the_content_identity_it_actually_saw(tmp_path: Path) -> None:
+async def test_read_tool_records_the_content_identity_it_actually_saw(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    import one.tools.read as read_module
     from tests.test_subagents import _mk_agent
 
     agent = _mk_agent(tmp_path, tools=["read", "write", "finish"])
     target = tmp_path / "repo" / "seg.py"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("version one")
-    await agent._execute_tool_by_name("read", {"path": "repo/seg.py"})
+
+    # Atomically replace the path just after the read descriptor is opened.
+    # The read must continue from that descriptor and hash the same old bytes.
+    original_open = Path.open
+    replaced = False
+
+    def replace_after_open(path: Path, *args: Any, **kwargs: Any):
+        nonlocal replaced
+        handle = original_open(path, *args, **kwargs)
+        if path == target and not replaced and args and args[0] == "rb":
+            replacement = tmp_path / "replacement.py"
+            replacement.write_text("version two")
+            replacement.replace(target)
+            replaced = True
+        return handle
+
+    worker_threads: list[int] = []
+    original_read = read_module.read_tool_with_snapshot
+
+    def track_worker(*args: Any, **kwargs: Any):
+        worker_threads.append(threading.get_ident())
+        return original_read(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", replace_after_open)
+    monkeypatch.setattr(read_module, "read_tool_with_snapshot", track_worker)
+    caller_thread = threading.get_ident()
+    result = await agent._execute_tool_by_name("read", {"path": "repo/seg.py"})
+
+    assert replaced is True
+    assert worker_threads and worker_threads[0] != caller_thread
+    assert "version one" in result["content"][0]["text"]
+    assert target.read_text() == "version two"
+
     snapshots = agent.read_snapshots()
     assert len(snapshots) == 1
     assert snapshots[0]["kind"] == READ_ARTIFACT_KIND
@@ -445,7 +482,6 @@ async def test_read_tool_records_the_content_identity_it_actually_saw(tmp_path: 
     assert snapshots[0]["observedAt"] is not None
 
     # A sibling rewrite cannot retroactively change what this session reviewed.
-    target.write_text("version two")
     artifacts = agent._observed_artifacts()
     assert [item["sha256"] for item in artifacts if item["kind"] == READ_ARTIFACT_KIND] == [
         hashlib.sha256(b"version one").hexdigest()

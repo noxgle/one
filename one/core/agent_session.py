@@ -3193,17 +3193,17 @@ class AgentSession:
                 }
 
         if tool_name == "read":
-            # Filesystem reads can block on slow mounts. Keep lifecycle events,
-            # approvals, and result handling on this loop; only these pure
-            # built-in read-only bodies run in the worker thread. Cancelling
-            # this await cannot stop an already-running read, but it has no
-            # mutation effects.
-            # Issue #109: hash the file *before* the read body runs, so the
-            # manifest records the version this session actually saw.  A sibling
-            # DAG node that rewrites the path afterwards can no longer leave the
-            # child reviewing - and reporting about - a superseded file unseen.
-            self._note_read_path(path_arg)
-            result = await asyncio.to_thread(fn, cwd, path_arg or "", args.get("offset"), args.get("limit"))
+            # Keep filesystem I/O and hashing off the event loop.  The helper
+            # reads once from one open file descriptor and derives both the
+            # displayed text and its snapshot digest from those exact bytes.
+            from one.core.task_graph_files import MAX_READ_SNAPSHOT_BYTES
+            from one.tools.read import read_tool_with_snapshot
+
+            result, read_snapshot = await asyncio.to_thread(
+                read_tool_with_snapshot, cwd, path_arg or "", args.get("offset"), args.get("limit"),
+                max_snapshot_bytes=MAX_READ_SNAPSHOT_BYTES,
+            )
+            self._note_read_snapshot(read_snapshot)
         elif tool_name == "read_image":
             result = fn(cwd, path_arg or "", self._storage_dir or "")
         elif tool_name == "write":
@@ -10104,33 +10104,23 @@ class AgentSession:
         """Files this session wrote/edited, in first-touch order (T085)."""
         return list(self._touched_paths)
 
-    def _note_read_path(self, path: Any) -> None:
-        """Hash one runtime-observed read at the moment the read ran (#109).
+    def _note_read_snapshot(self, snapshot: dict[str, Any] | None) -> None:
+        """Store the snapshot captured from the exact bytes returned by read (#109).
 
-        The digest is taken before the read body executes, so the manifest
-        records *the version this session saw*.  Only files that exist as
-        regular files within the size bound are recorded, and only the newest
-        view of each path is kept: a re-read after a concurrent rewrite is not a
-        stale view.  Model text never adds entries here.
+        The read worker computes the digest from the same byte buffer it decodes
+        for the tool response.  Only bounded regular files are recorded, and
+        only the newest view of each path is kept.  Model text never adds entries.
         """
-        if not isinstance(path, str) or not path.strip():
+        if not isinstance(snapshot, dict):
             return
-        from one.core.task_graph import observe_artifact
-        from one.core.task_graph_files import (
-            MAX_READ_SNAPSHOT_BYTES,
-            MAX_READ_SNAPSHOT_PATHS,
-            READ_ARTIFACT_KIND,
-        )
+        from one.core.task_graph import ArtifactRef
+        from one.core.task_graph_files import MAX_READ_SNAPSHOT_PATHS, READ_ARTIFACT_KIND
 
-        observed = observe_artifact(
-            path.strip(), cwd=self.session_manager.cwd, kind=READ_ARTIFACT_KIND,
-            max_bytes=MAX_READ_SNAPSHOT_BYTES,
-        )
-        if observed is None:
+        if snapshot.get("kind") != READ_ARTIFACT_KIND:
             return
-        entry = observed.to_dict()
+        entry = ArtifactRef.from_dict(snapshot).to_dict()
         for index, existing in enumerate(self._read_snapshots):
-            if existing.get("ref") == entry.get("ref"):
+            if existing.get("ref") == entry["ref"]:
                 self._read_snapshots[index] = entry
                 return
         self._read_snapshots.append(entry)
