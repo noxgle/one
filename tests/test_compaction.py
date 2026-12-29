@@ -653,10 +653,12 @@ async def test_compaction_preserves_plan_state(tmp_path):
     content = plan_entries[-1].get("message", {}).get("content") or plan_entries[-1].get("content", "")
     assert content == "1. analyze\n2. fix\n3. verify"
 
-    # The next system prompt (built from messages) should still contain the plan
-    prompt = agent._build_runtime_system_prompt()
-    assert "# Active Plan" in prompt
-    assert "1. analyze" in prompt
+    # The dynamic context block (rebuilt from restored state) still carries the
+    # plan; the stable system prompt must not (issue #93).
+    dynamic = agent._dynamic_context_block()
+    assert "# Active Plan" in dynamic
+    assert "1. analyze" in dynamic
+    assert "# Active Plan" not in agent._build_runtime_system_prompt()
 
 
 @pytest.mark.asyncio
@@ -676,23 +678,24 @@ async def test_compaction_preserves_structured_plan_state(tmp_path):
 
     assert result["skipped"] is False
     assert agent._plan == plan
-    assert "[>] analyze\n[ ] fix" in agent._build_runtime_system_prompt()
+    assert "[>] analyze\n[ ] fix" in agent._dynamic_context_block()
 
 
-def test_runtime_prompt_contains_current_date(tmp_path):
-    """Phase 16: the runtime system prompt ends with a fresh '# Current Date' section."""
+def test_runtime_dynamic_context_contains_current_date(tmp_path):
+    """Phase 16: the dynamic runtime block carries a fresh '# Current Date' section."""
     from datetime import datetime
 
     agent = _mk_agent(tmp_path, {})
-    prompt = agent._build_runtime_system_prompt()
+    prompt = agent._dynamic_context_block()
     now = datetime.now().astimezone()
     offset = now.strftime("%z") or "+0000"
     assert "# Current Date" in prompt
     assert f"Today is {now:%Y-%m-%d} ({now:%A})" in prompt
     assert "local time" in prompt
     assert f"UTC{offset[:3]}:{offset[3:]}" in prompt
-    # The section is appended after the base prompt / plan blocks.
+    # The date section is part of the dynamic tail, never the stable prefix.
     assert prompt.index("# Current Date") > 0
+    assert "# Current Date" not in agent._build_runtime_system_prompt()
 
 
 def test_stable_prompt_prefix_across_clock_tick(tmp_path):
@@ -1303,7 +1306,9 @@ async def test_v2_candidate_exact_count_uses_candidate_shape_without_caching(tmp
     agent._exact_context_tokens, agent._exact_context_signature = 123, "old"
     result = await agent.compact()
     assert not result["skipped"]
-    assert provider.counted == agent._flatten_messages_for_provider()
+    # The count used the concrete candidate view: the projection window without the live
+    # handoff and without the request-scoped runtime turn (issue #112).
+    assert provider.counted == agent._flatten_messages_for_provider(include_runtime_context=False)
     assert (agent._exact_context_tokens, agent._exact_context_signature) == (123, "old")
 
 
@@ -1392,8 +1397,10 @@ async def test_v2_preflight_accepts_candidate_above_trigger_but_within_budget(tm
 
         async def count_request_tokens(self, **kwargs):
             messages = kwargs["messages"]
-            # Only the system prompt: the fixed overhead.
-            if len(messages) <= 1:
+            # The fixed prompt overhead is represented by the system message;
+            # dynamic runtime context stays in that system-role prompt here.
+            conversation = [m for m in messages if m.get("role") != "system"]
+            if not conversation:
                 return 500
             return self.full_count
 

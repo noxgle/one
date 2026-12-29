@@ -126,13 +126,13 @@ def test_render_plan_handles_none_and_respects_truncation_bounds(
 
 
 # ---------------------------------------------------------------------------
-# Session-level: plan call sets state, emits events, injects into system prompt
+# Session-level: plan call sets state, emits events, and the next request carries the plan
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
-async def test_plan_sets_session_plan_and_system_prompt(tmp_path: Path):
-    """Calling plan sets session._plan, emits plan_update, and the next system prompt contains the plan."""
+async def test_plan_sets_session_plan_and_dynamic_context(tmp_path: Path):
+    """Calling plan sets session._plan, emits plan_update, and the next request carries the plan."""
     agent = _make_agent(
         tmp_path,
         [
@@ -152,16 +152,25 @@ async def test_plan_sets_session_plan_and_system_prompt(tmp_path: Path):
     assert plan_events[0]["plan"] == "[>] read file\n[ ] edit content\n[ ] finish"
     assert plan_events[0]["planItems"][0] == {"step": "read file", "status": "in_progress"}
 
-    # Next provider call's system prompt contains the plan
+    # Issue #112: volatile plan/date state is never merged into the system prompt for any
+    # adapter.  An adapter without its own request-scoped channel receives it as one
+    # trailing turn, so the cached prefix (system prompt plus history) stays byte-stable.
     provider = agent.providers["openai"]  # type: ignore[index]
     assert len(provider.requests) >= 2  # type: ignore[attr-defined]
     second_req = provider.requests[1]  # type: ignore[attr-defined]
-    system_text = ""
-    for m in second_req:
-        if m.get("role") == "system":
-            system_text += str(m.get("content", ""))
-    assert "# Active Plan" in system_text
-    assert "[>] read file" in system_text
+    system_text = "".join(str(m.get("content", "")) for m in second_req if m.get("role") == "system")
+    assert "# Active Plan" not in system_text
+    assert "[>] read file" not in system_text
+    assert "# Current Date" not in system_text
+    runtime_turn = second_req[-1]
+    assert runtime_turn.get("role") == "user"
+    runtime_text = str(runtime_turn.get("content", ""))
+    assert runtime_text.startswith("<system-reminder>")
+    assert "# Active Plan" in runtime_text
+    assert "[>] read file" in runtime_text
+    assert "# Current Date" in runtime_text
+    # Earlier user turns stay untouched: the block is the last turn, never a smuggled one.
+    assert not any("<system-reminder>" in str(m.get("content", "")) for m in second_req[:-1] if m.get("role") == "user")
 
 
 @pytest.mark.asyncio
@@ -261,7 +270,7 @@ def test_legacy_string_plan_restores_and_renders_in_context(tmp_path: Path):
     agent = AgentSession(session, SettingsManager.in_memory(), registry, _Loader(), model, "medium")
 
     assert agent._plan == "1. legacy step"
-    assert "1. legacy step" in agent._build_runtime_system_prompt()
+    assert "1. legacy step" in agent._dynamic_context_block()
     assert not any(message.get("customType") == "plan" for message in agent.messages)
 
 
@@ -476,7 +485,9 @@ async def test_completed_plan_update_before_action_keeps_finish_guard(tmp_path: 
     assert len(rejected) == 2
     assert agent.providers["openai"].calls == 6  # type: ignore[index,union-attr]
     requests = agent.providers["openai"].requests  # type: ignore[index,union-attr]
-    assert any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
+    # The plan is still visible to the model - as the trailing request turn, not inside the
+    # cached system prefix (issue #112).
+    assert "# Active Plan" in str(requests[3][-1].get("content", ""))
     assert agent._plan is None
 
 
@@ -537,3 +548,56 @@ async def test_finish_without_plan_is_allowed(tmp_path: Path):
     await agent.prompt("Complete this.")
 
     assert agent.providers["openai"].calls == 1  # type: ignore[index,union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Issue #112 review: a plan marker is durable state, never a provider turn
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plan_markers_never_flatten_into_provider_turns(tmp_path: Path) -> None:
+    """Raw-branch reloads must not turn a plan marker into an empty `user` turn.
+
+    The raw branch is what the model-switch, native-compaction retry and v2 fallback
+    paths assign to `self.messages`, and what `_raw_provider_request()` flattens. The
+    live plan/date state travels as the request-scoped block, so the persisted marker
+    must never appear in the flattened history - not as a turn, not as empty content.
+    """
+    agent = _make_agent(tmp_path, ["unused"])
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "read file", "status": "in_progress"}]})
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    assert agent._plan is not None
+
+    def raw_messages() -> list[dict[str, Any]]:
+        return agent.session_manager.build_session_context(raw_messages=True)["messages"]
+
+    def empty_user_turns(request: list[dict[str, Any]]) -> int:
+        return sum(1 for m in request if m.get("role") == "user" and not str(m.get("content", "")).strip())
+
+    markers = [m for m in raw_messages() if m.get("customType") == "plan"]
+    assert len(markers) == 1 and isinstance(markers[0].get("content"), list)
+
+    # Ordinary view after a raw-branch reassignment (model switch / compaction fallback).
+    agent.messages = raw_messages()
+    view = agent._flatten_messages_for_provider()
+    assert empty_user_turns(view) == 0
+    assert not any(m.get("customType") == "plan" for m in view)
+    # The plan is still delivered to the model, as the request-scoped block.
+    assert "[>] read file" in str(view[-1].get("content", ""))
+
+    # Canonical request shape used by native compaction.
+    raw_request = agent._raw_provider_request(raw_messages())
+    assert empty_user_turns(raw_request) == 0
+    assert "[>] read file" in str(raw_request[-1].get("content", ""))
+
+    # After `finish` both the active and the cleared marker are persisted.
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+    assert agent._plan is None
+    markers = [m for m in raw_messages() if m.get("customType") == "plan"]
+    assert len(markers) == 2 and not markers[-1].get("content")
+
+    agent.messages = raw_messages()
+    assert empty_user_turns(agent._flatten_messages_for_provider()) == 0
+    assert empty_user_turns(agent._raw_provider_request(raw_messages())) == 0

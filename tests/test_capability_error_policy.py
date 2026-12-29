@@ -27,6 +27,7 @@ from one.core.model_registry import ModelRegistry
 from one.core.session_manager import SessionManager
 from one.core.settings_manager import SettingsManager
 from one.core.types import ModelInfo
+from one.providers.codex_responses import CodexResponsesAdapter
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -109,6 +110,36 @@ def test_capability_error_inherits_runtime_error():
 # ---------------------------------------------------------------------------
 # Autonomous mode: _CapabilityError → controlled assistant response
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_codex_runtime_instructions_do_not_steal_image_message(
+    tmp_path: Path, png_path: Path,
+):
+    """Runtime instructions stay outside input, so images attach to the real user turn."""
+    storage_dir = str(tmp_path / "store")
+    image_ref = import_image(storage_dir, str(png_path))
+    runtime_context = "<system-reminder>\n# Active Plan\n[>] inspect\n</system-reminder>"
+
+    payload = CodexResponsesAdapter()._build_payload(
+        "gpt-6.2-sol",
+        [
+            {"role": "system", "content": "stable developer prompt"},
+            {"role": "user", "content": "look at this image"},
+        ],
+        "medium",
+        stream=False,
+        images=[image_ref.__dict__],
+        storage_dir=storage_dir,
+        runtime_context=runtime_context,
+    )
+
+    last_input = payload["input"][-1]
+    assert last_input["role"] == "user"
+    assert last_input["content"][0]["text"] == "look at this image"
+    assert any(part["type"] == "input_image" for part in last_input["content"])
+    assert "Active Plan" not in repr(payload["input"])
+    assert "Active Plan" in payload["instructions"]
 
 
 class _CaptureProvider:

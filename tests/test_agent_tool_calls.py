@@ -76,7 +76,7 @@ async def test_read_only_builtin_tools_run_in_a_worker_and_keep_lifecycle_contra
     loop_thread = threading.get_ident()
     called_threads: list[int] = []
 
-    def stub(*_args: object) -> dict[str, object]:
+    def stub(*_args: object, **_options: object) -> dict[str, object]:
         called_threads.append(threading.get_ident())
         return {"ok": True, "output": f"{tool_name} result"}
 

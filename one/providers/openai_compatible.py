@@ -25,6 +25,11 @@ _IDLE_SSE_TIMEOUT = 120
 # summary is not killed by the short streaming idle default.
 NONSTREAM_TIMEOUT_SEC = 600
 
+# After the chunk carrying `finish_reason`, Chat Completions servers may still
+# send a terminal usage-only chunk.  This short window waits for it without
+# letting a server that never sends `[DONE]` hold the stream open indefinitely.
+_TERMINAL_CHUNK_GRACE_SEC = 5.0
+
 # Chat Completions reasoning effort supports minimal through high.  ``xhigh``
 # has no equivalent there, so it deliberately uses the strongest supported
 # effort rather than silently collapsing every non-high selection to medium.
@@ -150,7 +155,8 @@ class OpenAICompatibleAdapter(ProviderAdapter):
 
     def _build_payload(self, model: str, messages: list[dict[str, Any]], thinking_level: str,
                        images: list[dict[str, Any]] | None = None, storage_dir: str = "", temperature: float | None = None, tools: list[dict[str, Any]] | None = None, *, disable_tool_calls: bool = False,
-                       top_p: float | None = None, top_k: int | None = None) -> dict[str, Any]:
+                       top_p: float | None = None, top_k: int | None = None,
+                       runtime_context: str | None = None) -> dict[str, Any]:
         # Validate all image blobs are present BEFORE building payload / making HTTP.
         if images:
             for img in images:
@@ -210,7 +216,29 @@ class OpenAICompatibleAdapter(ProviderAdapter):
             payload["tools"] = [{"type": "function", "function": {"name": t["name"], "description": t.get("description", ""), "parameters": t["parameters"]}} for t in tools]
         if disable_tool_calls and tools and self.supports_native_tools:
             payload["tool_choice"] = "none"
+        runtime_message = self._runtime_context_message(runtime_context)
+        if runtime_message is not None:
+            # Volatile plan/date state belongs after the whole reusable prefix -
+            # system message, tool definitions and history - so a plan transition
+            # cannot invalidate the provider-side cache (issue #112).  Images were
+            # attached to the real last user turn above, so this stays last.
+            payload["messages"] = [*payload["messages"], runtime_message]
         return payload
+
+    @staticmethod
+    def _runtime_context_message(runtime_context: str | None) -> dict[str, Any] | None:
+        """The trailing conversation turn that carries this request's volatile state.
+
+        A ``user`` turn is used deliberately: every Chat Completions server accepts it
+        at the end of the message list, while a second ``system`` message after the
+        history is rejected by some compatible endpoints.  The block is wrapped in its
+        own ``<system-reminder>`` marker, and the system prompt states that such a
+        block outside the untrusted tool-output boundary keeps system authority.
+        """
+        text = (runtime_context or "").strip()
+        if not text:
+            return None
+        return {"role": "user", "content": text}
 
     @staticmethod
     def _serialize_native_replay_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -295,6 +323,11 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         Returning an empty dict keeps the established wire format for
         compatible servers that can reject unknown fields.  Subclasses whose
         documented API emits a final usage-only SSE chunk override this.
+
+        OpenRouter is deliberately not on this list: its current documentation marks
+        ``stream_options.include_usage`` deprecated with no effect and states that full
+        usage is always included, so the counters it sends are captured instead of
+        requested (see the terminal-chunk grace window in the stream loop).
         """
         if self.name in {"openai", "azure-openai"}:
             return {"include_usage": True}
@@ -375,8 +408,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
         top_k: int | None = None,
         *,
         disable_tool_calls: bool = False,
+        runtime_context: str | None = None,
     ) -> ChatResult:
-        payload = self._build_payload(model, messages, thinking_level, images=images, storage_dir=storage_dir, temperature=temperature, tools=tools, disable_tool_calls=disable_tool_calls, top_p=top_p, top_k=top_k)
+        payload = self._build_payload(model, messages, thinking_level, images=images, storage_dir=storage_dir, temperature=temperature, tools=tools, disable_tool_calls=disable_tool_calls, top_p=top_p, top_k=top_k, runtime_context=runtime_context)
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         use_stream = callable(on_delta)
@@ -451,11 +485,16 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                 while True:
                     try:
                         line = await asyncio.wait_for(
-                            aiter.__anext__(), timeout=transport_timeout
+                            aiter.__anext__(),
+                            timeout=_TERMINAL_CHUNK_GRACE_SEC if stop_reason else transport_timeout,
                         )
                     except StopAsyncIteration:
                         break
                     except TimeoutError:
+                        if stop_reason:
+                            # The completion is already known; the short window only
+                            # looked for a terminal usage chunk.
+                            break
                         raise RuntimeError(
                             f"SSE stream idle for {transport_timeout:.0f}s — "
                             "the request did not resolve within the idle timeout"
@@ -480,9 +519,15 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                         status = code if isinstance(code, int) and not isinstance(code, bool) else 502
                         message = str(stream_error.get("message") or stream_error)
                         raise ProviderHTTPError(f"{self.name} API error {status}: {message}", status)
+                    terminal_usage = chunk.get("usage")
+                    if isinstance(terminal_usage, dict):
+                        usage = terminal_usage
+                        if not (chunk.get("choices") or []):
+                            # A usage-only terminal chunk supplements the completion.  It
+                            # must not replace the final completion chunk, which carries
+                            # the `timings` block some builds use for the usage fallback.
+                            continue
                     raw_last = chunk
-                    if isinstance(chunk.get("usage"), dict):
-                        usage = chunk["usage"]
                     choice = (chunk.get("choices") or [{}])[0]
                     delta = choice.get("delta") or {}
                     had_native_tool_call = had_native_tool_call or bool(
@@ -537,7 +582,9 @@ class OpenAICompatibleAdapter(ProviderAdapter):
                             pass
                     if choice.get("finish_reason"):
                         stop_reason = choice.get("finish_reason")
-                        break
+                        # Keep reading: OpenAI and OpenRouter report the streamed usage
+                        # counters in a terminal chunk that arrives after this one.
+                        continue
 
         if stop_reason == "error":
             raise ProviderHTTPError(f"{self.name} API error 502: stream ended with finish_reason 'error'", 502)

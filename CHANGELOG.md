@@ -26,6 +26,89 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   node is serialized, no dispatch is blocked, and no task status, retry disposition
   or outcome changes.
 
+- **Stable prompt cache for every provider (#112, follow-up to #93/#108).** The Active
+  Plan and Current Date no longer rewrite the system prompt for non-Codex adapters, so
+  creating, updating or clearing a plan no longer invalidates the provider-side cached
+  prefix. OpenAI, Azure-style Chat Completions, OpenRouter, Strata, llama.cpp, Ollama and
+  Ollama Cloud append the marked `<system-reminder>` block as their own trailing request
+  turn, after the tools, system block and history; Anthropic appends it as a final block
+  after every `cache_control` breakpoint has been assigned; Gemini appends it as a
+  trailing user part instead of folding it into `systemInstruction`. Nothing volatile is
+  inserted before the reusable part of the request any more, so the section providers cache
+  (system prompt, tool definitions and history) stays byte-identical. `AgentSession` chooses the
+  channel per adapter: `adapter` when the adapter exposes the dedicated `runtime_context`
+  parameter, `developer_message` for pre-GPT-6.2 Codex (unchanged from #108), and a
+  trailing user turn for any adapter without such a channel, so a custom or third-party
+  adapter can never silently lose the active plan. Prewarm and compaction requests keep
+  building only the stable prefix, the block is counted exactly once by the token estimate,
+  gauge and context usage, and llama.cpp token counting sees the request the chat call
+  actually sends. A persisted plan marker no longer flattens into an empty `user` turn
+  when the raw message branch is reloaded (model switch, native-compaction retry or
+  fallback), so the reusable history stays intact. Codex request behavior from #108 is
+  untouched.
+- **History fingerprint for cache diagnostics (#112 review).** `get_context_usage()` now
+  reports `conversationHash` next to the existing prefix fingerprint: the fingerprint over
+  the complete normalized conversation the provider actually sees - role, content and the
+  private native tool-call correlation fields - serialized as canonical JSON, and excluding
+  the request-scoped runtime block and the progress handoff. `provider_request_start.prefixHash`
+  covers only the system prompt and the native tool definitions, so a change inside the
+  history was invisible in the logs. No event payload changed.
+- **Prompt-cache documentation corrected (#112 review).** `promptCache` is passed only to
+  adapters that accept it, which today means Codex. Anthropic always attaches its own
+  `cache_control: {"type": "ephemeral"}` breakpoints to the system block and the last user
+  message, so Anthropic requests carry cache breakpoints - and cache-write billing - even
+  with the all-off defaults, and `ttl`, `key` and `prewarm` have no Anthropic effect; Gemini
+  sends no cache fields at all. The handbook section and the settings docstring now say so,
+  and they also document the per-adapter channels for volatile plan/date state.
+- **Usage from the terminal Chat Completions chunk.** A server that sends a usage-only
+  final chunk (OpenRouter and OpenAI `stream_options.include_usage`) now has those
+  counters captured instead of losing them: the terminal chunk supplements the completion
+  rather than replacing it, and a short grace window ends the wait once the finish reason
+  is known instead of holding a stream that never closes. The `timings` fallback for
+  llama.cpp keeps its final completion chunk.
+
+- **Enriched `ls` and `find` (#107).** Read-only filesystem inspection no longer
+  needs `bash ls` / `bash find`. `ls` gained `long` (entry type, size in bytes,
+  permission mode and UTC `modifiedAt`), `sort: name|mtime|size`, `recursive`
+  (root-relative paths) and bounded `maxResults` / `maxDepth`; `find` gained
+  `type: file|dir|any`, `maxDepth`, `exclude` (globs that prune whole subtrees)
+  and `maxResults`. `maxResults` defaults to 200 with a hard maximum of 1000,
+  `maxDepth` defaults to 8 with a hard maximum of 32, and every scan is also
+  bounded by a fixed 20 000-entry work budget and a 64 KiB output budget that
+  only cuts between complete entries. Results carry machine-readable
+  `resultCount`, `truncated`, `truncationReason`/`truncationReasons`
+  (`max_results`, `max_depth`, `scan_budget`, `output_bytes`), `scanComplete`
+  and a bounded `scanErrors` summary, so a partial listing is never mistaken for
+  a complete scan — and a limit is only reported when it actually omitted something,
+  so an empty directory at `maxDepth` or a budget that ran out with nothing left
+  unread does not claim an incomplete scan. Traversal is deterministic (sorted within
+  each directory, depth-first) and never follows directory symlinks. `find` globs are
+  component-scoped and relative to `path`: `*` and `?` stay inside one name, `**`
+  crosses directories, a pattern with `/` matches the root-relative path at any depth,
+  and a leading `/` is rejected. `ls` still lists names with `/` for directories and
+  `find` still returns absolute paths, but a symlinked directory is now reported as a
+  `link` entry without the `/` suffix, and raw filename bytes are shown as escapes so
+  a listing can never break the JSON/event boundary; the output budget is charged on
+  that escaped text, so the emitted listing stays inside the advertised limit. Invalid
+  parameters (negative
+  depth, zero/negative cap, unknown `sort`/`type`) fail validation instead of
+  disabling a limit, and an over-limit request is clamped to the hard maximum with
+  the clamp reported. Both tools stay
+  `parallel_safe` and inside the `readonly`/`explore` ceilings, and the shared
+  prompt guidance plus the generated tool reference now tell the model to use
+  them instead of the shell equivalents.
+
+- **Prompt cache prefix stability (#93).** Creating, updating, or clearing the
+  `plan` no longer changes the stable Codex developer prefix. Codex Responses
+  receives the active plan and current date through top-level `instructions`
+  on GPT-6.2+ (appended after `input`, outside the cached prefix); earlier
+  Codex models receive a later developer message. No synthetic user turn is
+  added, native replay retains the same runtime context, and image attachments
+  remain associated with the actual user turn. Other providers retain the
+  legacy system-prompt placement. The explicit
+  `prompt_cache_breakpoint` remains attached to the stable `developer` content
+  block. Plan persistence and restore behavior are unchanged.
+
 - **Task DAG #90 — distinguish tasks blocked by interrupted predecessors.**
   Derived state now reports \`blocked_by_interrupted\` separately from
   \`blocked_by_failure\`, propagates the interrupted root cause through
@@ -1179,8 +1262,9 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   cache writes by TTL (`cacheWrite`, `cacheWrite30m`, `cacheWrite12h`) and
   reports `nonCachedInput`; pricing supports a separate 12h write rate. A
   400/422 from a backend without cache support triggers one bounded retry
-  without the cache fields. No live benchmark was performed; behavior is
-  unchanged when the flag is off.
+  without the cache fields. No live benchmark was performed. Disabling the flag
+  preserves the existing payload behavior for the adapters that consume this
+  profile; Anthropic attaches its own `cache_control` breakpoints regardless.
 - **Native llama.cpp tool calling** — `llama.cpp` now uses a dedicated
   `LlamaCppAdapter` (a thin subclass of the shared OpenAI-compatible adapter)
   that enables native `tools`/`tool_calls` by default instead of the legacy

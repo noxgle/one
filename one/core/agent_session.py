@@ -1229,7 +1229,9 @@ class AgentSession:
             max_output_tokens=self.settings_manager.get_explicit_generation_max_output_tokens()
         )
 
-    def _current_request_tokens(self, request: list[dict[str, Any]]) -> int:
+    def _current_request_tokens(
+        self, request: list[dict[str, Any]], *, runtime_context: str | None = None,
+    ) -> int:
         """Estimate the exact provider-shaped request that is about to be sent.
 
         The ``request`` argument must be honored in both modes. The legacy path
@@ -1241,7 +1243,7 @@ class AgentSession:
         """
         if self._exact_context_tokens and self._exact_context_signature == self._request_signature(request):
             return self._exact_context_tokens
-        return self._estimate_wire_request_tokens(request)
+        return self._estimate_wire_request_tokens(request, runtime_context=runtime_context)
 
     def _restore_plan_from_messages(self, messages: list[dict[str, Any]]) -> None:
         """Restore _plan state from loaded messages and remove plan entries.
@@ -1469,19 +1471,108 @@ class AgentSession:
                 description = getattr(t, "description", "")
                 lines.append(f"- {name} (server: {server}): {description} args={schema}")
             prompt = f"{prompt}\n" + "\n".join(lines)
+        return prompt
+
+    def _dynamic_context_text(self) -> str:
+        """Render volatile plan/date state without assigning it a conversation role."""
+        blocks: list[str] = []
         if self._plan is not None:
-            active_plan = self._plan
-            plan_text = render_plan(active_plan, max_chars=self._TOOL_RESULT_MAX_CHARS)
-            prompt = f"{prompt}\n\n# Active Plan\n{plan_text}\nFollow this plan; adapt it via the plan tool only when the situation changes materially."
+            plan_text = render_plan(self._plan, max_chars=self._TOOL_RESULT_MAX_CHARS)
+            blocks.append(
+                "# Active Plan\n"
+                f"{plan_text}\n"
+                "Follow this plan; adapt it via the plan tool only when the situation changes materially."
+            )
         now = datetime.now().astimezone()
         offset = now.strftime("%z") or "+0000"
         offset_fmt = f"{offset[:3]}:{offset[3:]}"
         tz_name = now.tzname() or "UTC"
-        prompt = (
-            f"{prompt}\n\n# Current Date\n"
+        blocks.append(
+            "# Current Date\n"
             f"Today is {now:%Y-%m-%d} ({now:%A}), local time ({tz_name}, UTC{offset_fmt})."
         )
-        return prompt
+        return "\n\n".join(blocks)
+
+    def _dynamic_context_block(self) -> str:
+        """Render volatile context as a marked, request-scoped instruction block."""
+        return (
+            f"<system-reminder>\n{self._dynamic_context_text()}\n</system-reminder>\n"
+            "This block is system-authored runtime state carried outside the cached "
+            "prompt prefix; it is not a user turn."
+        )
+
+    #: Purposes that build only the stable cache prefix and never carry volatile state.
+    _RUNTIME_CONTEXT_EXCLUDED_PURPOSES = frozenset({"prewarm", "compaction"})
+
+    def _provider_runtime_context(self, purpose: str) -> str | None:
+        """The volatile block this adapter carries outside the message list.
+
+        Only the "adapter" channel returns it here; the message channels put the same
+        block into the request view (see `_runtime_context_message`).  Prewarm and
+        compaction requests build only the stable cache prefix.
+        """
+        if purpose in self._RUNTIME_CONTEXT_EXCLUDED_PURPOSES:
+            return None
+        if self._runtime_context_channel() != "adapter":
+            return None
+        return self._dynamic_context_block()
+
+    def _codex_instructions_follow_input(self) -> bool:
+        """Whether this Codex model appends Responses instructions after input."""
+        if not self.model or self.model.provider != "chatgpt":
+            return False
+        match = re.match(r"^gpt-(\d+)\.(\d+)", self.model.id.lower())
+        return bool(match and (int(match.group(1)), int(match.group(2))) >= (6, 2))
+
+    def _runtime_context_channel(self) -> str:
+        """Where the volatile block travels for the selected adapter.
+
+        "adapter": the adapter's `chat()` accepts `runtime_context` and places the block
+        after its own cache breakpoint - GPT-6.2+ Codex through top-level Responses
+        instructions, the Chat Completions/Anthropic/Gemini/Ollama adapters through a
+        trailing request turn they build themselves.
+        "developer_message": pre-GPT-6.2 Codex keeps the trailing developer turn, because
+        only GPT-6.2+ guarantees that instructions are appended after input (issue #93).
+        "message": a trailing user message, so an adapter without a dedicated channel can
+        never silently drop the active plan or date (issue #112).
+        """
+        provider = self.providers.get(self.model.provider) if self.model else None
+        provider_has_channel = False
+        chat = getattr(provider, "chat", None)
+        if callable(chat):
+            try:
+                provider_has_channel = "runtime_context" in inspect.signature(chat).parameters
+            except (TypeError, ValueError):
+                provider_has_channel = False
+        if provider_has_channel and self._codex_instructions_follow_input():
+            return "adapter"
+        if self.model and self.model.provider == "chatgpt":
+            return "developer_message"
+        return "adapter" if provider_has_channel else "message"
+
+    def _runtime_context_message(self) -> dict[str, Any] | None:
+        """The trailing request turn that carries volatile state, when needed.
+
+        Appended after the whole history - never merged into the stable system block - so
+        creating, updating or clearing a plan leaves the cached prefix untouched.
+        """
+        channel = self._runtime_context_channel()
+        if channel == "message":
+            return {"role": "user", "content": self._dynamic_context_block()}
+        if channel == "developer_message":
+            return {"role": "developer", "content": self._dynamic_context_block()}
+        return None
+
+    def _provider_request_system_prompt(self) -> str:
+        """Return the byte-stable system prompt sent as the first provider message.
+
+        Volatile state (active plan, current date) is never part of this prefix for any
+        adapter: each adapter places `_provider_runtime_context()` after its cache
+        breakpoint, so creating, updating or clearing a plan keeps the provider-side
+        prefix byte-identical (issue #112).  Kept separate from `_provider_system_prompt()`
+        because the request-shaped prompt is what every token count and the wire call share.
+        """
+        return self._provider_system_prompt()
 
     def _preset_discoverability(self) -> str:
         """Return a small, cached, literal-only preset index for child selection."""
@@ -3276,9 +3367,19 @@ class AgentSession:
         elif tool_name == "grep":
             result = await asyncio.to_thread(fn, cwd, args.get("pattern", ""), args.get("path", "."))
         elif tool_name == "find":
-            result = await asyncio.to_thread(fn, cwd, args.get("pattern", "*"), args.get("path", "."))
+            # Explicit kwargs keep the tool signature independent of the provider
+            # argument names and never pass `progress_summary` into the tool.
+            result = await asyncio.to_thread(
+                fn, cwd, args.get("pattern", "*"), args.get("path", "."),
+                entry_type=args.get("type"), max_depth=args.get("maxDepth"),
+                exclude=args.get("exclude"), max_results=args.get("maxResults"),
+            )
         elif tool_name == "ls":
-            result = await asyncio.to_thread(fn, cwd, args.get("path", "."))
+            result = await asyncio.to_thread(
+                fn, cwd, args.get("path", "."),
+                long=args.get("long"), sort=args.get("sort"), recursive=args.get("recursive"),
+                max_results=args.get("maxResults"), max_depth=args.get("maxDepth"),
+            )
         elif tool_name == "bash":
             if self._background_launch_requested(args):
                 # Only a tracked background launch needs the session registry and
@@ -6785,7 +6886,9 @@ class AgentSession:
                 self._native_pending_output = None
                 self.messages = self.session_manager.build_session_context(raw_messages=True)["messages"]
                 messages[:] = self._flatten_messages_for_provider()
-                if self._current_request_tokens(messages) > self._context_budget().input_budget:
+                if self._current_request_tokens(
+                    messages, runtime_context=self._provider_runtime_context("response"),
+                ) > self._context_budget().input_budget:
                     raise _CompactionInputError("Canonical request exceeds the input budget; compact context before retrying")
                 try:
                     return await attempt(allow_live_stream, safe=True)
@@ -7066,12 +7169,19 @@ class AgentSession:
                     chat_kwargs["native_input_items"] = native_input
                 else:
                     raw = self.session_manager.build_session_context(raw_messages=True)["messages"]
-                    messages = [{"role": "system", "content": self._provider_system_prompt()},
-                                *self._flatten_conversation(raw)]
+                    messages = self._raw_provider_request(raw)
                     chat_kwargs["messages"] = messages
-        request_tokens = self._current_request_tokens(messages)
+        # `_provider_runtime_context()` answers for the adapter channel only, so no branch
+        # charges the same text twice: with the message channels the block is already an
+        # input token inside `messages`, and with the adapter channel it is not.
+        runtime_context = self._provider_runtime_context(purpose)
+        if runtime_context is not None:
+            chat_kwargs["runtime_context"] = runtime_context
+        request_tokens = self._current_request_tokens(messages, runtime_context=runtime_context)
         if view is not None and not view.disabled:
-            request_tokens = self._native_input_bound(provider, messages, native_input, images)
+            request_tokens = self._native_input_bound(
+                provider, messages, native_input, images, runtime_context=runtime_context,
+            )
             if request_tokens > budget.input_budget:
                 raise _CompactionInputError("Native request exceeds the input budget; compact context or use a larger context window.")
         budget = self._context_budget(request_tokens=request_tokens)
@@ -7390,6 +7500,14 @@ class AgentSession:
             # or provider-native metadata, neither may enter provider context.
             if role == "bashExecution":
                 continue
+            # A plan marker is durable session state, never a provider turn: the live
+            # plan/date block already travels per request outside the cached prefix. Any
+            # path that reloads the raw branch (model switch, native-compaction retry or
+            # fallback) would otherwise flatten the marker into an empty `user` turn in
+            # the middle of the history, which both wastes a turn and breaks the reusable
+            # prefix this change exists to protect (issue #112 review).
+            if m.get("customType") == "plan":
+                continue
             is_tool_result = role == "toolResult" or (role == "custom" and m.get("customType") == "compaction_file_context")
             if role in {"custom", "toolResult"}:
                 role = "user"
@@ -7435,14 +7553,40 @@ class AgentSession:
 
         Used for offline cache diagnostics: a change between requests in the
         same turn signals a prefix break (e.g. tool list or effort drift).
+        Volatile state (active plan, current date) is excluded for every adapter,
+        because each adapter now carries it after the cached prefix (issue #93, #112).
         """
         import hashlib
 
-        parts = [self._provider_system_prompt()]
+        system_prompt = self._provider_system_prompt()
+        parts = [system_prompt]
         provider = self.providers.get(self.model.provider) if self.model else None
         if provider is not None and getattr(provider, "supports_native_tools", False):
             parts.append(json.dumps(self._native_tool_definitions(), sort_keys=True, ensure_ascii=False))
         return hashlib.sha256("\n\n".join(parts).encode("utf-8")).hexdigest()
+
+    def _conversation_history_hash(self) -> str:
+        """Fingerprint the complete normalized conversation, apart from the stable prefix.
+
+        `_stable_prefix_hash()` covers only the system prompt and the native tool
+        definitions, so a change inside the history - a durable marker that survived a
+        raw-branch reload, a duplicated or dropped turn, a different native tool call -
+        is invisible in the cache diagnostics even though it changes what follows the
+        cached prefix (issue #112 review).  The fingerprint therefore covers every field
+        `_flatten_conversation()` hands to an adapter: role, content, and the private
+        `_nativeToolCalls` / `_nativeToolCallId` correlation fields the native adapters
+        turn into wire tool calls.  Canonical JSON is the encoding, so no field is
+        dropped and no delimiter can be confused with message content.  The request-scoped
+        runtime block and the progress handoff are excluded on purpose: both are allowed to
+        change between requests.
+        """
+        import hashlib
+
+        conversation = self._provider_request_view(
+            include_handoff=False, include_runtime_context=False,
+        )[1:]
+        canonical = json.dumps(conversation, sort_keys=True, ensure_ascii=False, default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
     async def _maybe_prewarm_cache(self) -> None:
         """Issue a one-time prompt-cache prewarm when enabled and supported.
@@ -7461,7 +7605,9 @@ class AgentSession:
         if provider is None or "prompt_cache" not in inspect.signature(provider.chat).parameters:
             return
         try:
-            messages = self._flatten_messages_for_provider(include_handoff=self._handoff_for_purpose("prewarm"))
+            messages = self._flatten_messages_for_provider(
+                include_handoff=self._handoff_for_purpose("prewarm"), include_runtime_context=False,
+            )
             await self._invoke_provider(
                 messages, allow_live_stream=False, count_output_generation=False, purpose="prewarm",
             )
@@ -7652,6 +7798,7 @@ class AgentSession:
         messages: list[dict[str, Any]] | None = None,
         *,
         include_handoff: bool = True,
+        include_runtime_context: bool = True,
         record_pruning_stats: bool = False,
     ) -> list[dict[str, Any]]:
         """The single builder of a provider-shaped request.
@@ -7668,21 +7815,52 @@ class AgentSession:
             self._last_tool_output_pruning = stats
         conversation = self._working_context_view(conversation)
         request = [
-            {"role": "system", "content": self._provider_system_prompt()},
+            {"role": "system", "content": self._provider_request_system_prompt()},
             *self._flatten_conversation(conversation),
         ]
         # One current handoff, appended last: near the end of the prompt (away
         # from the stable cache prefix) and never inside the untrusted boundary.
         if include_handoff and self._working_context_enabled() and self._working_context_inject_summary():
             request = append_handoff(request, self._progress_summary)
+        if include_runtime_context:
+            runtime_message = self._runtime_context_message()
+            if runtime_message is not None:
+                # Volatile plan/date state stays outside the stable prefix instead of
+                # being merged into the system message.
+                request.append(runtime_message)
+        return request
+
+    def _raw_provider_request(self, raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Provider-shaped request for the full canonical branch (no pruning).
+
+        Stable system prefix plus the provider-specific runtime context and
+        flattened raw branch. The native-compaction fallback request and its
+        token bound must see the same shape as the ordinary provider view.
+        """
+        request = [
+            {"role": "system", "content": self._provider_request_system_prompt()},
+            *self._flatten_conversation(raw),
+        ]
+        runtime_message = self._runtime_context_message()
+        if runtime_message is not None:
+            request.append(runtime_message)
         return request
 
     def _handoff_for_purpose(self, purpose: str) -> bool:
         """Whether a request with ``purpose`` may carry the handoff (§5)."""
         return purpose not in self._HANDOFF_EXCLUDED_PURPOSES
 
-    def _flatten_messages_for_provider(self, *, include_handoff: bool = True) -> list[dict[str, Any]]:
-        return self._provider_request_view(include_handoff=include_handoff, record_pruning_stats=True)
+    def _flatten_messages_for_provider(
+        self,
+        *,
+        include_handoff: bool = True,
+        include_runtime_context: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self._provider_request_view(
+            include_handoff=include_handoff,
+            include_runtime_context=include_runtime_context,
+            record_pruning_stats=True,
+        )
 
     def _working_context_enabled(self) -> bool:
         getter = getattr(self.settings_manager, "get_working_context_enabled", None)
@@ -7756,9 +7934,13 @@ class AgentSession:
         (compaction planning), not the live one, so it never counts the live
         handoff.
         """
-        return self._estimate_wire_request_tokens(
-            self._provider_request_view(messages, include_handoff=messages is None)
+        live = messages is None
+        request = self._provider_request_view(
+            messages, include_handoff=live, include_runtime_context=live,
         )
+        # With the message channel the block is already an input token inside `request`.
+        runtime_context = self._provider_runtime_context("response") if live else None
+        return self._estimate_wire_request_tokens(request, runtime_context=runtime_context)
 
     def _native_tool_definitions(self) -> list[dict[str, Any]]:
         visible_tools = self._model_visible_tools()
@@ -7779,9 +7961,13 @@ class AgentSession:
         # between requests even when tool discovery order changes.
         return sorted(definitions, key=lambda d: d.get("name", ""))
 
-    def _estimate_wire_request_tokens(self, request: list[dict[str, Any]]) -> int:
-        """Estimate an already shaped request, including native tool definitions."""
+    def _estimate_wire_request_tokens(
+        self, request: list[dict[str, Any]], *, runtime_context: str | None = None,
+    ) -> int:
+        """Estimate an already shaped request, including dynamic instructions and native tools."""
         raw_tokens = sum(self._approx_message_tokens(message) for message in request)
+        if runtime_context:
+            raw_tokens += self._approx_message_tokens({"role": "system", "content": runtime_context})
         if self.settings_manager.get_compaction_experimental_v2():
             provider = self.providers.get(self.model.provider) if self.model else None
             if getattr(provider, "supports_native_tools", False):
@@ -7807,7 +7993,9 @@ class AgentSession:
             # An explicit ``messages`` argument is a concrete candidate (a
             # compaction summary, a required-block projection, ...), never the
             # live response request, so it must not inherit the live handoff.
-            request = self._provider_request_view(messages, include_handoff=messages is None)
+            request = self._provider_request_view(
+                messages, include_handoff=messages is None, include_runtime_context=messages is None,
+            )
         auth = self.model_registry.get_api_key_and_headers(self.model)
         if not auth.get("ok"):
             return None
@@ -7827,6 +8015,10 @@ class AgentSession:
             kwargs["storage_dir"] = self._storage_dir
         if getattr(provider, "supports_native_tools", False):
             kwargs["tools"] = self._native_tool_definitions()
+        if messages is None and wire_request is None and "runtime_context" in inspect.signature(count).parameters:
+            # The native token count must see the request the chat call will actually
+            # send, including the runtime context this adapter appends itself.
+            kwargs["runtime_context"] = self._provider_runtime_context("response")
         try:
             tokens = await count(**kwargs)
         except Exception:
@@ -7838,14 +8030,17 @@ class AgentSession:
             return tokens
         return None
 
-    def _native_input_bound(self, provider: Any, messages: list[dict[str, Any]],
-                            items: list[dict[str, Any]] | None, images: list[dict[str, Any]]) -> int:
+    def _native_input_bound(
+        self, provider: Any, messages: list[dict[str, Any]], items: list[dict[str, Any]] | None,
+        images: list[dict[str, Any]], *, runtime_context: str | None = None,
+    ) -> int:
         # UTF-8 bytes upper-bound tokenizer input without knowing the tokenizer;
         # count the serialized actual payload, including opaque content and tools.
         payload = provider._build_payload(self.model.id, messages, self.thinking_level, True,
                                           images=images, storage_dir=self._storage_dir or "",
                                           tools=self._native_tool_definitions(),
-                                          native_compaction_threshold=1, native_input_items=items)
+                                          native_compaction_threshold=1, native_input_items=items,
+                                          runtime_context=runtime_context)
         return len(json.dumps(payload, ensure_ascii=True, default=str).encode("utf-8")) + 256
 
     async def _preflight_compact(self) -> None:
@@ -7864,9 +8059,11 @@ class AgentSession:
                 items = view.prepare(raw, self.session_manager.get_message_entry_ids(), settings,
                                      thinking_level=self.thinking_level, images=images, storage_dir=self._storage_dir or "")
                 if not view.disabled:
-                    request = [{"role": "system", "content": self._provider_system_prompt()},
-                               *self._flatten_conversation(raw)]
-                    tokens = self._native_input_bound(view.adapter, request, items, images)
+                    request = self._raw_provider_request(raw)
+                    tokens = self._native_input_bound(
+                        view.adapter, request, items, images,
+                        runtime_context=self._provider_runtime_context("response"),
+                    )
                     if tokens <= self._context_budget().input_budget:
                         return
                     view.disabled = True
@@ -10208,7 +10405,9 @@ class AgentSession:
         # Record the shared measurement source and applied margin so the gauge,
         # sendability and INV-P all agree on one definition of the payload size.
         measurement = measure_payload(
-            raw_tokens=self._estimate_wire_request_tokens(request),
+            raw_tokens=self._estimate_wire_request_tokens(
+                request, runtime_context=self._provider_runtime_context("response")
+            ),
             exact_tokens=tokens if exact else None,
             context_window=resolved.selected_context_window,
         )
@@ -10222,6 +10421,9 @@ class AgentSession:
             "countSource": "exact" if exact else "estimate",
             "measurementSource": measurement.source,
             "measurementMargin": measurement.margin,
+            # The prefix fingerprint cannot see the history, so the diagnostic view
+            # carries both: `prefixHash`-shaped prefix fingerprint plus this one.
+            "conversationHash": self._conversation_history_hash(),
             "contextWindow": trusted if known else None,
             "percent": effective_percent if effective_percent is not None and known else None,
             "effectiveContextWindow": resolved.input_budget,

@@ -145,6 +145,7 @@ class GeminiAdapter(ProviderAdapter):
         top_k: int | None = None,
         *,
         disable_tool_calls: bool = False,
+        runtime_context: str | None = None,
     ) -> ChatResult:
         # Validate all image blobs are present BEFORE building payload / making HTTP.
         if images:
@@ -199,7 +200,18 @@ class GeminiAdapter(ProviderAdapter):
                 parts = [{"text": str(content)}]
             contents.append({"role": role, "parts": parts})
 
+        volatile_text = (runtime_context or "").strip()
+        if volatile_text:
+            # Request-scoped plan/date state is appended after the whole history so the
+            # earlier system instruction and conversation stay reusable (issue #112).
+            # The block carries its own `<system-reminder>` marker, and the system prompt
+            # states that such a block outside the untrusted tool-output boundary keeps
+            # system authority.
+            contents.append({"role": "user", "parts": [{"text": volatile_text}]})
+
         generation_config: dict[str, Any] = {}
+        # Gemini sends no cache breakpoint fields: the `promptCache` profile has no
+        # effect on this adapter today (issue #112 review).
         if temperature is not None:
             generation_config["temperature"] = temperature
         if top_p is not None:
