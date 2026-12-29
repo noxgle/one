@@ -28,6 +28,19 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   when the raw message branch is reloaded (model switch, native-compaction retry or
   fallback), so the reusable history stays intact. Codex request behavior from #108 is
   untouched.
+- **History fingerprint for cache diagnostics (#112 review).** `get_context_usage()` now
+  reports `conversationHash` next to the existing prefix fingerprint: the fingerprint over
+  the conversation turns the provider actually sees, excluding the request-scoped runtime
+  block and the progress handoff. `provider_request_start.prefixHash` covers only the
+  system prompt and the native tool definitions, so a change inside the history was
+  invisible in the logs. No event payload changed.
+- **Prompt-cache documentation corrected (#112 review).** `promptCache` is passed only to
+  adapters that accept it, which today means Codex. Anthropic always attaches its own
+  `cache_control: {"type": "ephemeral"}` breakpoints to the system block and the last user
+  message, so Anthropic requests carry cache breakpoints - and cache-write billing - even
+  with the all-off defaults, and `ttl`, `key` and `prewarm` have no Anthropic effect; Gemini
+  sends no cache fields at all. The handbook section and the settings docstring now say so,
+  and they also document the per-adapter channels for volatile plan/date state.
 - **Usage from the terminal Chat Completions chunk.** A server that sends a usage-only
   final chunk (OpenRouter and OpenAI `stream_options.include_usage`) now has those
   counters captured instead of losing them: the terminal chunk supplements the completion

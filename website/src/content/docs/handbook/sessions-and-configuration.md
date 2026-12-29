@@ -37,8 +37,15 @@ the stable system prompt in the first `developer` message and sends volatile
 runtime state (the active plan and current date) through request-scoped
 `instructions`. This preserves developer authority without adding a synthetic
 user turn; native replay receives the same instructions, and images remain
-attached to the actual user message. Other providers retain the system-prompt
-placement. Prompt caching is off by default and changes nothing until enabled:
+attached to the actual user message. Every other adapter keeps the volatile block
+outside its reusable prefix as well: the Chat Completions adapters (`openai`,
+`openrouter`, `deepseek`, `groq`, `mistral`, `xai`, `ollama`, `llama.cpp`,
+`strata`), Ollama Cloud and Gemini append it as their own trailing request turn,
+Anthropic appends it after its `cache_control` breakpoints, and an adapter without
+that channel gets a trailing `user` turn, so it can never silently lose the active
+plan. Only pre-GPT-6.2 Codex still uses a trailing `developer` turn. Prompt caching
+is off by default and changes nothing until enabled **for the adapters that read
+this profile** (Codex today):
 
 ```json
 {
@@ -73,6 +80,14 @@ placement. Prompt caching is off by default and changes nothing until enabled:
   generating output.
 - If the backend rejects the cache fields (HTTP 400/422), `one` retries once
   without them and disables caching for the session.
+
+- `promptCache` applies only where `one` can send it, because it is passed to an
+  adapter only when that adapter accepts it. Anthropic always attaches its own
+  `cache_control: {"type": "ephemeral"}` breakpoints to the system block and the last
+  user message, so Anthropic requests carry cache breakpoints - and cache-write
+  billing - even with the all-off defaults, and `ttl`, `key` and `prewarm` have no
+  Anthropic effect today. Gemini sends no cache fields at all, so the profile has no
+  effect there either.
 
 Cache telemetry splits writes by TTL: `providerCache` now reports `cacheWrite`,
 `cacheWrite30m`, and `cacheWrite12h` alongside the existing counters. No live

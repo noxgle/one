@@ -388,3 +388,33 @@ async def test_adapter_without_a_channel_still_receives_the_plan(tmp_path: Path)
     assert "# Active Plan" not in " ".join(
         str(m.get("content", "")) for m in request[:-1] if m.get("role") == "system"
     )
+
+
+@pytest.mark.asyncio
+async def test_conversation_hash_sees_what_the_prefix_hash_cannot(tmp_path: Path) -> None:
+    """The history fingerprint covers the turns `_stable_prefix_hash()` cannot see.
+
+    The prefix fingerprint is system prompt plus tool definitions only, so a durable
+    marker surviving a raw-branch reload - the defect the issue #112 review found -
+    changes what follows the cached prefix without showing up in `prefixHash`.
+    """
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+
+    before = agent._conversation_history_hash()
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    after_read = agent._conversation_history_hash()
+    assert after_read != before  # a real new turn must show up
+
+    # Reassigning the raw branch (model switch, native-compaction retry or fallback)
+    # must not change it: the persisted plan marker is durable state, not a provider turn.
+    raw = agent.session_manager.build_session_context(raw_messages=True)["messages"]
+    assert [m for m in raw if m.get("customType") == "plan"]
+    agent.messages = list(raw)
+    assert agent._conversation_history_hash() == after_read
+    assert agent.get_context_usage()["conversationHash"] == after_read
+
+    # Meanwhile the cached prefix is untouched through the whole sequence.
+    prefix = agent._stable_prefix_hash()
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+    assert agent._stable_prefix_hash() == prefix

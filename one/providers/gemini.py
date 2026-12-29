@@ -210,6 +210,8 @@ class GeminiAdapter(ProviderAdapter):
             contents.append({"role": "user", "parts": [{"text": volatile_text}]})
 
         generation_config: dict[str, Any] = {}
+        # Gemini sends no cache breakpoint fields: the `promptCache` profile has no
+        # effect on this adapter today (issue #112 review).
         if temperature is not None:
             generation_config["temperature"] = temperature
         if top_p is not None:

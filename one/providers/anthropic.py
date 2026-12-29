@@ -242,6 +242,11 @@ class AnthropicAdapter(ProviderAdapter):
             prefix_content_length = len(content_messages)
 
         # ── cache_control breakpoints (Anthropic prompt caching) ──
+        # Anthropic prompt caching is always on for requests built here: the breakpoints
+        # are attached regardless of the `promptCache` settings profile, which only the
+        # adapters that accept `prompt_cache` consume (Codex today).  Cache-write billing
+        # therefore applies to Anthropic even with the all-off defaults, and `ttl`, `key`
+        # and `prewarm` have no Anthropic effect yet (issue #112 review).
         payload_system: list[dict[str, Any]] | None = None
         if system is not None:
             payload_system = [{"text": system, "cache_control": {"type": "ephemeral"}}]

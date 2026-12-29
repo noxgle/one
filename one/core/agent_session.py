@@ -7494,6 +7494,24 @@ class AgentSession:
             parts.append(json.dumps(self._native_tool_definitions(), sort_keys=True, ensure_ascii=False))
         return hashlib.sha256("\n\n".join(parts).encode("utf-8")).hexdigest()
 
+    def _conversation_history_hash(self) -> str:
+        """Fingerprint the conversation part of the request, apart from the stable prefix.
+
+        `_stable_prefix_hash()` covers only the system prompt and the native tool
+        definitions, so a change inside the history - a durable marker that survived a
+        raw-branch reload, a duplicated or dropped turn - is invisible in the cache
+        diagnostics even though it changes what follows the cached prefix (issue #112
+        review).  The request-scoped runtime block and the progress handoff are excluded
+        on purpose: both are allowed to change between requests.
+        """
+        import hashlib
+
+        conversation = self._provider_request_view(
+            include_handoff=False, include_runtime_context=False,
+        )[1:]
+        parts = [f"{m.get('role', '')}\n{m.get('content', '')}" for m in conversation]
+        return hashlib.sha256("\n\n".join(parts).encode("utf-8")).hexdigest()
+
     async def _maybe_prewarm_cache(self) -> None:
         """Issue a one-time prompt-cache prewarm when enabled and supported.
 
@@ -10287,6 +10305,9 @@ class AgentSession:
             "countSource": "exact" if exact else "estimate",
             "measurementSource": measurement.source,
             "measurementMargin": measurement.margin,
+            # The prefix fingerprint cannot see the history, so the diagnostic view
+            # carries both: `prefixHash`-shaped prefix fingerprint plus this one.
+            "conversationHash": self._conversation_history_hash(),
             "contextWindow": trusted if known else None,
             "percent": effective_percent if effective_percent is not None and known else None,
             "effectiveContextWindow": resolved.input_budget,
