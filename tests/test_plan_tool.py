@@ -548,3 +548,56 @@ async def test_finish_without_plan_is_allowed(tmp_path: Path):
     await agent.prompt("Complete this.")
 
     assert agent.providers["openai"].calls == 1  # type: ignore[index,union-attr]
+
+
+# ---------------------------------------------------------------------------
+# Issue #112 review: a plan marker is durable state, never a provider turn
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_plan_markers_never_flatten_into_provider_turns(tmp_path: Path) -> None:
+    """Raw-branch reloads must not turn a plan marker into an empty `user` turn.
+
+    The raw branch is what the model-switch, native-compaction retry and v2 fallback
+    paths assign to `self.messages`, and what `_raw_provider_request()` flattens. The
+    live plan/date state travels as the request-scoped block, so the persisted marker
+    must never appear in the flattened history - not as a turn, not as empty content.
+    """
+    agent = _make_agent(tmp_path, ["unused"])
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "read file", "status": "in_progress"}]})
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    assert agent._plan is not None
+
+    def raw_messages() -> list[dict[str, Any]]:
+        return agent.session_manager.build_session_context(raw_messages=True)["messages"]
+
+    def empty_user_turns(request: list[dict[str, Any]]) -> int:
+        return sum(1 for m in request if m.get("role") == "user" and not str(m.get("content", "")).strip())
+
+    markers = [m for m in raw_messages() if m.get("customType") == "plan"]
+    assert len(markers) == 1 and isinstance(markers[0].get("content"), list)
+
+    # Ordinary view after a raw-branch reassignment (model switch / compaction fallback).
+    agent.messages = raw_messages()
+    view = agent._flatten_messages_for_provider()
+    assert empty_user_turns(view) == 0
+    assert not any(m.get("customType") == "plan" for m in view)
+    # The plan is still delivered to the model, as the request-scoped block.
+    assert "[>] read file" in str(view[-1].get("content", ""))
+
+    # Canonical request shape used by native compaction.
+    raw_request = agent._raw_provider_request(raw_messages())
+    assert empty_user_turns(raw_request) == 0
+    assert "[>] read file" in str(raw_request[-1].get("content", ""))
+
+    # After `finish` both the active and the cleared marker are persisted.
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+    assert agent._plan is None
+    markers = [m for m in raw_messages() if m.get("customType") == "plan"]
+    assert len(markers) == 2 and not markers[-1].get("content")
+
+    agent.messages = raw_messages()
+    assert empty_user_turns(agent._flatten_messages_for_provider()) == 0
+    assert empty_user_turns(agent._raw_provider_request(raw_messages())) == 0

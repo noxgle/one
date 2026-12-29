@@ -7429,6 +7429,14 @@ class AgentSession:
             # or provider-native metadata, neither may enter provider context.
             if role == "bashExecution":
                 continue
+            # A plan marker is durable session state, never a provider turn: the live
+            # plan/date block already travels per request outside the cached prefix. Any
+            # path that reloads the raw branch (model switch, native-compaction retry or
+            # fallback) would otherwise flatten the marker into an empty `user` turn in
+            # the middle of the history, which both wastes a turn and breaks the reusable
+            # prefix this change exists to protect (issue #112 review).
+            if m.get("customType") == "plan":
+                continue
             is_tool_result = role == "toolResult" or (role == "custom" and m.get("customType") == "compaction_file_context")
             if role in {"custom", "toolResult"}:
                 role = "user"

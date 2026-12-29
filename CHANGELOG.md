@@ -24,7 +24,10 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   adapter can never silently lose the active plan. Prewarm and compaction requests keep
   building only the stable prefix, the block is counted exactly once by the token estimate,
   gauge and context usage, and llama.cpp token counting sees the request the chat call
-  actually sends. Codex request behavior from #108 is untouched.
+  actually sends. A persisted plan marker no longer flattens into an empty `user` turn
+  when the raw message branch is reloaded (model switch, native-compaction retry or
+  fallback), so the reusable history stays intact. Codex request behavior from #108 is
+  untouched.
 - **Usage from the terminal Chat Completions chunk.** A server that sends a usage-only
   final chunk (OpenRouter and OpenAI `stream_options.include_usage`) now has those
   counters captured instead of losing them: the terminal chunk supplements the completion
