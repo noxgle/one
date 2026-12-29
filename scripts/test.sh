@@ -212,7 +212,7 @@ case "$suite" in
             tests/test_task_graph_scheduler.py tests/test_task_graph_store.py \
             tests/test_task_graph_integration.py tests/test_task_graph_baseline.py \
             tests/test_task_dispatcher.py tests/test_task_graph_metrics.py \
-            tests/test_task_graph_gate.py tests/test_task_graph_resolve.py \
+            tests/test_task_graph_files.py tests/test_task_graph_gate.py tests/test_task_graph_resolve.py \
             tests/test_task_graph_outcome.py tests/test_task_graph_review_fixes.py \
             tests/test_subagent_policy.py tests/test_parent_input.py "$@"
         ;;

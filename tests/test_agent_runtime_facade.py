@@ -38,6 +38,24 @@ def test_tool_call_progress_projection_keeps_only_tool_and_chars():
     }
 
 
+def test_task_file_conflict_projection_carries_bounded_conflict_facts() -> None:
+    """Issue #109: a file-conflict event crosses the facade as bounded facts."""
+    projected = _event_projection({
+        "type": "task_file_conflict", "graphId": "graph-1", "revision": 3,
+        "taskId": "audit", "attemptId": "at-audit", "conflictKind": "staleArtifactRead",
+        "ref": "repo/seg.py", "reason": "stale_artifact:repo/seg.py",
+        "contentChanged": True, "concurrent": True, "unlinkedWriter": True,
+        "readSha256": "a" * 64, "artifacts": [{"secret": "raw manifest row"}],
+    })
+    assert projected["conflictKind"] == "staleArtifactRead"
+    assert projected["ref"] == "repo/seg.py"
+    assert projected["reason"] == "stale_artifact:repo/seg.py"
+    assert projected["unlinkedWriter"] is True and projected["concurrent"] is True
+    # Manifest digests and rows stay in the durable diagnostics, never in UI text.
+    assert "readSha256" not in projected and "artifacts" not in projected
+    assert "raw manifest row" not in str(projected)
+
+
 class _Session:
     def __init__(self) -> None:
         self.listeners: list[Any] = []

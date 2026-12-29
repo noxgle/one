@@ -259,7 +259,7 @@ def test_completed_attempt_with_effects_but_no_artifact_is_named_as_artifact_fre
     assert diagnostics["completedAttemptsWithoutArtifactsCount"] == 1
     assert diagnostics["completedAttemptsWithoutArtifacts"] == [{
         "taskId": "audit", "attemptId": "a-audit",
-        "artifactCount": 0, "effectCount": 2,
+        "artifactCount": 0, "readArtifactCount": 0, "effectCount": 2,
         "effectTools": ["bash", "bash"], "noEffectingToolCall": False,
     }]
     assert "no artifact" in (diagnostics["completedAttemptsWithoutArtifactsHint"] or "")
