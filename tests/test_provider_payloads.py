@@ -1376,3 +1376,249 @@ async def test_anthropic_compaction_preserves_wire_prefix(monkeypatch):
     assert captured[0]["system"] == captured[1]["system"]
     assert captured[0]["messages"] == captured[1]["messages"][:-1]
     assert "cache_control" not in str(captured[1]["messages"][-1])
+
+
+# ---------------------------------------------------------------------------
+# Issue #112: volatile runtime context is placed after the cached prefix
+# ---------------------------------------------------------------------------
+
+_VOLATILE_BLOCK = (
+    "<system-reminder>\n"
+    "# Active Plan\n[>] inspect\n\n"
+    "# Current Date\nToday is 2026-12-29 (Tuesday), local time (CET, UTC+01:00).\n"
+    "</system-reminder>\n"
+    "This block is system-authored runtime state carried outside the cached prompt prefix; "
+    "it is not a user turn."
+)
+
+
+def _prefix_history() -> list[dict[str, Any]]:
+    """The reusable prefix: one system message plus an unchanged conversation tail."""
+    return [
+        {"role": "system", "content": "stable system prompt"},
+        {"role": "user", "content": "first ask"},
+        {"role": "assistant", "content": "first answer"},
+        {"role": "user", "content": "second ask"},
+    ]
+
+
+_TEST_TOOLS = [
+    {"name": "bash", "description": "Run a command.", "parameters": {"type": "object", "properties": {}}},
+]
+
+
+@pytest.mark.parametrize("provider_name", ["openai", "openrouter", "ollama", "llama.cpp", "strata"])
+def test_chat_completions_runtime_context_follows_the_history(provider_name: str) -> None:
+    """Wire shape: the volatile turn is the last message; everything before it is identical."""
+    adapter = build_provider_registry()[provider_name]
+    assert isinstance(adapter, OpenAICompatibleAdapter)
+    stable = adapter._build_payload("model", _prefix_history(), "off", tools=list(_TEST_TOOLS))
+    request = adapter._build_payload(
+        "model", _prefix_history(), "off", tools=list(_TEST_TOOLS), runtime_context=_VOLATILE_BLOCK
+    )
+    # Byte-identical cached prefix: system message, history and tool definitions.
+    assert request["messages"][:-1] == stable["messages"]
+    assert request.get("tools") == stable.get("tools")
+    # The volatile block is one trailing turn, never an append to the system message.
+    assert request["messages"][-1] == {"role": "user", "content": _VOLATILE_BLOCK}
+    assert sum(1 for message in request["messages"] if message.get("role") == "system") == 1
+    assert _VOLATILE_BLOCK not in json.dumps(request["messages"][:-1])
+
+
+@pytest.mark.parametrize("provider_name", ["openai", "openrouter", "ollama", "llama.cpp", "strata"])
+def test_chat_completions_without_runtime_context_is_unchanged(provider_name: str) -> None:
+    """Requests that carry no volatile state keep the pre-issue payload exactly."""
+    adapter = build_provider_registry()[provider_name]
+    assert isinstance(adapter, OpenAICompatibleAdapter)
+    payload = adapter._build_payload("model", _prefix_history(), "off")
+    assert payload["messages"] == _prefix_history()
+    assert "runtime_context" not in payload
+
+
+def test_ollama_cloud_runtime_context_follows_the_history() -> None:
+    adapter = OllamaCloudAdapter("http://ollama.invalid")
+    stable = adapter._build_payload("model", _prefix_history(), "off")
+    request = adapter._build_payload("model", _prefix_history(), "off", runtime_context=_VOLATILE_BLOCK)
+    assert request["messages"][:-1] == stable["messages"]
+    assert request["messages"][-1] == {"role": "user", "content": _VOLATILE_BLOCK}
+
+
+@pytest.mark.asyncio
+async def test_anthropic_runtime_context_sits_after_the_cache_breakpoint(monkeypatch) -> None:
+    """Wire shape: breakpoints close the reusable prefix; the volatile turn follows them."""
+    adapter = AnthropicAdapter()
+    _, with_context = _anthropic_fake_client(monkeypatch)
+    await adapter.chat(
+        "sk-1", "claude-3", _prefix_history(), "off", runtime_context=_VOLATILE_BLOCK
+    )
+    body = with_context["body"]
+    assert body["system"] == [
+        {"text": "stable system prompt", "cache_control": {"type": "ephemeral"}}
+    ]
+    messages = body["messages"]
+    # The volatile turn is last and deliberately unmarked: it is not cacheable content.
+    assert messages[-1] == {"role": "user", "content": [{"type": "text", "text": _VOLATILE_BLOCK}]}
+    assert "cache_control" not in json.dumps(messages[-1])
+    # The conversation breakpoint stays on the last reusable user message.
+    conversation_last_user = [m for m in messages[:-1] if m["role"] == "user"][-1]
+    assert conversation_last_user["content"][0]["cache_control"] == {"type": "ephemeral"}
+    breakpoint_count = 1 + sum(
+        1
+        for message in messages
+        if isinstance(message.get("content"), list)
+        for part in message["content"]
+        if part.get("cache_control")
+    )
+    assert breakpoint_count == 2
+
+    _, stable = _anthropic_fake_client(monkeypatch)
+    await adapter.chat("sk-1", "claude-3", _prefix_history(), "off")
+    assert stable["body"]["system"] == body["system"]
+    assert stable["body"]["messages"] == messages[:-1]
+
+
+@pytest.mark.asyncio
+async def test_gemini_runtime_context_is_the_last_content(monkeypatch) -> None:
+    """Wire shape: the volatile entry follows the whole history in `contents`."""
+    from one.providers import gemini as module
+
+    captured: list[dict[str, Any]] = []
+
+    class Captured(Exception):
+        pass
+
+    class Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def post(self, *args: Any, **kwargs: Any):
+            captured.append(kwargs["json"])
+            raise Captured
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", Client)
+    adapter = GeminiAdapter()
+    for kwargs in ({}, {"runtime_context": _VOLATILE_BLOCK}):
+        with pytest.raises(Captured):
+            await adapter.chat("key", "gemini-2.5-pro", _prefix_history(), "off", **kwargs)
+    stable, request = captured
+    assert request["contents"][:-1] == stable["contents"]
+    assert request["contents"][-1] == {"role": "user", "parts": [{"text": _VOLATILE_BLOCK}]}
+    assert _VOLATILE_BLOCK not in json.dumps(request["contents"][:-1])
+
+
+# ---------------------------------------------------------------------------
+# Issue #112: streamed Chat Completions usage arrives after `finish_reason`
+# ---------------------------------------------------------------------------
+
+
+def _sse_client(monkeypatch, module, chunks: list[str]) -> dict[str, Any]:
+    captured: dict[str, Any] = {}
+
+    class Response:
+        is_error = False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        async def aiter_lines(self):
+            for chunk in chunks:
+                yield chunk
+
+    class Client:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args: Any):
+            return False
+
+        def stream(self, method: str, url: str, **kwargs: Any) -> Response:
+            captured["payload"] = kwargs["json"]
+            return Response()
+
+    monkeypatch.setattr(module.httpx, "AsyncClient", Client)
+    return captured
+
+
+@pytest.mark.asyncio
+async def test_openrouter_stream_captures_counters_after_the_completion_chunk(monkeypatch) -> None:
+    """OpenRouter sends no `stream_options` request and reports usage in a terminal chunk."""
+    from one.providers import openai_compatible as module
+
+    adapter = build_provider_registry()["openrouter"]
+    assert adapter._stream_options() == {}
+    captured = _sse_client(
+        monkeypatch,
+        module,
+        [
+            'data: {"choices":[{"index":0,"delta":{"content":"he"}}]}',
+            'data: {"choices":[{"index":0,"delta":{"content":"llo"},"finish_reason":"stop"}]}',
+            'data: {"choices":[],"usage":{"prompt_tokens":3584,'
+            '"completion_tokens":12,"prompt_tokens_details":{"cached_tokens":3577}}}',
+            "data: [DONE]",
+        ],
+    )
+    deltas: list[str] = []
+    result = await adapter.chat(
+        "key", "openrouter/free", [{"role": "user", "content": "hi"}], "off", on_delta=deltas.append
+    )
+    assert "stream_options" not in captured["payload"]
+    assert result.text == "hello"
+    assert result.usage["prompt_tokens"] == 3584
+    assert result.usage["prompt_tokens_details"]["cached_tokens"] == 3577
+    # The terminal chunk supplements the completion instead of replacing it.
+    assert result.raw["choices"][0]["delta"]["content"] == "llo"
+
+
+@pytest.mark.asyncio
+async def test_openai_stream_keeps_the_completion_chunk_for_timings(monkeypatch) -> None:
+    """A usage-only chunk must not erase the `timings` block the llama.cpp fallback reads."""
+    from one.providers import llama_cpp as module
+
+    adapter = LlamaCppAdapter("http://llama.invalid")
+    captured = _sse_client(
+        monkeypatch,
+        module,
+        [
+            'data: {"choices":[{"index":0,"delta":{"content":"ok"},"finish_reason":"stop"}],'
+            '"timings":{"prompt_n":2601,"predicted_n":7}}',
+            'data: {"choices":[],"usage":{"prompt_tokens":2601,"completion_tokens":7,'
+            '"prompt_tokens_details":{"cached_tokens":2482}}}',
+        ],
+    )
+    result = await adapter.chat(
+        "", "model", [{"role": "user", "content": "hi"}], "off", on_delta=lambda _: None
+    )
+    assert captured["payload"]["stream_options"] == {"include_usage": True}
+    assert result.usage["prompt_tokens_details"]["cached_tokens"] == 2482
+    assert result.raw["timings"]["prompt_n"] == 2601
+
+
+@pytest.mark.asyncio
+async def test_stream_without_a_terminal_chunk_still_completes(monkeypatch) -> None:
+    """A server that ends the body after `finish_reason` never holds the request open."""
+    from one.providers import openai_compatible as module
+
+    adapter = OpenAICompatibleAdapter("compat", "https://compat.invalid/v1")
+    _sse_client(
+        monkeypatch,
+        module,
+        ['data: {"choices":[{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]}'],
+    )
+    result = await adapter.chat(
+        "key", "model", [{"role": "user", "content": "hi"}], "off", on_delta=lambda _: None
+    )
+    assert result.text == "done"
+    assert result.stop_reason == "stop"
+    assert result.usage == {}

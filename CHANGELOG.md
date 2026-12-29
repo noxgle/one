@@ -8,6 +8,47 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Stable prompt cache for every provider (#112, follow-up to #93/#108).** The Active
+  Plan and Current Date no longer rewrite the system prompt for non-Codex adapters, so
+  creating, updating or clearing a plan no longer invalidates the provider-side cached
+  prefix. OpenAI, Azure-style Chat Completions, OpenRouter, Strata, llama.cpp, Ollama and
+  Ollama Cloud append the marked `<system-reminder>` block as their own trailing request
+  turn, after the tools, system block and history; Anthropic appends it as a final block
+  after every `cache_control` breakpoint has been assigned; Gemini appends it as a
+  trailing user part instead of folding it into `systemInstruction`. Nothing volatile is
+  inserted before the reusable part of the request any more, so the section providers cache
+  (system prompt, tool definitions and history) stays byte-identical. `AgentSession` chooses the
+  channel per adapter: `adapter` when the adapter exposes the dedicated `runtime_context`
+  parameter, `developer_message` for pre-GPT-6.2 Codex (unchanged from #108), and a
+  trailing user turn for any adapter without such a channel, so a custom or third-party
+  adapter can never silently lose the active plan. Prewarm and compaction requests keep
+  building only the stable prefix, the block is counted exactly once by the token estimate,
+  gauge and context usage, and llama.cpp token counting sees the request the chat call
+  actually sends. A persisted plan marker no longer flattens into an empty `user` turn
+  when the raw message branch is reloaded (model switch, native-compaction retry or
+  fallback), so the reusable history stays intact. Codex request behavior from #108 is
+  untouched.
+- **History fingerprint for cache diagnostics (#112 review).** `get_context_usage()` now
+  reports `conversationHash` next to the existing prefix fingerprint: the fingerprint over
+  the complete normalized conversation the provider actually sees - role, content and the
+  private native tool-call correlation fields - serialized as canonical JSON, and excluding
+  the request-scoped runtime block and the progress handoff. `provider_request_start.prefixHash`
+  covers only the system prompt and the native tool definitions, so a change inside the
+  history was invisible in the logs. No event payload changed.
+- **Prompt-cache documentation corrected (#112 review).** `promptCache` is passed only to
+  adapters that accept it, which today means Codex. Anthropic always attaches its own
+  `cache_control: {"type": "ephemeral"}` breakpoints to the system block and the last user
+  message, so Anthropic requests carry cache breakpoints - and cache-write billing - even
+  with the all-off defaults, and `ttl`, `key` and `prewarm` have no Anthropic effect; Gemini
+  sends no cache fields at all. The handbook section and the settings docstring now say so,
+  and they also document the per-adapter channels for volatile plan/date state.
+- **Usage from the terminal Chat Completions chunk.** A server that sends a usage-only
+  final chunk (OpenRouter and OpenAI `stream_options.include_usage`) now has those
+  counters captured instead of losing them: the terminal chunk supplements the completion
+  rather than replacing it, and a short grace window ends the wait once the finish reason
+  is known instead of holding a stream that never closes. The `timings` fallback for
+  llama.cpp keeps its final completion chunk.
+
 - **Enriched `ls` and `find` (#107).** Read-only filesystem inspection no longer
   needs `bash ls` / `bash find`. `ls` gained `long` (entry type, size in bytes,
   permission mode and UTC `modifiedAt`), `sort: name|mtime|size`, `recursive`
@@ -1203,8 +1244,9 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   cache writes by TTL (`cacheWrite`, `cacheWrite30m`, `cacheWrite12h`) and
   reports `nonCachedInput`; pricing supports a separate 12h write rate. A
   400/422 from a backend without cache support triggers one bounded retry
-  without the cache fields. No live benchmark was performed; behavior is
-  unchanged when the flag is off.
+  without the cache fields. No live benchmark was performed. Disabling the flag
+  preserves the existing payload behavior for the adapters that consume this
+  profile; Anthropic attaches its own `cache_control` breakpoints regardless.
 - **Native llama.cpp tool calling** — `llama.cpp` now uses a dedicated
   `LlamaCppAdapter` (a thin subclass of the shared OpenAI-compatible adapter)
   that enables native `tools`/`tool_calls` by default instead of the legacy

@@ -85,6 +85,7 @@ class _RecordingProvider:
         max_tokens: int | None = None,
         images: list[dict[str, Any]] | None = None,
         storage_dir: str = "",
+        runtime_context: str | None = None,
     ) -> Any:
         from one.providers.base import ChatResult
 
@@ -193,8 +194,9 @@ async def test_steering_is_injected_fifo_between_tool_requests(tmp_path: Path, m
     await task
 
     def user_contents(request: list[dict[str, Any]]) -> list[str]:
-        # Only actual conversation turns are user-role messages; runtime
-        # context is carried in the system prompt/instructions, not as a turn.
+        # Only actual conversation turns are user-role messages: this adapter has the
+        # dedicated `runtime_context` channel, so volatile plan/date state never
+        # appears as a turn (issue #112).
         return [m["content"] for m in request if m["role"] == "user"]
 
     request_users = [user_contents(request) for request in provider.requests]

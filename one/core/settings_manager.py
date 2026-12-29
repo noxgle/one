@@ -1086,8 +1086,12 @@ class SettingsManager:
     def get_prompt_cache_settings(self, provider: str) -> dict[str, Any]:
         """Return the validated ``promptCache`` profile for *provider*.
 
-        Defaults are all-off so existing users see no payload change.  The
-        returned dict always contains the full key set with defaults applied.
+        Defaults are all-off so existing users see no payload change **for the adapters
+        that consume the profile**: `AgentSession` passes it only to an adapter whose
+        ``chat()`` accepts ``prompt_cache``, which today is the Codex Responses adapter.
+        Anthropic builds its own ``cache_control`` breakpoints unconditionally and Gemini
+        sends no cache fields at all, so this profile has no effect on either (issue #112
+        review).  The returned dict always contains the full key set with defaults applied.
         """
         profiles = self.merged().get("providerProfiles")
         profile = profiles.get(provider) if isinstance(profiles, dict) else None
