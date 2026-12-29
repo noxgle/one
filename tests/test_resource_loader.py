@@ -159,8 +159,8 @@ def test_prompt_includes_all_schemas_regression():
     assert r'Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}' in prompt
     assert "- write {path, content, progress_summary?}" in prompt
     assert "- grep {pattern, path?, progress_summary?}" in prompt
-    assert "- find {pattern?, path?, progress_summary?}" in prompt
-    assert "- ls {path?}" in prompt
+    assert "- find {pattern?, path?, type?, maxDepth?, exclude?, maxResults?, progress_summary?}" in prompt
+    assert "- ls {path?, long?, sort?, recursive?, maxResults?, maxDepth?}" in prompt
     assert "- finish {summary, goal_success, report?}" in prompt
     assert "- plan {plan: [{step, status}]}" in prompt
 

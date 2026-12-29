@@ -226,6 +226,8 @@ RULES: tuple[Rule, ...] = (
             "tests/test_capability_error_policy.py",
             "tests/test_manual_command_policy.py",
             "tests/test_agent_tool_calls.py",
+            "tests/test_ls_find_bounded.py",
+            "tests/test_parallel_tool_execution.py",
             "tests/test_agent_tool_parsing.py",
             "tests/test_tool_text_protocols.py",
             "tests/test_subagents.py",

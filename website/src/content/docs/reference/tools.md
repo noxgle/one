@@ -227,13 +227,13 @@ Prompt syntax: `{pattern, path?, progress_summary?}`
 
 ## find
 
-Find files by pattern
+Find files by glob pattern with bounded output. Args: pattern (glob relative to path: `*` and `?` stay inside one name, `**` crosses directories; a pattern containing '/' is matched against the root-relative path at any depth, like rglob; a leading '/' is rejected); path (traversal root, absolute or workspace-relative); type: file|dir|any (default any; 'any' also reports symlink entries, 'file'/'dir' match real files/directories only); maxDepth (default 8, hard max 32; 1 = direct children of path, 0 = no descendants); exclude (array of globs matched against the basename or the root-relative path; an excluded directory prunes its whole subtree); maxResults (default 200, hard max 1000). Returned paths stay absolute. Directory symlinks are reported and never followed. details carries resultCount, truncated, truncationReasons (max_results, max_depth, scan_budget, output_bytes), scanComplete and scanErrors, so a bounded answer is never mistaken for a complete scan. Prefer this over bash find: it is bounded, cheaper in context, parallel-safe, and available in read-only presets.
 
 Default list: yes.
 
 Execution policy: `parallel_safe`.
 
-Prompt syntax: `{pattern?, path?, progress_summary?}`
+Prompt syntax: `{pattern?, path?, type?, maxDepth?, exclude?, maxResults?, progress_summary?}  # glob relative to path (* and ? stay inside one name, ** crosses directories; a pattern with '/' matches the root-relative path at any depth); type file|dir|any (default any); maxDepth default 8, hard max 32; exclude globs prune whole directories; maxResults default 200, hard max 1000; read details.resultCount/truncated/truncationReasons before treating the search as complete; use this instead of bash find`
 
 ```json
 {
@@ -244,6 +244,34 @@ Prompt syntax: `{pattern?, path?, progress_summary?}`
     },
     "path": {
       "type": "string"
+    },
+    "type": {
+      "type": "string",
+      "enum": [
+        "file",
+        "dir",
+        "any"
+      ],
+      "description": "Default any: files, directories and symlink entries"
+    },
+    "maxDepth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 32,
+      "description": "Default 8; 1 lists direct children only, 0 visits no descendants"
+    },
+    "exclude": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Globs matched against the basename or the root-relative path relative to path; a matching directory is pruned with its subtree"
+    },
+    "maxResults": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "Default 200"
     }
   },
   "additionalProperties": false
@@ -252,13 +280,13 @@ Prompt syntax: `{pattern?, path?, progress_summary?}`
 
 ## ls
 
-List directory contents
+List directory contents with bounded output. Args: path; long (adds entry type, size in bytes, permission mode and UTC modifiedAt); sort: name (ascending, default) | mtime | size (descending, name as tie-breaker); recursive (bounded recursion, entries rendered as root-relative paths); maxResults (default 200, hard max 1000); maxDepth (recursive only, default 8, hard max 32). Metadata rows are also bounded by a 64 KiB output budget, so long=true can show fewer rows than maxResults. Hidden entries are included, directories keep the '/' suffix, and directory symlinks are reported as links and never descended into. details carries resultCount, truncated, truncationReasons (max_results, max_depth, scan_budget, output_bytes), scanComplete and scanErrors. Prefer this over bash ls / ls -la: it is bounded, cheaper in context, parallel-safe, and available in read-only presets.
 
 Default list: yes.
 
 Execution policy: `parallel_safe`.
 
-Prompt syntax: `{path?}`
+Prompt syntax: `{path?, long?, sort?, recursive?, maxResults?, maxDepth?}  # long adds type/size/mode/UTC modifiedAt; sort name|mtime|size; recursive renders root-relative paths; maxResults default 200, hard max 1000; maxDepth requires recursive=true; read details.resultCount/truncated/truncationReasons before treating the listing as complete; use this instead of bash ls`
 
 ```json
 {
@@ -266,6 +294,34 @@ Prompt syntax: `{path?}`
   "properties": {
     "path": {
       "type": "string"
+    },
+    "long": {
+      "type": "boolean",
+      "description": "Include type, size in bytes, permission mode and UTC modifiedAt"
+    },
+    "sort": {
+      "type": "string",
+      "enum": [
+        "name",
+        "mtime",
+        "size"
+      ],
+      "description": "name ascending (default); mtime and size descending with name tie-break"
+    },
+    "recursive": {
+      "type": "boolean"
+    },
+    "maxResults": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 1000,
+      "description": "Default 200"
+    },
+    "maxDepth": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 32,
+      "description": "Requires recursive=true; default 8"
     }
   },
   "additionalProperties": false

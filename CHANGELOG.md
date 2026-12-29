@@ -8,6 +8,35 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Enriched `ls` and `find` (#107).** Read-only filesystem inspection no longer
+  needs `bash ls` / `bash find`. `ls` gained `long` (entry type, size in bytes,
+  permission mode and UTC `modifiedAt`), `sort: name|mtime|size`, `recursive`
+  (root-relative paths) and bounded `maxResults` / `maxDepth`; `find` gained
+  `type: file|dir|any`, `maxDepth`, `exclude` (globs that prune whole subtrees)
+  and `maxResults`. `maxResults` defaults to 200 with a hard maximum of 1000,
+  `maxDepth` defaults to 8 with a hard maximum of 32, and every scan is also
+  bounded by a fixed 20 000-entry work budget and a 64 KiB output budget that
+  only cuts between complete entries. Results carry machine-readable
+  `resultCount`, `truncated`, `truncationReason`/`truncationReasons`
+  (`max_results`, `max_depth`, `scan_budget`, `output_bytes`), `scanComplete`
+  and a bounded `scanErrors` summary, so a partial listing is never mistaken for
+  a complete scan — and a limit is only reported when it actually omitted something,
+  so an empty directory at `maxDepth` or a budget that ran out with nothing left
+  unread does not claim an incomplete scan. Traversal is deterministic (sorted within
+  each directory, depth-first) and never follows directory symlinks. `find` globs are
+  component-scoped and relative to `path`: `*` and `?` stay inside one name, `**`
+  crosses directories, a pattern with `/` matches the root-relative path at any depth,
+  and a leading `/` is rejected. `ls` still lists names with `/` for directories and
+  `find` still returns absolute paths, but a symlinked directory is now reported as a
+  `link` entry without the `/` suffix, and raw filename bytes are shown as escapes so
+  a listing can never break the JSON/event boundary. Invalid parameters (negative
+  depth, zero/negative cap, unknown `sort`/`type`) fail validation instead of
+  disabling a limit, and an over-limit request is clamped to the hard maximum with
+  the clamp reported. Both tools stay
+  `parallel_safe` and inside the `readonly`/`explore` ceilings, and the shared
+  prompt guidance plus the generated tool reference now tell the model to use
+  them instead of the shell equivalents.
+
 - **Prompt cache prefix stability (#93).** Creating, updating, or clearing the
   `plan` no longer changes the stable Codex developer prefix. Codex Responses
   receives the active plan and current date through top-level `instructions`
