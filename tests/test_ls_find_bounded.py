@@ -635,7 +635,13 @@ def test_invalid_parameters_surface_as_an_actionable_tool_error(tmp_path: Path) 
 def test_undecodable_posix_filename_stays_text_safe(tmp_path: Path) -> None:
     """Raw filename bytes are escaped in the result; they never raise or leak surrogates."""
     undecodable = os.fsdecode(b"bad\xff.txt")
-    (tmp_path / undecodable).write_text("x", encoding="utf-8")
+    try:
+        (tmp_path / undecodable).write_text("x", encoding="utf-8")
+    except OSError as exc:
+        # APFS (the macOS runners) rejects a name holding undecodable bytes outright.
+        # The escaping contract itself is platform-independent and covered by
+        # test_safe_text_escapes_surrogates_without_a_filesystem.
+        pytest.skip(f"filesystem rejects undecodable filename bytes: {exc}")
     (tmp_path / "ok.txt").write_text("x", encoding="utf-8")
 
     listed = ls_tool(str(tmp_path))
@@ -650,6 +656,43 @@ def test_undecodable_posix_filename_stays_text_safe(tmp_path: Path) -> None:
     assert "\udcff" not in _text(found)
     assert _details(found)["truncated"] is False
     assert json.dumps(found["details"])
+
+
+def test_safe_text_escapes_surrogates_without_a_filesystem() -> None:
+    """The escaping contract holds for synthetic surrogates on every platform."""
+    escaped = fs_scan.safe_text("bad\udcff\udcff.txt")
+    assert escaped == "bad\\udcff\\udcff.txt"
+    assert "\udcff" not in escaped
+    assert json.dumps([{"type": "text", "text": escaped}])  # JSON/event boundary accepts it
+    assert fs_scan.safe_text("plain.txt") == "plain.txt"
+    assert fs_scan.safe_text("") == ""
+
+
+def test_output_budget_is_charged_on_escaped_bytes(tmp_path: Path) -> None:
+    """Escaped bytes are what the budget measures, so the result stays inside it.
+
+    A `\\udcff` name costs one filesystem byte but six bytes of rendered text, so a
+    budget measured on raw bytes could advertise 64 KiB and emit far more than that.
+    """
+    for index in range(600):
+        (tmp_path / f"entry{index:03d}").mkdir()
+
+    surrogates = "\udcff" * 300  # 300 raw bytes, 1800 bytes once escaped
+    state = fs_scan.ScanState()
+    lines = fs_scan.collect_listing(
+        tmp_path,
+        limits=fs_scan.ScanLimits(max_results=MAX_RESULTS_LIMIT, max_depth=1),
+        state=state,
+        matches=lambda _entry, kind: kind == "dir",
+        render=lambda _entry, _kind: surrogates,
+    )
+
+    rendered = "\n".join(lines)
+    assert 0 < len(lines) < 600, "the byte budget must stop the listing between entries"
+    assert fs_scan.REASON_OUTPUT_BYTES in state.reasons
+    assert len(rendered.encode("utf-8")) <= OUTPUT_BYTE_BUDGET
+    assert "\udcff" not in rendered  # what is emitted is already escaped
+    assert rendered.encode("utf-8")
 
 
 def test_find_pattern_with_a_slash_stays_a_path_pattern(tmp_path: Path) -> None:

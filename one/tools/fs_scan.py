@@ -425,10 +425,12 @@ def collect_listing(
         if len(lines) >= limits.max_results:
             state.reasons.add(REASON_MAX_RESULTS)
             break
-        line = render(entry, kind)
-        # `os.fsencode` accepts the surrogate-escaped bytes of undecodable POSIX
-        # filenames; `str.encode("utf-8")` would raise on them.
-        cost = len(os.fsencode(line)) + (1 if lines else 0)
+        line = safe_text(render(entry, kind))
+        # The budget is charged on the text that is actually emitted: a lone
+        # surrogate costs one filesystem byte but becomes a six-byte `\udcff`
+        # escape in the result, and counting only `os.fsencode` bytes could let the
+        # rendered listing overshoot the advertised budget.
+        cost = len(line.encode("utf-8")) + (1 if lines else 0)
         if used_bytes + cost > OUTPUT_BYTE_BUDGET:
             # Stop between complete entries: never emit a partial path or record.
             state.reasons.add(REASON_OUTPUT_BYTES)

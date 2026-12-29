@@ -29,7 +29,9 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   and a leading `/` is rejected. `ls` still lists names with `/` for directories and
   `find` still returns absolute paths, but a symlinked directory is now reported as a
   `link` entry without the `/` suffix, and raw filename bytes are shown as escapes so
-  a listing can never break the JSON/event boundary. Invalid parameters (negative
+  a listing can never break the JSON/event boundary; the output budget is charged on
+  that escaped text, so the emitted listing stays inside the advertised limit. Invalid
+  parameters (negative
   depth, zero/negative cap, unknown `sort`/`type`) fail validation instead of
   disabling a limit, and an over-limit request is clamped to the hard maximum with
   the clamp reported. Both tools stay
