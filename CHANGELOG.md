@@ -30,10 +30,11 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   untouched.
 - **History fingerprint for cache diagnostics (#112 review).** `get_context_usage()` now
   reports `conversationHash` next to the existing prefix fingerprint: the fingerprint over
-  the conversation turns the provider actually sees, excluding the request-scoped runtime
-  block and the progress handoff. `provider_request_start.prefixHash` covers only the
-  system prompt and the native tool definitions, so a change inside the history was
-  invisible in the logs. No event payload changed.
+  the complete normalized conversation the provider actually sees - role, content and the
+  private native tool-call correlation fields - serialized as canonical JSON, and excluding
+  the request-scoped runtime block and the progress handoff. `provider_request_start.prefixHash`
+  covers only the system prompt and the native tool definitions, so a change inside the
+  history was invisible in the logs. No event payload changed.
 - **Prompt-cache documentation corrected (#112 review).** `promptCache` is passed only to
   adapters that accept it, which today means Codex. Anthropic always attaches its own
   `cache_control: {"type": "ephemeral"}` breakpoints to the system block and the last user
@@ -1243,8 +1244,9 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   cache writes by TTL (`cacheWrite`, `cacheWrite30m`, `cacheWrite12h`) and
   reports `nonCachedInput`; pricing supports a separate 12h write rate. A
   400/422 from a backend without cache support triggers one bounded retry
-  without the cache fields. No live benchmark was performed; behavior is
-  unchanged when the flag is off.
+  without the cache fields. No live benchmark was performed. Disabling the flag
+  preserves the existing payload behavior for the adapters that consume this
+  profile; Anthropic attaches its own `cache_control` breakpoints regardless.
 - **Native llama.cpp tool calling** — `llama.cpp` now uses a dedicated
   `LlamaCppAdapter` (a thin subclass of the shared OpenAI-compatible adapter)
   that enables native `tools`/`tool_calls` by default instead of the legacy

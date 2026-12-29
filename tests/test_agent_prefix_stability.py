@@ -418,3 +418,81 @@ async def test_conversation_hash_sees_what_the_prefix_hash_cannot(tmp_path: Path
     prefix = agent._stable_prefix_hash()
     await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
     assert agent._stable_prefix_hash() == prefix
+
+
+def test_conversation_hash_covers_native_tool_calls_and_turn_boundaries(tmp_path: Path) -> None:
+    """The history fingerprint covers every field the adapters consume (review point 1).
+
+    `_flatten_conversation()` retains the private `_nativeToolCalls` / `_nativeToolCallId`
+    correlation fields for native-capable adapters, so a changed tool-call name, ID or
+    argument changes the wire payload and must change the fingerprint. Canonical JSON is
+    the encoding, so key order cannot change the hash, turn boundaries cannot be ignored,
+    and content containing the delimiter used by the earlier encoding cannot masquerade as
+    a different conversation.
+    """
+    def history(
+        *,
+        name: str = "bash",
+        call_id: str = "call-1",
+        arguments: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        return [
+            {"role": "user", "content": "first"},
+            {
+                "role": "assistant",
+                "content": "working",
+                "_nativeToolCallId": call_id,
+                "_nativeToolCalls": [
+                    {"id": call_id, "name": name, "arguments": arguments or {"command": "echo one"}}
+                ],
+            },
+            {"role": "toolResult", "toolCallId": call_id, "content": "one"},
+        ]
+
+    def conversation_hash(messages: list[dict[str, Any]]) -> str:
+        agent = _agent(tmp_path, tools=["plan", "read", "bash"])
+        agent.messages = list(messages)
+        return agent._conversation_history_hash()
+
+    agent = _agent(tmp_path, tools=["plan", "read", "bash"])
+    provider = agent.providers.get("chatgpt")
+    assert provider is not None and getattr(provider, "supports_native_tools", False), (
+        "only a native-capable adapter consumes the private correlation fields"
+    )
+    agent.messages = history()
+    conversation = agent._provider_request_view(include_handoff=False, include_runtime_context=False)[1:]
+    assert any("_nativeToolCalls" in message for message in conversation), (
+        "the native correlation fields must be part of the conversation that is fingerprinted"
+    )
+
+    baseline = agent._conversation_history_hash()
+    assert baseline == conversation_hash(history()), (
+        "the same normalized conversation must hash the same way on every read"
+    )
+    assert conversation_hash(
+        history(arguments={"command": "echo one", "timeout": 30})
+    ) == conversation_hash(history(arguments={"timeout": 30, "command": "echo one"})), (
+        "canonical serialization must not depend on argument key order"
+    )
+
+    # A changed tool-call name, ID or argument changes the payload, so it must change the
+    # fingerprint even though the role and content text stay identical.
+    assert conversation_hash(history(name="read")) != baseline
+    assert conversation_hash(history(call_id="call-2")) != baseline
+    assert conversation_hash(history(arguments={"command": "echo two"})) != baseline
+
+    # Turn boundaries are part of the fingerprint: three turns are not one turn carrying
+    # the same characters, and content containing the old delimiter cannot collide.
+    split = [
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b"},
+        {"role": "user", "content": "c"},
+    ]
+    ambiguous = [
+        {"role": "user", "content": "a"},
+        {"role": "user", "content": "b\n\nuser\nc"},
+    ]
+    merged = [{"role": "user", "content": "a\nb\nc"}]
+    assert conversation_hash(split) != conversation_hash(ambiguous)
+    assert conversation_hash(split) == conversation_hash(list(split))
+    assert conversation_hash(split) != conversation_hash(merged)

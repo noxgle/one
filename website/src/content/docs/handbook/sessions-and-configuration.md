@@ -91,7 +91,9 @@ this profile** (Codex today):
 
 Cache telemetry splits writes by TTL: `providerCache` now reports `cacheWrite`,
 `cacheWrite30m`, and `cacheWrite12h` alongside the existing counters. No live
-benchmark was performed; behavior is unchanged when the flag is off.
+benchmark was performed. Disabling `promptCache` preserves the existing payload
+behavior for the adapters that consume this profile; Anthropic's independent
+`cache_control` breakpoints remain enabled regardless.
 
 ### Task checkpoints (opt-in)
 
