@@ -193,7 +193,10 @@ plus a bounded sample of `effectTools`, and `noEffectingToolCall` says whether a
 effecting call happened at all. The stricter class - no artifact and no effecting
 tool call - stays `completedAttemptsWithoutCapturedEffects` / `...Count` / `...Hint`.
 In the status digest a completed attempt states both numbers even when they are
-zero (`artifactCount: 0`, `effectCount: 0`) and adds `noCapturedArtifacts: true`
+zero (`artifactCount: 0`, `effectCount: 0`), states `readArtifactCount` separately
+for recorded read views (#109: a read is evidence of what a node saw, never a
+produced file or a side effect, so it never raises `artifactCount` or marks
+`sideEffects`), and adds `noCapturedArtifacts: true`
 when nothing was captured (`noCapturedEffects: true` additionally when nothing was
 observable at all). In a live test a review node ran two `bash` calls, wrote no
 file, and closed as success claiming a file it never wrote; the counts and the
@@ -213,6 +216,40 @@ are equally unverified: a task description that asks for a measurement has to na
 the method and its limits (for example that a process peak RSS is not a per-call
 measurement), because the runtime verifies files and effecting tool calls, not the
 child's arithmetic.
+
+**File ownership across concurrent nodes (#109).** Declared dependencies order
+nodes, never files. Two nodes whose windows overlap can write the same path, and a
+node with no dependency on the writer can read - and report about - a version a
+sibling is still replacing; in a live 8-node graph that produced an audit full of
+"critical bugs" in a file that no longer existed, which the fan-in node then
+repeated. The runtime now records what each attempt actually saw: every file the
+`read` tool opened is hashed *at read time* and stored as an artifact with
+`kind: "read"`, next to the writes it captured as `kind: "file"`.
+`one/core/task_graph_files.py` turns those manifests plus attempt windows into a
+bounded ledger:
+
+- `staleArtifactRead` - an attempt read path `P` (sha256, time `T`) and another
+  attempt wrote `P` after `T`. `contentChanged` compares the two digests,
+  `concurrent` says the attempt windows overlapped, `unlinkedWriter` says the writer
+  was outside the reader's declared dependency closure, and the reason is
+  `stale_artifact:<path>`.
+- `concurrentFileWrite` - two attempts with overlapping windows both wrote `P`
+  (reason `file_conflict:<path>`).
+- `supersededArtifactWrite` - an attempt's recorded artifact was rewritten by a
+  later attempt, so its manifest hash is no longer the current file.
+
+Diagnostics report them as `fileConflicts` (bounded), `fileConflictCount`,
+`fileConflictKindCounts`, `staleArtifactReadCount`, `tasksAwaitingStaleArtifactWarning`
+and `fileConflictHint`. A `task_file_conflict` event is emitted as soon as an
+attempt's own manifest proves one, and a not-yet-dispatched node gets the warnings
+for its upstream closure in its prompt, with each upstream artifact pinned as
+`pinned artifact: <path> kind=… size=… sha256=… mtime=…` instead of a bare path.
+All of it is observational: nothing here serializes nodes, blocks a dispatch, or
+changes a task status, retry disposition, `attemptsUsed` or an outcome - the DAG
+still runs the graph you declared, and a stale review becomes visible instead of
+propagating silently. Write-time conflicts between nodes that were *meant* to own
+the same file still need a declared per-node file scope; the ledger makes the
+damage detectable, not impossible.
 
 **Rate limits and `Retry-After` (T106).** A rate-limit signal in a transient
 provider failure (HTTP 429 / "rate limit" / "too many requests") records a
@@ -384,11 +421,12 @@ list is kept for existing consumers (failed class only).
 The model-visible text of `task_graph_status` is a bounded JSON document that
 keeps page metadata, a compact row per task (attempts collapse to a count plus
 a `lastAttempt` digest), the key counters, and up to eight rows from each
-`blockedByFailureTasks` / `blockedByConditionTasks` diagnostics list. Those rows
+`blockedByFailureTasks` / `blockedByConditionTasks` diagnostics list, plus up to
+eight `fileConflicts` rows with their hashes shortened to a prefix. Those rows
 include the concrete predecessor and `rootCauseTaskId`, so the Main Agent does
 not need to reconstruct a blocked chain from the dependency page. If the size
 cap is reached, detail is shed in a fixed order (states → dependencies → blocked
-task diagnostics → metrics → capacity → task-row payload/tail); when the two
+task and file-conflict rows → metrics → capacity → task-row payload/tail); when the two
 blocked-task lists are shed, `blockedTaskDetailsOmittedForSize: true` is set
 while the counters are retained when possible. `truncated`/`hasMore` always
 mean "more pages"; when the text itself had to be shortened the separate
@@ -422,8 +460,10 @@ budget was exhausted. A task with `external_state="unknown"` is refused with
 task and rejected for a different task (persisted `resume_requests` ledger).
 
 Events `task_ready`, `task_started`, `task_progress`, `task_completed`,
-`task_failed`, `task_blocked` and `task_interrupted` are additive and carry
-`graphId`, `revision`, `taskId`, `attemptId` and bounded summaries. `agent_start`
+`task_failed`, `task_blocked`, `task_interrupted` and `task_file_conflict` are
+additive and carry `graphId`, `revision`, `taskId`, `attemptId` and bounded
+summaries (`task_file_conflict` adds `conflictKind`, `ref`, `reason`,
+`contentChanged`, `concurrent` and `unlinkedWriter`). `agent_start`
 and `agent_end` now also include `runId` so FONE can map `job_id` to
 `one_run_id` explicitly rather than inferring it from `session_id`.
 
