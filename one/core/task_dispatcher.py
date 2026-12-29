@@ -362,9 +362,24 @@ def fanin_context(graph: Any, task_id: str, *, limit: int = 16) -> str:
             for artifact in attempt.artifacts[:8]:
                 digest = artifact.sha256[:16] if artifact.sha256 else "unknown"
                 lines.append(
-                    f"  artifact: {artifact.ref} size={artifact.size_bytes} sha256={digest} "
+                    f"  pinned artifact: {artifact.ref} kind={artifact.kind} size={artifact.size_bytes} "
+                    f"sha256={digest} mtime={artifact.mtime} "
                     f"from attempt={artifact.attempt_id or attempt.attempt_id}"
                 )
+    # Issue #109: a predecessor's findings could describe a file a concurrent
+    # non-dependency node rewrote while that predecessor was running.  The
+    # runtime already knows this from the manifest; say it before the child can
+    # copy the stale claim into an aggregate report.
+    try:
+        from one.core.task_graph_files import conflict_warning_lines
+
+        conflicts = conflict_warning_lines(graph, task_id)
+    except Exception:  # noqa: BLE001 - context must never fail a dispatch
+        conflicts = []
+    if conflicts:
+        lines.append("")
+        lines.append("# File conflicts on your upstream closure (runtime-derived, issue #109)")
+        lines.extend(f"  WARNING: {line}" for line in conflicts)
     if len(lines) <= 3:
         return ""
     return "\n".join(lines)
