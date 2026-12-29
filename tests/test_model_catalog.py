@@ -418,7 +418,7 @@ async def test_context_clipping_is_reported_with_actual_payload_limit(tmp_path):
 
     agent = _catalog_agent(tmp_path, ModelInfo("chatgpt", "gpt-6.1-sol", context_window=200_000))
     agent.model_registry._auth.set_runtime_api_key("chatgpt", "fake")
-    agent._current_request_tokens = lambda request: 199_000
+    agent._current_request_tokens = lambda request, *, runtime_context=None: 199_000
     payloads = []
 
     class Adapter(CodexResponsesAdapter):
@@ -446,7 +446,7 @@ async def test_server_cap_is_reported_in_stats_and_truncation(tmp_path):
     agent = _catalog_agent(tmp_path, ModelInfo("chatgpt", "demo", context_window=100_000,
                                               server_output_limit=4000))
     agent.model_registry._auth.set_runtime_api_key("chatgpt", "fake")
-    agent._current_request_tokens = lambda request: 1000
+    agent._current_request_tokens = lambda request, *, runtime_context=None: 1000
 
     class Adapter:
         async def chat(self, api_key, model, messages, thinking_level, headers=None, max_tokens=None):
