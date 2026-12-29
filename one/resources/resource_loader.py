@@ -222,8 +222,8 @@ TOOL_ARG_SCHEMAS: dict[str, str] = {
             r' Example JSON: {"path":"a.txt","edits":[{"oldString":"a\n","newString":"b\n"}]}',
     "write": "{path, content, progress_summary?}  # content must be an explicit string; overwrites the file and content:'' deliberately empties it. Never pass writeContentOmitted or '[omitted from model context]' as arguments. Prefer write for complete files; use edit/apply_patch for localized changes when available. In bash, <<'ONE_EOF' with a unique delimiter preserves literal text; verify the file.",
     "grep": "{pattern, path?, progress_summary?}",
-    "find": "{pattern?, path?, progress_summary?}",
-    "ls": "{path?}",
+    "find": "{pattern?, path?, type?, maxDepth?, exclude?, maxResults?, progress_summary?}  # glob relative to path (* and ? stay inside one name, ** crosses directories; a pattern with '/' matches the root-relative path at any depth); type file|dir|any (default any); maxDepth default 8, hard max 32; exclude globs prune whole directories; maxResults default 200, hard max 1000; read details.resultCount/truncated/truncationReasons before treating the search as complete; use this instead of bash find",
+    "ls": "{path?, long?, sort?, recursive?, maxResults?, maxDepth?}  # long adds type/size/mode/UTC modifiedAt; sort name|mtime|size; recursive renders root-relative paths; maxResults default 200, hard max 1000; maxDepth requires recursive=true; read details.resultCount/truncated/truncationReasons before treating the listing as complete; use this instead of bash ls",
     "evidence_read": "{evidenceId, offset?, maxChars?}  # retrieve a bounded chunk of prior durable tool evidence; use nextOffset to continue",
     "finish": "{summary, goal_success, report?}  # terminal task result; report is optional JSON with matching counters; do not ask if ask_user is available",
     "plan": "{plan: [{step, status}]}  # status is pending|in_progress|completed|blocked; send the complete plan on every update",
@@ -321,6 +321,7 @@ RESOURCE CONTROL
 - Default timeout __DEFAULT_TOOL_TIMEOUT__s if not specified.
 - Avoid recursive filesystem scans unless required.
 - Avoid unbounded output.
+- Prefer the native `ls`/`find` tools over `bash ls`/`bash find`: pass `maxResults`, `maxDepth`, `exclude`, `type` or `long`, and read `resultCount`/`truncated`/`truncationReasons` in the result details before treating a listing as complete.
 __MANAGED_PROCESS_POLICY__
 
 CONSTRAINTS

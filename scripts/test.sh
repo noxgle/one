@@ -128,6 +128,7 @@ case "$suite" in
             tests/test_read_image_tool.py tests/test_unlimited_steps.py \
             tests/test_capability_error_policy.py tests/test_manual_command_policy.py \
             tests/test_tool_text_protocols.py tests/test_agent_tool_calls.py \
+            tests/test_ls_find_bounded.py \
             tests/test_agent_tool_parsing.py tests/test_subagents.py tests/test_spawn_subagent_errors.py \
             tests/test_web_connect.py tests/test_web_connect_runtime.py \
             tests/test_parallel_tool_execution.py \

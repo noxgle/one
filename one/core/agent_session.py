@@ -3249,9 +3249,19 @@ class AgentSession:
         elif tool_name == "grep":
             result = await asyncio.to_thread(fn, cwd, args.get("pattern", ""), args.get("path", "."))
         elif tool_name == "find":
-            result = await asyncio.to_thread(fn, cwd, args.get("pattern", "*"), args.get("path", "."))
+            # Explicit kwargs keep the tool signature independent of the provider
+            # argument names and never pass `progress_summary` into the tool.
+            result = await asyncio.to_thread(
+                fn, cwd, args.get("pattern", "*"), args.get("path", "."),
+                entry_type=args.get("type"), max_depth=args.get("maxDepth"),
+                exclude=args.get("exclude"), max_results=args.get("maxResults"),
+            )
         elif tool_name == "ls":
-            result = await asyncio.to_thread(fn, cwd, args.get("path", "."))
+            result = await asyncio.to_thread(
+                fn, cwd, args.get("path", "."),
+                long=args.get("long"), sort=args.get("sort"), recursive=args.get("recursive"),
+                max_results=args.get("maxResults"), max_depth=args.get("maxDepth"),
+            )
         elif tool_name == "bash":
             if self._background_launch_requested(args):
                 # Only a tracked background launch needs the session registry and

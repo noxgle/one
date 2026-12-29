@@ -948,3 +948,121 @@ async def test_agent_without_the_setting_falls_back_to_sequential(tmp_path: Path
         {"tool": "read", "args": {"path": "a.txt"}, "toolCallId": "call-a"},
         {"tool": "read", "args": {"path": "b.txt"}, "toolCallId": "call-b"},
     ]) is False
+
+
+# --- Enriched read-only tools keep their concurrency (#107) ------------------
+
+
+class _ReadOnlyProbe:
+    """Shared barrier body for the `ls` and `find` built-ins.
+
+    The replacement accepts the same call shape the dispatcher uses (positional
+    root/pattern plus the bounded-scan keyword arguments) so a regression in the
+    dispatch mapping cannot silently drop the new options.
+    """
+
+    def __init__(self, parties: int, timeout: float) -> None:
+        self.barrier = threading.Barrier(parties, timeout=timeout)
+        self.log: list[str] = []
+        self.active = 0
+        self.max_active = 0
+        self.kwargs: list[dict[str, Any]] = []
+        self._lock = threading.Lock()
+
+    def run(self, cwd: str, first: str = "*", second: str = ".", **options: Any) -> dict[str, Any]:
+        name = "ls" if first in {".", ""} else "find"
+        with self._lock:
+            self.kwargs.append(dict(options))
+            self.log.append(f"start-{name}")
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        overlapped = True
+        try:
+            self.barrier.wait()
+        except threading.BrokenBarrierError:
+            overlapped = False
+        with self._lock:
+            self.active -= 1
+            self.log.append(f"end-{name}" if overlapped else f"broken-{name}")
+        return {"content": [{"type": "text", "text": f"{name} probe"}], "details": {"resultCount": 0, "truncated": False}}
+
+    @property
+    def overlapped(self) -> bool:
+        return not any(entry.startswith("broken-") for entry in self.log)
+
+
+def _use_read_only_probe(monkeypatch: pytest.MonkeyPatch, probe: _ReadOnlyProbe) -> None:
+    monkeypatch.setattr(all_tools["ls"], "fn", probe.run)
+    monkeypatch.setattr(all_tools["find"], "fn", probe.run)
+
+
+@pytest.mark.asyncio
+async def test_ls_find_read_grep_batch_still_overlaps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The enriched read-only tools keep their batch concurrent (Issue #107)."""
+    probe = _ReadOnlyProbe(parties=2, timeout=5.0)
+    _use_read_only_probe(monkeypatch, probe)
+    (tmp_path / "a.txt").write_text("needle\n", encoding="utf-8")
+    agent, _provider = _codex_agent(
+        tmp_path,
+        [
+            ChatResult(text="", raw={}, usage={}, native_tool_calls=[
+                {"id": "call-ls", "name": "ls", "arguments": {"path": ".", "long": True}},
+                {"id": "call-find", "name": "find", "arguments": {"pattern": "*.txt", "type": "file"}},
+                {"id": "call-read", "name": "read", "arguments": {"path": "a.txt"}},
+                {"id": "call-grep", "name": "grep", "arguments": {"pattern": "needle"}},
+            ]),
+            ChatResult(text="done", raw={}, usage={}),
+            ChatResult(text="nothing more", raw={}, usage={}),
+        ],
+        tools=["ls", "find", "read", "grep", "bash"],
+    )
+
+    await agent.prompt("inspect the directory")
+
+    assert probe.overlapped, probe.log
+    assert probe.max_active == 2
+    results = {result["tool"]: result for result in _tool_results(agent)}
+    assert set(results) == {"ls", "find", "read", "grep"}
+    assert all(result["ok"] is True for result in results.values())
+    assert "needle" in results["read"]["result"]
+    # The new options really reach the tool body through the dispatcher, and the
+    # orchestration metadata never leaks into a tool signature.
+    assert any(options.get("long") is True for options in probe.kwargs)
+    assert any(options.get("entry_type") == "file" for options in probe.kwargs)
+    assert all("progress_summary" not in options for options in probe.kwargs)
+
+
+@pytest.mark.asyncio
+async def test_adding_bash_to_an_ls_find_batch_forces_serial_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = _ReadOnlyProbe(parties=2, timeout=1.0)
+    _use_read_only_probe(monkeypatch, probe)
+    agent, _provider = _codex_agent(
+        tmp_path,
+        [
+            ChatResult(text="", raw={}, usage={}, native_tool_calls=[
+                {"id": "call-ls", "name": "ls", "arguments": {"path": "."}},
+                {"id": "call-bash", "name": "bash", "arguments": {"command": "printf ok"}},
+                {"id": "call-find", "name": "find", "arguments": {"pattern": "*"}},
+            ]),
+            ChatResult(text="done", raw={}, usage={}),
+            ChatResult(text="nothing more", raw={}, usage={}),
+        ],
+        tools=["ls", "find", "bash"],
+    )
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+
+    await agent.prompt("inspect then run")
+
+    # One serial call in the batch serializes all of it: the barrier cannot be crossed.
+    assert not probe.overlapped, probe.log
+    assert [(event["type"], event["toolCallId"]) for event in events
+            if event["type"] in {"tool_call_start", "tool_call_end"}] == [
+        ("tool_call_start", "call-ls"), ("tool_call_end", "call-ls"),
+        ("tool_call_start", "call-bash"), ("tool_call_end", "call-bash"),
+        ("tool_call_start", "call-find"), ("tool_call_end", "call-find"),
+    ]
