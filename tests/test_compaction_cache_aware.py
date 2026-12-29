@@ -51,7 +51,9 @@ async def test_cache_prefix_and_no_tool_dispatch(tmp_path):
     assert agent.messages[0]["customType"] == "compaction_summary"
     assert agent.session_manager.build_session_context()["messages"][0]["customType"] == "compaction_summary"
     projected = agent._flatten_messages_for_provider()
-    assert projected[-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
+    # System/runtime context is kept outside the projected conversation; the
+    # first conversation item remains the extractive summary.
+    assert projected[1:][-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
 
 
 @pytest.mark.asyncio
@@ -208,7 +210,7 @@ async def test_normal_wire_projection_and_legacy_bytes(tmp_path, monkeypatch, pr
     agent.messages = [{"role": "custom", "customType": "compaction_summary", "content": "SUMMARY_MARKER"},
                       {"role": "user", "content": "HISTORY_MARKER"}]
     before = copy.deepcopy(agent.messages)
-    legacy = [{"role": "system", "content": agent._provider_system_prompt()},
+    legacy = [{"role": "system", "content": agent._provider_request_system_prompt()},
               *agent._flatten_conversation(agent.messages)]
     for messages in (legacy, agent._flatten_messages_for_provider()):
         with pytest.raises(Captured):
@@ -223,4 +225,5 @@ async def test_normal_wire_projection_and_legacy_bytes(tmp_path, monkeypatch, pr
     assert agent.messages == before
     if provider_name == "codex":
         payload = adapter._build_payload("model", projected, "off", False)
+        # No synthetic user item follows the conversation in the Codex input.
         assert "SUMMARY_MARKER" in repr(payload["input"][-1])

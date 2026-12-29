@@ -212,6 +212,7 @@ class CodexResponsesAdapter(ProviderAdapter):
         native_input_items: list[dict[str, Any]] | None = None,
         prompt_cache: dict[str, Any] | None = None,
         api_key: str = "",
+        runtime_context: str | None = None,
     ) -> dict[str, Any]:
         native_enabled = self.supports_native_compaction_for(model, f"{BASE_URL}/responses")
         if not native_enabled and native_input_items is not None:
@@ -222,9 +223,23 @@ class CodexResponsesAdapter(ProviderAdapter):
             or native_compaction_threshold <= 0
         ):
             raise NativeCompactionProtocolError("Invalid native compaction threshold")
-        instructions = ""
+        # Top-level Responses `instructions` are appended after `input` for
+        # GPT-6.2+, so they are suitable for volatile per-request context that
+        # must retain developer authority without changing the cached prefix.
+        instructions = _BASE_INSTRUCTIONS
+        if runtime_context and runtime_context.strip():
+            instructions = f"{instructions}\n\n{runtime_context.strip()}"
         input_items: list[dict[str, Any]] = []
         paired_calls, paired_outputs = native_tool_replay_pairs(messages)
+        # An explicit breakpoint is only meaningful on the block that ends the
+        # reusable prefix: everything after it may change without invalidating
+        # the cached prefix. AgentSession keeps the first system/developer block
+        # stable; GPT-6.2+ gets volatile state in top-level instructions, while
+        # older Codex models get a later developer input message (issue #93).
+        stable_breakpoint = bool(
+            prompt_cache and prompt_cache.get("enabled") and prompt_cache.get("stableBreakpoint")
+        )
+        stable_breakpoint_used = False
 
         # Validate all image blobs BEFORE building the payload (no HTTP).
         if images:
@@ -293,18 +308,20 @@ class CodexResponsesAdapter(ProviderAdapter):
                     }
                 )
                 continue
-            if role == "system":
-                # GPT-6.2+ never caches top-level `instructions`; the stable
-                # system prompt must live as the first `developer` message in
-                # `input` so it participates in prompt caching. `instructions`
-                # is left as a short, constant text (the backend rejects an
-                # empty value).
+            if role in {"system", "developer"}:
+                # Keep both the stable system prompt and any volatile
+                # developer-context suffix at developer authority. Only the
+                # stable system block receives the explicit cache breakpoint.
                 if str(content).strip():
+                    text_block: dict[str, Any] = {"type": "input_text", "text": str(content)}
+                    if role == "system" and stable_breakpoint and not stable_breakpoint_used:
+                        text_block["prompt_cache_breakpoint"] = {"mode": "explicit"}
+                        stable_breakpoint_used = True
                     input_items.append(
                         {
                             "type": "message",
                             "role": "developer",
-                            "content": [{"type": "input_text", "text": str(content)}],
+                            "content": [text_block],
                         }
                     )
                 continue
@@ -337,7 +354,7 @@ class CodexResponsesAdapter(ProviderAdapter):
             )
         payload: dict[str, Any] = {
             "model": model,
-            "instructions": instructions or _BASE_INSTRUCTIONS,
+            "instructions": instructions,
             "input": input_items,
             "store": False,
             "stream": stream,
@@ -368,10 +385,11 @@ class CodexResponsesAdapter(ProviderAdapter):
             if prompt_cache.get("prewarm"):
                 options["prewarm"] = True
             payload["prompt_cache_options"] = options
-            # Explicit breakpoint after the stable developer block protects it
-            # from the dynamic tail (plan/date/tools) invalidating the prefix.
-            if prompt_cache.get("stableBreakpoint"):
-                payload["prompt_cache_breakpoint"] = {"mode": "explicit"}
+            # `stableBreakpoint` marks the stable developer block above, not a
+            # request-wide flag: a breakpoint with no block cannot isolate the
+            # stable prefix from the dynamic tail (issue #93).  Native replay
+            # replaces `input` with durable items and therefore carries no
+            # developer block; nothing is added there.
             key = prompt_cache.get("key")
             if key and key != "off":
                 # `account` maps to a stable, non-secret key derived from the
@@ -479,6 +497,7 @@ class CodexResponsesAdapter(ProviderAdapter):
         native_input_items: list[dict[str, Any]] | None = None,
         safe_errors: bool = False,
         prompt_cache: dict[str, Any] | None = None,
+        runtime_context: str | None = None,
     ) -> ChatResult:
         url = f"{BASE_URL}/responses"
         native_enabled = self.supports_native_compaction_for(model, url) and (
@@ -494,6 +513,7 @@ class CodexResponsesAdapter(ProviderAdapter):
             native_compaction_threshold=native_compaction_threshold, native_input_items=native_input_items,
             prompt_cache=prompt_cache,
             api_key=api_key,
+            runtime_context=runtime_context,
         )
         req_headers = self._headers(api_key, extra=headers, affinity_id=codex_affinity_id)
         transport_timeout = stream_transport_timeout or _IDLE_SSE_TIMEOUT

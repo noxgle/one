@@ -37,7 +37,10 @@ def test_prompt_cache_payload_fields_present() -> None:
         "medium", stream=False, prompt_cache=_CACHE,
     )
     assert payload["prompt_cache_options"] == {"mode": "implicit", "ttl": "30m"}
-    assert payload["prompt_cache_breakpoint"] == {"mode": "explicit"}
+    # The breakpoint lives on the stable developer content block, not on the
+    # request body.
+    assert "prompt_cache_breakpoint" not in payload
+    assert payload["input"][0]["content"][0]["prompt_cache_breakpoint"] == {"mode": "explicit"}
     assert "prompt_cache_key" not in payload
 
 
