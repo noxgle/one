@@ -688,14 +688,20 @@ async def test_token_estimate_matches_the_actual_request(tmp_path: Path) -> None
     await agent._run_tool_call("read", {"path": "a.txt", "progress_summary": "parity check"})
 
     request = agent._flatten_messages_for_provider()
-    assert agent._estimate_request_tokens() == agent._estimate_wire_request_tokens(request)
+    runtime_context = agent._provider_runtime_context("response")
+    # The volatile block is counted exactly once: either as the trailing request turn
+    # (message channel) or as the adapter's own field (adapter channel), never both.
     assert agent._estimate_request_tokens() == agent._estimate_wire_request_tokens(
-        agent._provider_request_view()
+        request, runtime_context=runtime_context
+    )
+    assert agent._estimate_request_tokens() == agent._estimate_wire_request_tokens(
+        agent._provider_request_view(), runtime_context=runtime_context
     )
 
     agent.settings_manager._global.setdefault("workingContext", {})["enabled"] = False
     assert agent._estimate_request_tokens() == agent._estimate_wire_request_tokens(
-        agent._flatten_messages_for_provider()
+        agent._flatten_messages_for_provider(),
+        runtime_context=agent._provider_runtime_context("response"),
     )
 
 

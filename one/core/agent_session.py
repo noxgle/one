@@ -1429,7 +1429,27 @@ class AgentSession:
 
     def _dynamic_context_block(self) -> str:
         """Render volatile context as a marked, request-scoped instruction block."""
-        return f"<system-reminder>\n{self._dynamic_context_text()}\n</system-reminder>"
+        return (
+            f"<system-reminder>\n{self._dynamic_context_text()}\n</system-reminder>\n"
+            "This block is system-authored runtime state carried outside the cached "
+            "prompt prefix; it is not a user turn."
+        )
+
+    #: Purposes that build only the stable cache prefix and never carry volatile state.
+    _RUNTIME_CONTEXT_EXCLUDED_PURPOSES = frozenset({"prewarm", "compaction"})
+
+    def _provider_runtime_context(self, purpose: str) -> str | None:
+        """The volatile block this adapter carries outside the message list.
+
+        Only the "adapter" channel returns it here; the message channels put the same
+        block into the request view (see `_runtime_context_message`).  Prewarm and
+        compaction requests build only the stable cache prefix.
+        """
+        if purpose in self._RUNTIME_CONTEXT_EXCLUDED_PURPOSES:
+            return None
+        if self._runtime_context_channel() != "adapter":
+            return None
+        return self._dynamic_context_block()
 
     def _codex_instructions_follow_input(self) -> bool:
         """Whether this Codex model appends Responses instructions after input."""
@@ -1438,28 +1458,55 @@ class AgentSession:
         match = re.match(r"^gpt-(\d+)\.(\d+)", self.model.id.lower())
         return bool(match and (int(match.group(1)), int(match.group(2))) >= (6, 2))
 
-    def _provider_runtime_context(self, purpose: str) -> str | None:
-        """Return volatile context in top-level instructions on GPT-6.2+ only.
+    def _runtime_context_channel(self) -> str:
+        """Where the volatile block travels for the selected adapter.
 
-        Older Codex models receive a trailing developer message instead, because
-        only GPT-6.2+ guarantees that top-level Responses instructions are
-        appended after input and therefore outside the cached prefix.
+        "adapter": the adapter's `chat()` accepts `runtime_context` and places the block
+        after its own cache breakpoint - GPT-6.2+ Codex through top-level Responses
+        instructions, the Chat Completions/Anthropic/Gemini/Ollama adapters through a
+        trailing request turn they build themselves.
+        "developer_message": pre-GPT-6.2 Codex keeps the trailing developer turn, because
+        only GPT-6.2+ guarantees that instructions are appended after input (issue #93).
+        "message": a trailing user message, so an adapter without a dedicated channel can
+        never silently drop the active plan or date (issue #112).
         """
-        if self._codex_instructions_follow_input() and purpose not in {"prewarm", "compaction"}:
-            return self._dynamic_context_block()
+        provider = self.providers.get(self.model.provider) if self.model else None
+        provider_has_channel = False
+        chat = getattr(provider, "chat", None)
+        if callable(chat):
+            try:
+                provider_has_channel = "runtime_context" in inspect.signature(chat).parameters
+            except (TypeError, ValueError):
+                provider_has_channel = False
+        if provider_has_channel and self._codex_instructions_follow_input():
+            return "adapter"
+        if self.model and self.model.provider == "chatgpt":
+            return "developer_message"
+        return "adapter" if provider_has_channel else "message"
+
+    def _runtime_context_message(self) -> dict[str, Any] | None:
+        """The trailing request turn that carries volatile state, when needed.
+
+        Appended after the whole history - never merged into the stable system block - so
+        creating, updating or clearing a plan leaves the cached prefix untouched.
+        """
+        channel = self._runtime_context_channel()
+        if channel == "message":
+            return {"role": "user", "content": self._dynamic_context_block()}
+        if channel == "developer_message":
+            return {"role": "developer", "content": self._dynamic_context_block()}
         return None
 
     def _provider_request_system_prompt(self) -> str:
-        """Return the system prompt with volatile state for non-Codex providers.
+        """Return the byte-stable system prompt sent as the first provider message.
 
-        Codex receives the volatile state through top-level Responses instructions,
-        leaving its first developer input block stable. Other adapters keep the
-        prior system-role semantics rather than turning runtime context into a user turn.
+        Volatile state (active plan, current date) is never part of this prefix for any
+        adapter: each adapter places `_provider_runtime_context()` after its cache
+        breakpoint, so creating, updating or clearing a plan keeps the provider-side
+        prefix byte-identical (issue #112).  Kept separate from `_provider_system_prompt()`
+        because the request-shaped prompt is what every token count and the wire call share.
         """
-        prompt = self._provider_system_prompt()
-        if not self.model or self.model.provider != "chatgpt":
-            return f"{prompt}\n\n{self._dynamic_context_text()}"
-        return prompt
+        return self._provider_system_prompt()
 
     def _preset_discoverability(self) -> str:
         """Return a small, cached, literal-only preset index for child selection."""
@@ -7053,8 +7100,11 @@ class AgentSession:
                     raw = self.session_manager.build_session_context(raw_messages=True)["messages"]
                     messages = self._raw_provider_request(raw)
                     chat_kwargs["messages"] = messages
+        # `_provider_runtime_context()` answers for the adapter channel only, so no branch
+        # charges the same text twice: with the message channels the block is already an
+        # input token inside `messages`, and with the adapter channel it is not.
         runtime_context = self._provider_runtime_context(purpose)
-        if runtime_context is not None and "runtime_context" in sig.parameters:
+        if runtime_context is not None:
             chat_kwargs["runtime_context"] = runtime_context
         request_tokens = self._current_request_tokens(messages, runtime_context=runtime_context)
         if view is not None and not view.disabled:
@@ -7424,17 +7474,12 @@ class AgentSession:
 
         Used for offline cache diagnostics: a change between requests in the
         same turn signals a prefix break (e.g. tool list or effort drift).
-        For GPT-6.2+ Codex, volatile state (active plan, current date) is sent
-        through top-level instructions after input, so it is deliberately
-        excluded from this fingerprint (issue #93).
+        Volatile state (active plan, current date) is excluded for every adapter,
+        because each adapter now carries it after the cached prefix (issue #93, #112).
         """
         import hashlib
 
-        system_prompt = (
-            self._provider_system_prompt()
-            if self.model and self.model.provider == "chatgpt"
-            else self._provider_request_system_prompt()
-        )
+        system_prompt = self._provider_system_prompt()
         parts = [system_prompt]
         provider = self.providers.get(self.model.provider) if self.model else None
         if provider is not None and getattr(provider, "supports_native_tools", False):
@@ -7458,7 +7503,9 @@ class AgentSession:
         if provider is None or "prompt_cache" not in inspect.signature(provider.chat).parameters:
             return
         try:
-            messages = self._flatten_messages_for_provider(include_handoff=self._handoff_for_purpose("prewarm"))
+            messages = self._flatten_messages_for_provider(
+                include_handoff=self._handoff_for_purpose("prewarm"), include_runtime_context=False,
+            )
             await self._invoke_provider(
                 messages, allow_live_stream=False, count_output_generation=False, purpose="prewarm",
             )
@@ -7649,6 +7696,7 @@ class AgentSession:
         messages: list[dict[str, Any]] | None = None,
         *,
         include_handoff: bool = True,
+        include_runtime_context: bool = True,
         record_pruning_stats: bool = False,
     ) -> list[dict[str, Any]]:
         """The single builder of a provider-shaped request.
@@ -7668,12 +7716,16 @@ class AgentSession:
             {"role": "system", "content": self._provider_request_system_prompt()},
             *self._flatten_conversation(conversation),
         ]
-        if self.model and self.model.provider == "chatgpt" and not self._codex_instructions_follow_input():
-            request.append({"role": "developer", "content": self._dynamic_context_block()})
         # One current handoff, appended last: near the end of the prompt (away
         # from the stable cache prefix) and never inside the untrusted boundary.
         if include_handoff and self._working_context_enabled() and self._working_context_inject_summary():
             request = append_handoff(request, self._progress_summary)
+        if include_runtime_context:
+            runtime_message = self._runtime_context_message()
+            if runtime_message is not None:
+                # Volatile plan/date state stays outside the stable prefix instead of
+                # being merged into the system message.
+                request.append(runtime_message)
         return request
 
     def _raw_provider_request(self, raw: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -7687,16 +7739,26 @@ class AgentSession:
             {"role": "system", "content": self._provider_request_system_prompt()},
             *self._flatten_conversation(raw),
         ]
-        if self.model and self.model.provider == "chatgpt" and not self._codex_instructions_follow_input():
-            request.append({"role": "developer", "content": self._dynamic_context_block()})
+        runtime_message = self._runtime_context_message()
+        if runtime_message is not None:
+            request.append(runtime_message)
         return request
 
     def _handoff_for_purpose(self, purpose: str) -> bool:
         """Whether a request with ``purpose`` may carry the handoff (§5)."""
         return purpose not in self._HANDOFF_EXCLUDED_PURPOSES
 
-    def _flatten_messages_for_provider(self, *, include_handoff: bool = True) -> list[dict[str, Any]]:
-        return self._provider_request_view(include_handoff=include_handoff, record_pruning_stats=True)
+    def _flatten_messages_for_provider(
+        self,
+        *,
+        include_handoff: bool = True,
+        include_runtime_context: bool = True,
+    ) -> list[dict[str, Any]]:
+        return self._provider_request_view(
+            include_handoff=include_handoff,
+            include_runtime_context=include_runtime_context,
+            record_pruning_stats=True,
+        )
 
     def _working_context_enabled(self) -> bool:
         getter = getattr(self.settings_manager, "get_working_context_enabled", None)
@@ -7770,8 +7832,12 @@ class AgentSession:
         (compaction planning), not the live one, so it never counts the live
         handoff.
         """
-        request = self._provider_request_view(messages, include_handoff=messages is None)
-        runtime_context = self._provider_runtime_context("response") if messages is None else None
+        live = messages is None
+        request = self._provider_request_view(
+            messages, include_handoff=live, include_runtime_context=live,
+        )
+        # With the message channel the block is already an input token inside `request`.
+        runtime_context = self._provider_runtime_context("response") if live else None
         return self._estimate_wire_request_tokens(request, runtime_context=runtime_context)
 
     def _native_tool_definitions(self) -> list[dict[str, Any]]:
@@ -7825,7 +7891,9 @@ class AgentSession:
             # An explicit ``messages`` argument is a concrete candidate (a
             # compaction summary, a required-block projection, ...), never the
             # live response request, so it must not inherit the live handoff.
-            request = self._provider_request_view(messages, include_handoff=messages is None)
+            request = self._provider_request_view(
+                messages, include_handoff=messages is None, include_runtime_context=messages is None,
+            )
         auth = self.model_registry.get_api_key_and_headers(self.model)
         if not auth.get("ok"):
             return None
@@ -7845,6 +7913,10 @@ class AgentSession:
             kwargs["storage_dir"] = self._storage_dir
         if getattr(provider, "supports_native_tools", False):
             kwargs["tools"] = self._native_tool_definitions()
+        if messages is None and wire_request is None and "runtime_context" in inspect.signature(count).parameters:
+            # The native token count must see the request the chat call will actually
+            # send, including the runtime context this adapter appends itself.
+            kwargs["runtime_context"] = self._provider_runtime_context("response")
         try:
             tokens = await count(**kwargs)
         except Exception:
@@ -10191,7 +10263,9 @@ class AgentSession:
         # Record the shared measurement source and applied margin so the gauge,
         # sendability and INV-P all agree on one definition of the payload size.
         measurement = measure_payload(
-            raw_tokens=self._estimate_wire_request_tokens(request),
+            raw_tokens=self._estimate_wire_request_tokens(
+                request, runtime_context=self._provider_runtime_context("response")
+            ),
             exact_tokens=tokens if exact else None,
             context_window=resolved.selected_context_window,
         )

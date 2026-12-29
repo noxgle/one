@@ -50,7 +50,7 @@ async def test_cache_prefix_and_no_tool_dispatch(tmp_path):
     assert agent.session_manager.get_last_compaction()["strategy"] == "extractive"
     assert agent.messages[0]["customType"] == "compaction_summary"
     assert agent.session_manager.build_session_context()["messages"][0]["customType"] == "compaction_summary"
-    projected = agent._flatten_messages_for_provider()
+    projected = agent._flatten_messages_for_provider(include_runtime_context=False)
     # System/runtime context is kept outside the projected conversation; the
     # first conversation item remains the extractive summary.
     assert projected[1:][-1]["content"] == agent._flatten_conversation([agent.messages[0]])[0]["content"]
@@ -73,7 +73,9 @@ def test_flag_off_preserves_summary_position(tmp_path):
     agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": False}}, provider)
     agent.messages = [{"role": "custom", "customType": "compaction_summary", "content": "summary"},
                       {"role": "user", "content": "after"}]
-    assert agent._flatten_messages_for_provider()[1:] == agent._flatten_conversation(agent.messages)
+    # The summary stays the first conversation item; the request-scoped runtime block is a
+    # separate trailing turn, so the conversation shape itself is unchanged.
+    assert agent._flatten_messages_for_provider(include_runtime_context=False)[1:] == agent._flatten_conversation(agent.messages)
 
 
 @pytest.mark.asyncio

@@ -3,6 +3,7 @@
 # Source: https://github.com/noxgle/one
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 from typing import Any
 
@@ -281,3 +282,109 @@ async def test_provider_request_prefix_hash_survives_a_plan_change(tmp_path: Pat
     assert len(starts) >= 2
     # Every request after the plan change reports the same stable prefix.
     assert {e["prefixHash"] for e in starts} == {starts[0]["prefixHash"]}
+
+
+# ---------------------------------------------------------------------------
+# Issue #112: the same stable prefix for every adapter, not only for Codex
+# ---------------------------------------------------------------------------
+
+_ADAPTER_CASES = [
+    ("chatgpt", "gpt-6.2-sol"),
+    ("openai", "gpt-4.1"),
+    ("openrouter", "openrouter/free"),
+    ("deepseek", "deepseek-chat"),
+    ("groq", "llama-3.3-70b-versatile"),
+    ("mistral", "mistral-large-latest"),
+    ("xai", "grok-4"),
+    ("anthropic", "claude-sonnet-4-5"),
+    ("gemini", "gemini-2.5-pro"),
+    ("llama.cpp", "qwen3.6-35b-a3b"),
+    ("ollama", "llama3.1"),
+    ("ollama-cloud", "llama3.1"),
+    ("strata", "strata_loc"),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("provider", "model_id"), _ADAPTER_CASES)
+async def test_prefix_hash_survives_plan_transitions_for_every_adapter(
+    tmp_path: Path, provider: str, model_id: str
+) -> None:
+    """No adapter may put the active plan or date inside the cached prefix."""
+    from dataclasses import replace
+
+    from one.providers.registry import build_provider_registry
+
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    agent.model = replace(agent.model, provider=provider, id=model_id)
+    adapter = build_provider_registry()[provider]
+    agent.providers = {provider: adapter}  # type: ignore[assignment]
+
+    # Every shipped adapter carries the volatile block itself, after its own
+    # cache breakpoint, so AgentSession adds no synthetic turn to the history.
+    assert "runtime_context" in inspect.signature(adapter.chat).parameters
+    assert agent._runtime_context_channel() == "adapter"
+
+    def stable_request() -> list[dict[str, Any]]:
+        request = agent._flatten_messages_for_provider()
+        system_text = " ".join(str(m.get("content", "")) for m in request if m.get("role") == "system")
+        assert "# Active Plan" not in system_text
+        assert "# Current Date" not in system_text
+        # The static prompt may explain the marker; no conversation turn may carry it here.
+        assert not any(
+            "<system-reminder>" in str(m.get("content", "")) for m in request if m.get("role") != "system"
+        )
+        return request
+
+    before_hash, before_request = agent._stable_prefix_hash(), stable_request()
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    created_hash, created_request = agent._stable_prefix_hash(), stable_request()
+    created_context = agent._provider_runtime_context("response")
+    assert created_context is not None
+    assert "# Active Plan" in created_context and "[>] inspect" in created_context
+
+    await agent._run_tool_call(
+        "plan",
+        {"plan": [{"step": "inspect", "status": "completed"}, {"step": "fix", "status": "pending"}]},
+    )
+    updated_hash, updated_request = agent._stable_prefix_hash(), stable_request()
+    updated_context = agent._provider_runtime_context("response")
+    assert "[x] inspect" in updated_context and "[ ] fix" in updated_context
+
+    await agent._run_tool_call("read", {"path": "missing.txt"})
+    await agent._run_tool_call("finish", {"summary": "done", "goal_success": True})
+    cleared_hash, cleared_request = agent._stable_prefix_hash(), stable_request()
+
+    assert agent._plan is None
+    assert before_hash == created_hash == updated_hash == cleared_hash
+    # The cacheable system block is byte-identical in every state; only the conversation
+    # grows, and the request-scoped context travels through the adapter.
+    def system_block(request: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [m for m in request if m.get("role") == "system"]
+
+    assert system_block(before_request) == system_block(created_request) == system_block(updated_request)
+    assert system_block(before_request) == system_block(cleared_request)
+    cleared_context = agent._provider_runtime_context("response")
+    assert cleared_context is not None
+    assert "# Active Plan" not in cleared_context and "# Current Date" in cleared_context
+
+
+@pytest.mark.asyncio
+async def test_adapter_without_a_channel_still_receives_the_plan(tmp_path: Path) -> None:
+    """A stub adapter is never silently denied the active plan (issue #112)."""
+    from dataclasses import replace
+
+    agent = _agent(tmp_path, tools=["plan", "read", "finish"])
+    agent.model = replace(agent.model, provider="openai", id="gpt-4.1")
+    agent.providers = {"openai": object()}  # type: ignore[assignment]  # an adapter without chat()
+    assert agent._runtime_context_channel() == "message"
+
+    await agent._run_tool_call("plan", {"plan": [{"step": "inspect", "status": "in_progress"}]})
+    request = agent._flatten_messages_for_provider()
+    last = request[-1]
+    assert last["role"] == "user"
+    assert "# Active Plan" in str(last["content"])
+    assert "# Active Plan" not in " ".join(
+        str(m.get("content", "")) for m in request[:-1] if m.get("role") == "system"
+    )

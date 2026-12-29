@@ -8,6 +8,30 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Stable prompt cache for every provider (#112, follow-up to #93/#108).** The Active
+  Plan and Current Date no longer rewrite the system prompt for non-Codex adapters, so
+  creating, updating or clearing a plan no longer invalidates the provider-side cached
+  prefix. OpenAI, Azure-style Chat Completions, OpenRouter, Strata, llama.cpp, Ollama and
+  Ollama Cloud append the marked `<system-reminder>` block as their own trailing request
+  turn, after the tools, system block and history; Anthropic appends it as a final block
+  after every `cache_control` breakpoint has been assigned; Gemini appends it as a
+  trailing user part instead of folding it into `systemInstruction`. Nothing volatile is
+  inserted before the reusable part of the request any more, so the section providers cache
+  (system prompt, tool definitions and history) stays byte-identical. `AgentSession` chooses the
+  channel per adapter: `adapter` when the adapter exposes the dedicated `runtime_context`
+  parameter, `developer_message` for pre-GPT-6.2 Codex (unchanged from #108), and a
+  trailing user turn for any adapter without such a channel, so a custom or third-party
+  adapter can never silently lose the active plan. Prewarm and compaction requests keep
+  building only the stable prefix, the block is counted exactly once by the token estimate,
+  gauge and context usage, and llama.cpp token counting sees the request the chat call
+  actually sends. Codex request behavior from #108 is untouched.
+- **Usage from the terminal Chat Completions chunk.** A server that sends a usage-only
+  final chunk (OpenRouter and OpenAI `stream_options.include_usage`) now has those
+  counters captured instead of losing them: the terminal chunk supplements the completion
+  rather than replacing it, and a short grace window ends the wait once the finish reason
+  is known instead of holding a stream that never closes. The `timings` fallback for
+  llama.cpp keeps its final completion chunk.
+
 - **Enriched `ls` and `find` (#107).** Read-only filesystem inspection no longer
   needs `bash ls` / `bash find`. `ls` gained `long` (entry type, size in bytes,
   permission mode and UTC `modifiedAt`), `sort: name|mtime|size`, `recursive`

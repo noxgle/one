@@ -61,6 +61,7 @@ class OllamaCloudAdapter(ProviderAdapter):
         temperature: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
+        runtime_context: str | None = None,
     ) -> dict[str, Any]:
         """Build a native Ollama chat payload.
 
@@ -112,6 +113,15 @@ class OllamaCloudAdapter(ProviderAdapter):
         else:
             payload_messages = messages
 
+        volatile_text = (runtime_context or "").strip()
+        if volatile_text:
+            # Request-scoped plan/date state goes after the whole history so the earlier
+            # system block and history stay reusable by the server-side KV cache
+            # (issue #112).  The block carries its own `<system-reminder>` marker, and the
+            # system prompt states that such a block outside the untrusted tool-output
+            # boundary keeps system authority.
+            payload_messages = [*payload_messages, {"role": "user", "content": volatile_text}]
+
         payload: dict[str, Any] = {
             "model": model,
             "messages": payload_messages,
@@ -140,10 +150,11 @@ class OllamaCloudAdapter(ProviderAdapter):
         stream_transport_timeout: float | None = None,
         top_p: float | None = None,
         top_k: int | None = None,
+        runtime_context: str | None = None,
     ) -> ChatResult:
         payload = self._build_payload(
             model, messages, thinking_level, max_tokens, images, storage_dir, temperature,
-            top_p=top_p, top_k=top_k,
+            top_p=top_p, top_k=top_k, runtime_context=runtime_context,
         )
         use_stream = callable(on_delta)
         transport_timeout = stream_transport_timeout or _IDLE_SSE_TIMEOUT

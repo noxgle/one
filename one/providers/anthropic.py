@@ -173,8 +173,11 @@ class AnthropicAdapter(ProviderAdapter):
         *,
         disable_tool_calls: bool = False,
         cache_prefix_length: int | None = None,
+        runtime_context: str | None = None,
     ) -> ChatResult:
         # Validate all image blobs are present BEFORE building payload / making HTTP.
+        # `runtime_context` becomes a trailing turn further below, after every cache
+        # breakpoint has been assigned.
         if images:
             for img in images:
                 blob_hash = img.get("blobHash") or img.get("blob_hash")
@@ -273,6 +276,19 @@ class AnthropicAdapter(ProviderAdapter):
                         parts[i]["cache_control"] = {"type": "ephemeral"}
                         break
                 content_messages[last_user]["content"] = parts
+
+        volatile_text = (runtime_context or "").strip()
+        if volatile_text:
+            # Request-scoped plan/date state lands only after every cache breakpoint has
+            # been assigned, so the cached prefix (tools, system block and history) stays
+            # byte-identical across plan create/update/clear and Anthropic can reuse it
+            # (issue #112).  The block carries its own `<system-reminder>` marker, and the
+            # system prompt states that such a block outside the untrusted tool-output
+            # boundary keeps system authority.
+            content_messages.append({
+                "role": "user",
+                "content": [{"type": "text", "text": volatile_text}],
+            })
 
         thinking_budget = _THINKING_BUDGET_BY_LEVEL.get(thinking_level)
         output_tokens = max_tokens or 4096

@@ -126,7 +126,7 @@ def test_render_plan_handles_none_and_respects_truncation_bounds(
 
 
 # ---------------------------------------------------------------------------
-# Session-level: plan call sets state, emits events, injects into system prompt
+# Session-level: plan call sets state, emits events, and the next request carries the plan
 # ---------------------------------------------------------------------------
 
 
@@ -152,16 +152,25 @@ async def test_plan_sets_session_plan_and_dynamic_context(tmp_path: Path):
     assert plan_events[0]["plan"] == "[>] read file\n[ ] edit content\n[ ] finish"
     assert plan_events[0]["planItems"][0] == {"step": "read file", "status": "in_progress"}
 
-    # Providers without the Codex request-scoped instructions path retain the
-    # legacy system-role placement for volatile plan/date context.
+    # Issue #112: volatile plan/date state is never merged into the system prompt for any
+    # adapter.  An adapter without its own request-scoped channel receives it as one
+    # trailing turn, so the cached prefix (system prompt plus history) stays byte-stable.
     provider = agent.providers["openai"]  # type: ignore[index]
     assert len(provider.requests) >= 2  # type: ignore[attr-defined]
     second_req = provider.requests[1]  # type: ignore[attr-defined]
     system_text = "".join(str(m.get("content", "")) for m in second_req if m.get("role") == "system")
-    assert "# Active Plan" in system_text
-    assert "[>] read file" in system_text
-    assert "# Current Date" in system_text
-    assert not any("<system-reminder>" in str(m.get("content", "")) for m in second_req if m.get("role") == "user")
+    assert "# Active Plan" not in system_text
+    assert "[>] read file" not in system_text
+    assert "# Current Date" not in system_text
+    runtime_turn = second_req[-1]
+    assert runtime_turn.get("role") == "user"
+    runtime_text = str(runtime_turn.get("content", ""))
+    assert runtime_text.startswith("<system-reminder>")
+    assert "# Active Plan" in runtime_text
+    assert "[>] read file" in runtime_text
+    assert "# Current Date" in runtime_text
+    # Earlier user turns stay untouched: the block is the last turn, never a smuggled one.
+    assert not any("<system-reminder>" in str(m.get("content", "")) for m in second_req[:-1] if m.get("role") == "user")
 
 
 @pytest.mark.asyncio
@@ -476,7 +485,9 @@ async def test_completed_plan_update_before_action_keeps_finish_guard(tmp_path: 
     assert len(rejected) == 2
     assert agent.providers["openai"].calls == 6  # type: ignore[index,union-attr]
     requests = agent.providers["openai"].requests  # type: ignore[index,union-attr]
-    assert any("# Active Plan" in str(message.get("content", "")) for message in requests[3] if message.get("role") == "system")
+    # The plan is still visible to the model - as the trailing request turn, not inside the
+    # cached system prefix (issue #112).
+    assert "# Active Plan" in str(requests[3][-1].get("content", ""))
     assert agent._plan is None
 
 

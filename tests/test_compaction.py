@@ -1306,7 +1306,9 @@ async def test_v2_candidate_exact_count_uses_candidate_shape_without_caching(tmp
     agent._exact_context_tokens, agent._exact_context_signature = 123, "old"
     result = await agent.compact()
     assert not result["skipped"]
-    assert provider.counted == agent._flatten_messages_for_provider()
+    # The count used the concrete candidate view: the projection window without the live
+    # handoff and without the request-scoped runtime turn (issue #112).
+    assert provider.counted == agent._flatten_messages_for_provider(include_runtime_context=False)
     assert (agent._exact_context_tokens, agent._exact_context_signature) == (123, "old")
 
 
