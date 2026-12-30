@@ -29,8 +29,11 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   The shared managed-process policy also states that a tracked `bash`
   background group is owned and cleaned up at the session boundary while
   `spawn_subagent` and Task DAG tools run independent agent work, not arbitrary
-  tool calls or persistent shell processes. No runtime execution policy, tool
-  schema, event or parser contract changed.
+  tool calls or persistent shell processes. The `# MCP Tools` section and the
+  tool-list heading in `_BASE_PROMPT` follow the same selection, so native mode
+  no longer tells the model to print tool calls as `{"name": ..., "args": ...}`
+  JSON while the text-only fallback keeps that wording. No runtime execution
+  policy, tool schema, event or parser contract changed.
 
 - **web_connect identifies ONE by default (#125).** Every request the built-in
   `web_connect` tool makes now sends

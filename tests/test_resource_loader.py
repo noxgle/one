@@ -439,3 +439,46 @@ def test_legacy_loader_without_the_new_keyword_still_builds_a_prompt(tmp_path) -
         )
         agent.providers = {"openai": _Native()}  # type: ignore[assignment]
         assert expected in agent._build_runtime_system_prompt()
+
+
+def test_mcp_prompt_invocation_matches_the_selected_tool_protocol(tmp_path) -> None:
+    """Native mode must not tell the model to print MCP calls as JSON (#135)."""
+    from one.core.agent_session import AgentSession
+    from one.core.auth_storage import AuthStorage
+    from one.core.model_registry import ModelRegistry
+    from one.core.session_manager import SessionManager
+    from one.mcp import McpTool
+
+    class _StubMcp:
+        def __init__(self) -> None:
+            self._tools = [McpTool(name="echo_tool", description="Echo", input_schema={"type": "object"}, server="fake")]
+
+        def tools(self):
+            return self._tools
+
+    class _Native:
+        supports_native_tools = True
+
+    class _TextOnly:
+        supports_native_tools = False
+
+    settings = _make_settings()
+    loader = _make_loader(cwd=str(tmp_path), agent_dir=str(tmp_path / "agent"), settings=settings)
+    registry = ModelRegistry.create(AuthStorage.in_memory())
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    agent = AgentSession(
+        SessionManager.in_memory(str(tmp_path)), settings, registry, loader, model, "medium",
+        tools=["read", "finish"], mcp_manager=_StubMcp(),  # type: ignore[arg-type]
+    )
+
+    agent.providers = {"openai": _TextOnly()}  # type: ignore[assignment]
+    text_only = agent._build_runtime_system_prompt()
+    assert "# MCP Tools" in text_only
+    assert 'Call these like any other tool (JSON: {"name": ..., "args": {...}}).' in text_only
+
+    agent.providers = {"openai": _Native()}  # type: ignore[assignment]
+    native = agent._build_runtime_system_prompt()
+    assert "# MCP Tools" in native
+    assert "Call these like any other tool through the native tool-call interface" in native
+    assert '(JSON: {"name": ..., "args": {...}})' not in native

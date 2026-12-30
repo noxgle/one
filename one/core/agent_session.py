@@ -1357,11 +1357,11 @@ class AgentSession:
     def _build_runtime_system_prompt(self) -> str:
         visible_tools = self._model_visible_tools()
         getter = getattr(self.resource_loader, "get_system_prompt", None)
+        provider = self.providers.get(self.model.provider) if self.model else None
+        native_tool_calling = bool(getattr(provider, "supports_native_tools", False))
         if not callable(getter):
             prompt = "You are an expert coding assistant."
         else:
-            provider = self.providers.get(self.model.provider) if self.model else None
-            native_tool_calling = bool(getattr(provider, "supports_native_tools", False))
             base_role = self._preset.body if self._preset and self._preset.id != "default" else None
             try:
                 prompt = getter(
@@ -1474,9 +1474,18 @@ class AgentSession:
                 if isinstance(candidate, list):
                     mcp_tools = [t for t in candidate if t.name in visible_tools and t.name not in all_tools]
         if mcp_tools:
+            # The invocation sentence must match the mode the shared prompt
+            # selected (#135): native tool calling forbids printing tool calls
+            # as JSON, while the text-only fallback still needs the JSON form.
+            invocation = (
+                "Call these like any other tool through the native tool-call interface; "
+                "the args schema below is their JSON argument shape."
+                if native_tool_calling
+                else 'Call these like any other tool (JSON: {"name": ..., "args": {...}}).'
+            )
             lines = [
                 "\n# MCP Tools",
-                "Call these like any other tool (JSON: {\"name\": ..., \"args\": {...}}).",
+                invocation,
                 "Optional 'timeout' (seconds) in args overrides the per-call timeout.",
             ]
             for t in mcp_tools:
