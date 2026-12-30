@@ -3284,17 +3284,26 @@ class AgentSession:
                 }
 
         if tool_name == "read":
-            # Keep filesystem I/O and hashing off the event loop.  The helper
-            # reads once from one open file descriptor and derives both the
-            # displayed text and its snapshot digest from those exact bytes.
-            from one.core.task_graph_files import MAX_READ_SNAPSHOT_BYTES
-            from one.tools.read import read_tool_with_snapshot
+            # Filesystem reads can block on slow mounts. Keep lifecycle events,
+            # approvals, and result handling on this loop; only these pure
+            # built-in read-only bodies run in the worker thread. Cancelling
+            # this await cannot stop an already-running read, but it has no
+            # mutation effects.
+            # Issue #119: dispatch runs the registered `ToolDef.fn`, so replacing
+            # `all_tools["read"].fn` replaces what actually executes.  The body
+            # returns its #109 content fingerprint on the internal channel key
+            # and it is removed here, before approvals, evidence, or the provider
+            # can observe it.
+            from one.tools.read import READ_SNAPSHOT_RESULT_KEY
 
-            result, read_snapshot = await asyncio.to_thread(
-                read_tool_with_snapshot, cwd, path_arg or "", args.get("offset"), args.get("limit"),
-                max_snapshot_bytes=MAX_READ_SNAPSHOT_BYTES,
+            read_result = await asyncio.to_thread(
+                fn, cwd, path_arg or "", args.get("offset"), args.get("limit"),
             )
+            if not isinstance(read_result, dict):
+                raise RuntimeError("Invalid result from tool: read")
+            read_snapshot = read_result.pop(READ_SNAPSHOT_RESULT_KEY, None)
             self._note_read_snapshot(read_snapshot)
+            result = read_result
         elif tool_name == "read_image":
             result = fn(cwd, path_arg or "", self._storage_dir or "")
         elif tool_name == "write":

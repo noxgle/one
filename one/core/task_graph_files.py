@@ -24,6 +24,11 @@ from __future__ import annotations
 from typing import Any
 
 from one.core.task_graph import TaskAttempt, TaskGraph
+from one.tools.read import MAX_READ_SNAPSHOT_BYTES
+
+#: The read-time byte bound lives with the reader that applies it (#119) and is
+#: re-exported here, so the registered `read` body and this ledger cannot drift
+#: onto two different bounds.
 
 #: Artifact kind for a runtime-observed file *read* (hashed when the read ran).
 READ_ARTIFACT_KIND = "read"
@@ -36,7 +41,8 @@ MAX_CONFLICT_PARTIES = 4
 #: How many distinct read paths one attempt may carry, and the size bound for
 #: hashing a read.  Reads are cheap facts, not an archive of the workspace.
 MAX_READ_SNAPSHOT_PATHS = 16
-MAX_READ_SNAPSHOT_BYTES = 8 * 1024 * 1024
+#: MAX_READ_SNAPSHOT_BYTES is imported above from the reader that applies it
+#: (#119), so the registered `read` body and this ledger share one bound.
 
 CONFLICT_STALE_READ = "staleArtifactRead"
 CONFLICT_CONCURRENT_WRITE = "concurrentFileWrite"
