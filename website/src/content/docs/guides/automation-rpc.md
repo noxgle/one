@@ -180,7 +180,8 @@ the full correlated request list (including `createdAt` / `sourceRunNodeId`).
   historical `runId` (`available: false` when unknown). The two are not
   interchangeable.
 - Graph progress events `task_ready`, `task_started`, `task_progress`,
-  `task_completed`, `task_failed`, `task_blocked`, `task_interrupted` and the
+  `task_completed`, `task_failed`, `task_blocked`, `task_interrupted`,
+  `task_file_conflict` and the
   admission events `task_dispatch_paused` / `task_dispatch_resumed` carry
   `graphId`, `revision`, `taskId`, `attemptId` and bounded summaries; explicit
   resumes emit `task_resumed` on acceptance and `task_dispatch_attempt_started`

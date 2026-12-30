@@ -190,12 +190,43 @@ class TaskGraphExecutor:
             self._emit_event("task_failed", graph, task_id, attempt_id,
                              error=result.error_summary, errorType=result.error_type,
                              externalState=result.external_state)
+        self._emit_file_conflicts(graph, task_id, attempt_id)
         self._emit_ready_and_blocked(graph)
         if self.on_task_result is not None:
             try:
                 self.on_task_result(task_id, result)
             except Exception:
                 pass
+
+    def _emit_file_conflicts(self, graph: TaskGraph, task_id: str, attempt_id: str) -> None:
+        """Issue #109: surface a file-ownership conflict as soon as it is provable.
+
+        The conflict becomes provable exactly when this attempt's artifact manifest
+        is persisted: the paths, content hashes and write times it touched are then
+        comparable with every other attempt's manifest.  Observational only - task
+        status, retry disposition and scheduling never change here.
+        """
+        from one.core.task_graph_files import MAX_FILE_CONFLICTS, file_conflicts
+
+        emitted = 0
+        for conflict in file_conflicts(graph):
+            actors = {
+                conflict.get("readerAttemptId"), conflict.get("writerAttemptId"),
+                conflict.get("attemptId"),
+            }
+            actors.update(str(item.get("attemptId")) for item in conflict.get("parties") or [])
+            if attempt_id not in actors:
+                continue
+            if emitted >= MAX_FILE_CONFLICTS:
+                break
+            emitted += 1
+            self._emit_event(
+                "task_file_conflict", graph, task_id, attempt_id,
+                conflictKind=conflict["kind"], ref=conflict["ref"], reason=conflict["reason"],
+                contentChanged=conflict.get("contentChanged"),
+                concurrent=conflict.get("concurrent"),
+                unlinkedWriter=conflict.get("unlinkedWriter"),
+            )
 
     # ── Main loop ───────────────────────────────────────────────────────
     async def run_graph(

@@ -958,6 +958,53 @@ def test_bounded_status_text_includes_block_details_and_sheds_them_before_metric
     assert "blockedByConditionTasks" not in oversized["metrics"]
 
 
+def test_bounded_status_text_surfaces_file_conflicts_and_sheds_rows_before_counts() -> None:
+    """Issue #109: stale-read/write-race rows reach Main Agent text and shed like detail."""
+    import json
+
+    from one.core.agent_session import _bounded_graph_status_text
+
+    conflict = {
+        "kind": "staleArtifactRead", "ref": "repo/seg.py", "reason": "stale_artifact:repo/seg.py",
+        "readerTaskId": "audit", "readerAttemptId": "at-audit", "readSha256": "a" * 64, "readAt": 1450.0,
+        "writerTaskId": "impl-seg", "writerAttemptId": "at-seg", "writtenSha256": "b" * 64,
+        "writtenAt": 1610.0, "contentChanged": True, "concurrent": True, "unlinkedWriter": True,
+        "parties": [{"taskId": "x", "attemptId": "at-x"}],
+    }
+    metrics = {
+        "fileConflicts": [conflict], "fileConflictCount": 1, "staleArtifactReadCount": 1,
+        "fileConflictKindCounts": {"staleArtifactRead": 1},
+        "tasksAwaitingStaleArtifactWarning": ["report"],
+        "fileConflictHint": "Findings about those paths are UNVERIFIED.",
+    }
+    compact = json.loads(_bounded_graph_status_text({"graphId": "graph-1", "metrics": dict(metrics)}))
+    row = compact["metrics"]["fileConflicts"][0]
+    assert row["ref"] == "repo/seg.py"
+    assert row["reason"] == "stale_artifact:repo/seg.py"
+    # Full digests never belong in status text: the prefix is enough to compare.
+    assert row["readSha256"] == "a" * 16 and row["writtenSha256"] == "b" * 16
+    assert row["unlinkedWriter"] is True and row["concurrent"] is True
+    assert "parties" not in row
+    assert compact["metrics"]["fileConflictCount"] == 1
+    assert compact["metrics"]["fileConflictHint"]
+
+    flooded = [{**conflict, "ref": f"repo/long/{index}-" + "p" * 150} for index in range(12)]
+    oversized = json.loads(_bounded_graph_status_text({
+        "graphId": "graph-2",
+        "states": {"task": {"derived": "ready", "status": "pending"}},
+        "metrics": {**metrics, "fileConflicts": flooded, "fileConflictCount": 12,
+                    "staleArtifactReadCount": 12,
+                    "fileConflictKindCounts": {"staleArtifactRead": 12}},
+    }, limit=1400))
+    assert oversized["textTruncated"] is True
+    assert oversized["blockedTaskDetailsOmittedForSize"] is True
+    assert "fileConflicts" not in oversized["metrics"]
+    # The count and the hint survive: the Main Agent must still know a conflict exists.
+    assert oversized["metrics"]["fileConflictCount"] == 12
+    assert oversized["metrics"]["staleArtifactReadCount"] == 12
+    assert oversized["metrics"]["fileConflictHint"]
+
+
 @pytest.mark.asyncio
 async def test_quickcheck_status_text_exposes_block_predecessor_and_root_cause(tmp_path: Path) -> None:
     """The actual task_graph_status tool text must carry block diagnostics to Main Agent."""

@@ -9,6 +9,13 @@ from collections import Counter
 from typing import Any
 
 from one.core.task_graph import REFUSAL_RETRY_ERROR_TYPES, TaskGraph, TaskStatus
+from one.core.task_graph_files import (
+    MAX_CONFLICT_PARTIES,
+    MAX_FILE_CONFLICTS,
+    READ_ARTIFACT_KIND,
+    conflict_warning_lines,
+    file_conflicts,
+)
 from one.core.task_graph_validator import derived_states, graph_is_finished, graph_outcome
 
 MAX_DIAGNOSTIC_EFFECT_TOOLS = 8
@@ -234,6 +241,32 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         for item in blocked_by_failure
     ]
     unknown = [task.task_id for task in graph.tasks if task.external_state == "unknown"]
+    # Issue #109: node ordering never guaranteed *file* ordering.  Two concurrent
+    # nodes could write the same path, and a node with no dependency on the
+    # writer could review - and report about - a version a sibling was replacing.
+    # Every row below comes from the recorded artifact manifest (path, sha256,
+    # mtime, observedAt, attempt window), never from a child's prose, and nothing
+    # here changes status, scheduling, retries or concurrency.
+    conflicts = file_conflicts(graph)
+    conflict_kinds: dict[str, int] = {}
+    for conflict in conflicts:
+        conflict_kinds[conflict["kind"]] = conflict_kinds.get(conflict["kind"], 0) + 1
+    bounded_conflicts: list[dict[str, Any]] = []
+    for conflict in conflicts[:MAX_FILE_CONFLICTS]:
+        row = dict(conflict)
+        parties = row.get("parties")
+        if isinstance(parties, list):
+            row["parties"] = parties[:MAX_CONFLICT_PARTIES]
+            row["partiesOmittedCount"] = max(0, len(parties) - MAX_CONFLICT_PARTIES)
+        bounded_conflicts.append(row)
+    stale_reads = [item for item in conflicts if item["kind"] == "staleArtifactRead"]
+    # A fan-in node that is *not yet dispatched* is the last place a phantom
+    # finding can still be caught: name the stale views before it reads them.
+    tasks_with_stale_reads = sorted({
+        task.task_id for task in graph.tasks
+        if task.status in (TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.WAITING_FOR_PARENT_INPUT)
+        and conflict_warning_lines(graph, task.task_id, limit=1, conflicts=conflicts)
+    })
     # T089: a fan-in report task is verified only when an upstream task in its
     # dependency closure is a dedicated verify step (task_id contains "verify").
     incoming: dict[str, list[str]] = {}
@@ -260,7 +293,11 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
     unclosed_with_effects: list[dict[str, Any]] = []
     failed_with_effects: list[str] = []
     for attempt in graph.attempts:
-        has_artifacts = bool(attempt.artifacts)
+        # A recorded read view (#109) is evidence of what an attempt saw, not a
+        # file it produced or a side effect it left, so it never counts here.
+        produced = [item for item in attempt.artifacts if item.kind != READ_ARTIFACT_KIND]
+        read_views = [item for item in attempt.artifacts if item.kind == READ_ARTIFACT_KIND]
+        has_artifacts = bool(produced)
         has_effects = bool(attempt.external_effects)
         if attempt.status is TaskStatus.COMPLETED or not (has_artifacts or has_effects):
             continue
@@ -268,7 +305,8 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
             "taskId": attempt.task_id, "attemptId": attempt.attempt_id,
             "status": attempt.status.value,
             "errorType": attempt.error_type,
-            "artifactCount": len(attempt.artifacts),
+            "artifactCount": len(produced),
+            "readArtifactCount": len(read_views),
             "artifacts": [item.to_dict() for item in attempt.artifacts],
             "externalEffects": [dict(item) for item in attempt.external_effects],
             "hasSideEffects": True,
@@ -288,18 +326,22 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
     completed_without_artifacts: list[dict[str, Any]] = []
     completed_without_anything: list[dict[str, Any]] = []
     for attempt in graph.attempts:
-        if attempt.status is not TaskStatus.COMPLETED or attempt.artifacts:
+        if attempt.status is not TaskStatus.COMPLETED:
+            continue
+        produced = [item for item in attempt.artifacts if item.kind != READ_ARTIFACT_KIND]
+        if produced:
             continue
         effect_count = len(attempt.external_effects)
         completed_without_artifacts.append({
             "taskId": attempt.task_id,
             "attemptId": attempt.attempt_id,
             "artifactCount": 0,
+            "readArtifactCount": len(attempt.artifacts) - len(produced),
             "effectCount": effect_count,
             "effectTools": [str(item.get("tool") or "") for item in attempt.external_effects][:MAX_DIAGNOSTIC_EFFECT_TOOLS],
             "noEffectingToolCall": effect_count == 0,
         })
-        if effect_count == 0:
+        if effect_count == 0 and not attempt.artifacts:
             completed_without_anything.append({"taskId": attempt.task_id, "attemptId": attempt.attempt_id})
     return {
         **graph_metrics(graph, states=states),
@@ -322,6 +364,18 @@ def graph_diagnostics(graph: TaskGraph, *, states: dict[str, dict[str, Any]] | N
         # Legacy list kept for existing consumers (failed-class only).
         "blocked": blocked_with_failure,
         "unknownExternalStateTasks": unknown,
+        # Issue #109: file ownership across concurrently running nodes.
+        "fileConflicts": bounded_conflicts,
+        "fileConflictCount": len(conflicts),
+        "fileConflictKindCounts": conflict_kinds,
+        "staleArtifactReadCount": len(stale_reads),
+        "tasksAwaitingStaleArtifactWarning": tasks_with_stale_reads,
+        "fileConflictHint": (
+            "Attempts touched the same path with no ordering guarantee, or reviewed a file another "
+            "attempt rewrote afterwards. Findings that describe those paths are UNVERIFIED: compare the "
+            "recorded sha256 with the current file, and re-read it before repeating or acting on them."
+            if conflicts else None
+        ),
         "hint": (
             "Unknown external state is never auto-retried; reconcile explicitly with a new attempt."
             if unknown else None

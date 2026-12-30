@@ -44,6 +44,8 @@ _TASK_EVENT_TYPES = frozenset({
     "task_failed", "task_blocked", "task_interrupted",
     "task_resumed", "task_resolved", "task_dispatch_attempt_started",
     "task_dispatch_paused", "task_dispatch_resumed",
+    # Issue #109: nodes racing over the same file surface as their own event.
+    "task_file_conflict",
 })
 _PARENT_INPUT_EVENT_TYPES = frozenset({
     "parent_input_requested", "parent_input_resolved", "parent_input_cancelled",
@@ -119,6 +121,7 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
             "graphId", "revision", "taskId", "attemptId", "sessionId", "nodeId",
             "ok", "status", "derived", "reason", "error", "errorType", "externalState",
             "summary", "count", "dispatchPaused", "previousReason",
+            "conflictKind", "ref", "contentChanged", "concurrent", "unlinkedWriter",
         )))
         return result
 

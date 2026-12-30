@@ -490,6 +490,23 @@ _GRAPH_COMPACT_TASK_KEYS = (
 )
 
 
+def _split_manifest_rows(rows: Any) -> tuple[list[Any], list[Any]]:
+    """Split one recorded manifest into produced files and recorded read views.
+
+    A ``kind: "read"`` row is the runtime record of what an attempt *saw* (issue
+    #109).  It is checkable evidence, but it is not a file the attempt produced
+    and never a side effect, so it is counted separately instead of inflating
+    ``artifactCount`` or a side-effect signal.
+    """
+    from one.core.task_graph_files import READ_ARTIFACT_KIND
+
+    if not isinstance(rows, list):
+        return [], []
+    produced = [item for item in rows if isinstance(item, dict) and item.get("kind") != READ_ARTIFACT_KIND]
+    reads = [item for item in rows if isinstance(item, dict) and item.get("kind") == READ_ARTIFACT_KIND]
+    return produced, reads
+
+
 def _graph_task_row_text(row: Any) -> dict[str, Any]:
     """One bounded task row for a model-visible status text.
 
@@ -512,8 +529,13 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
         ) if latest.get(key) not in (None, "")}
         artifacts = latest.get("artifacts")
         effects = latest.get("externalEffects")
-        if isinstance(artifacts, list) and artifacts:
-            digest["artifactCount"] = len(artifacts)
+        produced, read_views = _split_manifest_rows(artifacts)
+        if produced:
+            digest["artifactCount"] = len(produced)
+        if read_views:
+            # Issue #109: a read view is a checkable record of what the node saw,
+            # not a file it produced, so it is counted separately.
+            digest["readArtifactCount"] = len(read_views)
         if isinstance(effects, list) and effects:
             digest["effectCount"] = len(effects)
         # A completed attempt states both counts even when they are zero: omitted
@@ -522,13 +544,14 @@ def _graph_task_row_text(row: Any) -> dict[str, Any]:
         # signal is independent of the effect signal - effects can be non-zero with
         # nothing verifiable - and nothing here changes a status or a retry.
         if latest.get("status") == "completed" and isinstance(artifacts, list) and isinstance(effects, list):
-            digest["artifactCount"] = len(artifacts)
+            digest["artifactCount"] = len(produced)
+            digest["readArtifactCount"] = len(read_views)
             digest["effectCount"] = len(effects)
-            if not artifacts:
+            if not produced:
                 digest["noCapturedArtifacts"] = True
                 if not effects:
                     digest["noCapturedEffects"] = True
-        if (artifacts or effects) and latest.get("status") != "completed":
+        if (produced or effects) and latest.get("status") != "completed":
             digest["sideEffects"] = True
             digest["unclosed"] = True
         for key in ("requestedModel", "effectiveModel"):
@@ -583,6 +606,8 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
                 "completedAttemptsWithoutCapturedEffectsCount",
                 "completedAttemptsWithoutCapturedEffectsHint",
                 "blockedByInterruptedHint",
+                "fileConflictCount", "fileConflictKindCounts", "staleArtifactReadCount",
+                "tasksAwaitingStaleArtifactWarning", "fileConflictHint",
             ) if key in metrics
         }
         # The structured graph diagnostics are useful only if the Main Agent can
@@ -616,6 +641,37 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
             omitted_count = max(0, len(entries) - len(bounded_entries))
             if omitted_count:
                 document["metrics"][key + "OmittedCount"] = omitted_count
+        # Issue #109: which paths two nodes raced over, and which upstream review
+        # saw a version that was later replaced.  Bounded sample in visible text;
+        # the full rows stay in the structured RPC/TUI page.
+        conflict_entries = metrics.get("fileConflicts")
+        if isinstance(conflict_entries, list):
+            conflict_fields = (
+                "kind", "ref", "reason", "readerTaskId", "readerAttemptId", "readSha256", "readAt",
+                "writerTaskId", "writerAttemptId", "writtenSha256", "writtenAt",
+                "taskId", "attemptId", "recordedSha256",
+                "contentChanged", "concurrent", "unlinkedWriter",
+            )
+            bounded_conflicts = []
+            for item in conflict_entries[:8]:
+                if not isinstance(item, dict):
+                    continue
+                bounded_row: dict[str, Any] = {}
+                for field in conflict_fields:
+                    value = item.get(field)
+                    if value is None:
+                        continue
+                    if isinstance(value, str) and len(value) == 64:
+                        # A full digest in every row would flood the status text.
+                        value = value[:16]
+                    elif isinstance(value, str) and len(value) > 120:
+                        value = value[:119] + "…"
+                    bounded_row[field] = value
+                bounded_conflicts.append(bounded_row)
+            document["metrics"]["fileConflicts"] = bounded_conflicts
+            conflicts_omitted = max(0, len(conflict_entries) - len(bounded_conflicts))
+            if conflicts_omitted:
+                document["metrics"]["fileConflictsOmittedCount"] = conflicts_omitted
     states = page.get("states")
     if isinstance(states, dict):
         document["states"] = {
@@ -664,6 +720,11 @@ def _bounded_graph_status_text(page: dict[str, Any], limit: int = 8000) -> str:
             metric_document.pop(key + "OmittedCount", None)
             if details:
                 block_details_omitted = True
+        # File-conflict rows are detail too: counts and the hint stay, rows go.
+        conflict_rows = metric_document.pop("fileConflicts", None)
+        metric_document.pop("fileConflictsOmittedCount", None)
+        if conflict_rows:
+            block_details_omitted = True
         if block_details_omitted:
             document["blockedTaskDetailsOmittedForSize"] = True
             document["textTruncated"] = True
@@ -1017,6 +1078,11 @@ class AgentSession:
         #: used by the Task DAG artifact manifest (T085).  Runtime observation
         #: only: model text never adds entries here.
         self._touched_paths: list[str] = []
+        #: Content identity of files this session *read*, hashed when the read
+        #: ran (issue #109): the version a node reviewed becomes a verifiable
+        #: fact instead of a claim, so a stale view of a file a concurrent
+        #: sibling was still replacing can be detected afterwards.
+        self._read_snapshots: list[dict[str, Any]] = []
         # T116: runtime evidence of external-side-effect operations started in
         # this session (write/edit/bash/patch/MCP).  Used only to classify an
         # IncompleteExecution; never taken from model text.
@@ -3218,12 +3284,17 @@ class AgentSession:
                 }
 
         if tool_name == "read":
-            # Filesystem reads can block on slow mounts. Keep lifecycle events,
-            # approvals, and result handling on this loop; only these pure
-            # built-in read-only bodies run in the worker thread. Cancelling
-            # this await cannot stop an already-running read, but it has no
-            # mutation effects.
-            result = await asyncio.to_thread(fn, cwd, path_arg or "", args.get("offset"), args.get("limit"))
+            # Keep filesystem I/O and hashing off the event loop.  The helper
+            # reads once from one open file descriptor and derives both the
+            # displayed text and its snapshot digest from those exact bytes.
+            from one.core.task_graph_files import MAX_READ_SNAPSHOT_BYTES
+            from one.tools.read import read_tool_with_snapshot
+
+            result, read_snapshot = await asyncio.to_thread(
+                read_tool_with_snapshot, cwd, path_arg or "", args.get("offset"), args.get("limit"),
+                max_snapshot_bytes=MAX_READ_SNAPSHOT_BYTES,
+            )
+            self._note_read_snapshot(read_snapshot)
         elif tool_name == "read_image":
             result = fn(cwd, path_arg or "", self._storage_dir or "")
         elif tool_name == "write":
@@ -10230,6 +10301,33 @@ class AgentSession:
         """Files this session wrote/edited, in first-touch order (T085)."""
         return list(self._touched_paths)
 
+    def _note_read_snapshot(self, snapshot: dict[str, Any] | None) -> None:
+        """Store the snapshot captured from the exact bytes returned by read (#109).
+
+        The read worker computes the digest from the same byte buffer it decodes
+        for the tool response.  Only bounded regular files are recorded, and
+        only the newest view of each path is kept.  Model text never adds entries.
+        """
+        if not isinstance(snapshot, dict):
+            return
+        from one.core.task_graph import ArtifactRef
+        from one.core.task_graph_files import MAX_READ_SNAPSHOT_PATHS, READ_ARTIFACT_KIND
+
+        if snapshot.get("kind") != READ_ARTIFACT_KIND:
+            return
+        entry = ArtifactRef.from_dict(snapshot).to_dict()
+        for index, existing in enumerate(self._read_snapshots):
+            if existing.get("ref") == entry["ref"]:
+                self._read_snapshots[index] = entry
+                return
+        self._read_snapshots.append(entry)
+        if len(self._read_snapshots) > MAX_READ_SNAPSHOT_PATHS:
+            del self._read_snapshots[:-MAX_READ_SNAPSHOT_PATHS]
+
+    def read_snapshots(self) -> list[dict[str, Any]]:
+        """Runtime-recorded read views of this session (path -> content hash)."""
+        return [dict(item) for item in self._read_snapshots]
+
     def _observed_artifacts(self) -> list[dict[str, Any]]:
         """Filesystem-observed manifest entries for this session (T085).
 
@@ -10238,14 +10336,27 @@ class AgentSession:
         never add entries here.
         """
         from one.core.task_graph import MAX_ARTIFACTS_PER_ATTEMPT, observe_artifact
+        from one.core.task_graph_files import normalize_file_ref
 
         cwd = self.session_manager.cwd
         entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
         for path in self._touched_paths:
             observed = observe_artifact(path, cwd=cwd)
             if observed is None:
                 continue
             entries.append(observed.to_dict())
+            seen.add(normalize_file_ref(observed.ref))
+            if len(entries) >= MAX_ARTIFACTS_PER_ATTEMPT:
+                return entries
+        # Reads fill the remaining manifest budget (writes win): a review node
+        # that only read files still leaves a checkable record of *what* it saw.
+        for snapshot in self._read_snapshots:
+            key = normalize_file_ref(snapshot.get("ref"))
+            if not key or key in seen:
+                continue
+            entries.append(dict(snapshot))
+            seen.add(key)
             if len(entries) >= MAX_ARTIFACTS_PER_ATTEMPT:
                 break
         return entries

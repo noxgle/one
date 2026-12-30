@@ -8,6 +8,24 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Task DAG #109 - detect nodes racing over shared files.** Declared dependencies
+  order nodes, not files, so a node with no dependency on a writer could review a
+  version a concurrent sibling was still replacing and its findings were copied
+  into the fan-in report unchanged. Every file a `read` tool opens is now hashed at
+  read time and recorded as an artifact with `kind: "read"`, next to the captured
+  writes; a read view is counted as `readArtifactCount` and never as a produced
+  file or a side effect, so `artifactCount` keeps its old meaning. The new
+  `one/core/task_graph_files.py` ledger derives bounded
+  `staleArtifactRead`, `concurrentFileWrite` and `supersededArtifactWrite` conflicts
+  from those manifests plus attempt windows, reports them in `graph_diagnostics`
+  (`fileConflicts`, `fileConflictCount`, `fileConflictKindCounts`,
+  `staleArtifactReadCount`, `tasksAwaitingStaleArtifactWarning`, `fileConflictHint`),
+  emits `task_file_conflict` when an attempt's own manifest proves one, and warns a
+  not-yet-dispatched fan-in node in its prompt while pinning each upstream artifact
+  as `ref`/`kind`/`sha256`/`mtime` instead of a bare path. Observational only: no
+  node is serialized, no dispatch is blocked, and no task status, retry disposition
+  or outcome changes.
+
 - **Stable prompt cache for every provider (#112, follow-up to #93/#108).** The Active
   Plan and Current Date no longer rewrite the system prompt for non-Codex adapters, so
   creating, updating or clearing a plan no longer invalidates the provider-side cached
