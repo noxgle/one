@@ -315,3 +315,129 @@ async def test_transport_errors_are_safe_and_do_not_leak_url_credentials() -> No
     with pytest.raises(WebConnectError, match="HTTP request failed") as exc_info:
         await web_connect("https://example.test/", transport=FailingTransport())
     assert "secret" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+async def test_default_user_agent_identifies_one_and_its_package_version() -> None:
+    """Default requests say ONE/<VERSION> (+product URL): no machine detail."""
+    from one.config import VERSION
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["user-agent"])
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    result = await web_connect("https://example.test/", transport=transport(handler))
+    assert result["content"] == "ok"
+    assert seen == [f"ONE/{VERSION} (+https://one.noxgle.com)"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("user_agent", ["MyCustomAgent/1.0", "curl/8.0.1", "a  b"])
+async def test_configured_user_agent_is_sent_unchanged_on_every_hop(user_agent: str) -> None:
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["user-agent"])
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/final"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    result = await web_connect(
+        "https://example.test/start",
+        settings={"userAgent": user_agent},
+        transport=transport(handler),
+    )
+    assert result["content"] == "ok"
+    assert seen == [user_agent, user_agent]
+
+
+@pytest.mark.asyncio
+async def test_other_default_request_headers_are_preserved() -> None:
+    seen: list[httpx.Headers] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers)
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    await web_connect("https://example.test/", transport=transport(handler))
+    assert seen[0]["accept-encoding"] == "gzip, deflate, identity"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("user_agent", "message"),
+    [
+        ("ok\r\nX-Injected: 1", "printable ASCII"),
+        ("ok\nX-Injected: 1", "printable ASCII"),
+        ("ok\rX-Injected: 1", "printable ASCII"),
+        ("ok\x00tail", "printable ASCII"),
+        ("ok\ttail", "printable ASCII"),
+        ("zażółć/1.0", "printable ASCII"),
+        ("   ", "must not be empty"),
+        ("", "must not be empty"),
+        (123, "must be a string"),
+        (None, "must be a string"),
+        ("a" * 513, "at most 512"),
+    ],
+)
+async def test_invalid_user_agent_values_are_rejected_before_any_request(user_agent: object, message: str) -> None:
+    async def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - must not run
+        raise AssertionError("a rejected User-Agent must not reach the transport")
+
+    with pytest.raises(WebConnectError, match=message):
+        await web_connect("https://example.test/", settings={"userAgent": user_agent}, transport=transport(handler))
+
+
+@pytest.mark.asyncio
+async def test_user_agent_settings_are_validated_before_the_request_starts() -> None:
+    """A bad User-Agent fails like the other malformed settings, not as an HTTP error."""
+    from one.tools.web_connect import WebConnectSettings
+
+    assert WebConnectSettings.from_mapping({"userAgent": "One/1.0"}).user_agent == "One/1.0"
+    assert WebConnectSettings.from_mapping({"userAgent": "  One/1.0  "}).user_agent == "One/1.0"
+    with pytest.raises(WebConnectError, match="userAgent"):
+        WebConnectSettings.from_mapping({"userAgent": "One/1.0\r\nHost: other"})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "user_agent",
+    ["MyAgent/1.0\n", "MyAgent/1.0\r\n", "\r\nMyAgent/1.0", "MyAgent/1.0\t", "MyAgent/1.0\x7f"],
+)
+async def test_leading_or_trailing_control_characters_are_rejected_not_trimmed(user_agent: str) -> None:
+    """Trimming must never launder a CR/LF that would end up on the wire."""
+
+    async def handler(request: httpx.Request) -> httpx.Response:  # pragma: no cover - must not run
+        raise AssertionError("a rejected User-Agent must not reach the transport")
+
+    with pytest.raises(WebConnectError, match="printable ASCII"):
+        await web_connect("https://example.test/", settings={"userAgent": user_agent}, transport=transport(handler))
+
+
+@pytest.mark.asyncio
+async def test_directly_constructed_settings_cannot_smuggle_an_unvalidated_user_agent() -> None:
+    """The header sent is the validated form, so an unnormalized field fails."""
+    from one.tools.web_connect import WebConnectSettings, _validate_settings
+
+    for smuggled in ("ONE/1.0\n", " ONE/1.0", "ONE/1.0\t", "ONE/1.0\r\nX: 1"):
+        with pytest.raises(WebConnectError, match="userAgent"):
+            _validate_settings(WebConnectSettings(user_agent=smuggled))
+    _validate_settings(WebConnectSettings(user_agent="ONE/1.0"))
+
+
+@pytest.mark.asyncio
+async def test_default_user_agent_is_sent_on_every_redirect_hop() -> None:
+    from one.config import VERSION
+
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers["user-agent"])
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "/final"})
+        return httpx.Response(200, headers={"content-type": "text/plain"}, content=b"ok")
+
+    await web_connect("https://example.test/start", transport=transport(handler))
+    assert seen == [f"ONE/{VERSION} (+https://one.noxgle.com)"] * 2

@@ -38,7 +38,8 @@ _NESTED_SETTINGS_TYPES = {
               "approvalTools": list},
     "bash": {"showOutput": bool},
     "webConnect": {"timeoutSec": (int, float), "maxResponseBytes": int, "maxOutputChars": int, "maxRedirects": int,
-                   "extractMainContent": bool, "preserveLinks": bool, "preserveCodeBlocks": bool},
+                   "extractMainContent": bool, "preserveLinks": bool, "preserveCodeBlocks": bool,
+                   "userAgent": str},
     "subagents": {"enabled": bool, "maxConcurrent": int, "maxDepth": int, "timeoutSec": (int, float, str, bool, type(None)),
                   "idleTimeoutSec": (int, float, str, bool, type(None)),
                   "maxDurationSec": (int, float, str, bool, type(None))},
@@ -155,6 +156,17 @@ class SettingsCheck(DoctorCheck):
                         invalid = True
                 marker = pruning.get("marker")
                 if isinstance(marker, str) and (not marker.strip() or len(marker.strip()) > 512):
+                    invalid = True
+            # A webConnect.userAgent that the tool itself would reject is a
+            # known-setting value problem, not a type problem: the layer can
+            # hold a valid string that still cannot be sent as a header.
+            web_connect_layer = data.get("webConnect")
+            if isinstance(web_connect_layer, dict) and isinstance(web_connect_layer.get("userAgent"), str):
+                from one.tools.web_connect import validate_web_connect_user_agent
+
+                try:
+                    validate_web_connect_user_agent(web_connect_layer["userAgent"])
+                except ValueError:
                     invalid = True
             for group, name, minimum in (("askUser", "timeoutSec", 0), ("providers", "timeoutSec", 10)):
                 settings = data.get(group)

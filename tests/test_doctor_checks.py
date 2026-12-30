@@ -219,6 +219,12 @@ def test_extensible_maps_merge_like_consumers(tmp_path, monkeypatch):
     ({"subagents": {"maxDurationSec": 10**14}}, True),
     ({"defaultTemperature": None}, False),
     ({"defaultTemperature": 1.3}, True),
+    # A valid string the web_connect validator itself would reject is a value
+    # problem, not a type problem.
+    ({"webConnect": {"userAgent": "MyAgent/1.0"}}, False),
+    ({"webConnect": {"userAgent": "MyAgent/1.0\r\nX-Injected: 1"}}, True),
+    ({"webConnect": {"userAgent": ""}}, True),
+    ({"webConnect": {"userAgent": "a" * 600}}, True),
 ])
 def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting, invalid):
     agent, project = tmp_path / "agent", tmp_path / "project"

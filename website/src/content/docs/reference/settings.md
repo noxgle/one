@@ -150,7 +150,8 @@ See [configuration and security](../guides/configuration-security.md).
     "maxRedirects": 5,
     "extractMainContent": true,
     "preserveLinks": true,
-    "preserveCodeBlocks": true
+    "preserveCodeBlocks": true,
+    "userAgent": "ONE/0.1.192 (+https://one.noxgle.com)"
   },
   "subagents": {
     "enabled": true,

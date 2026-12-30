@@ -192,7 +192,8 @@ Configure web limits in `settings.json` (global/project merge applies):
     "maxRedirects": 5,
     "extractMainContent": true,
     "preserveLinks": true,
-    "preserveCodeBlocks": true
+    "preserveCodeBlocks": true,
+    "userAgent": "MyCustomAgent/1.0"
   }
 }
 ```
@@ -211,7 +212,14 @@ produce errors. `raw` can show invalid JSON source. Missing Content-Type is trea
 as text (binary-looking data is rejected); absent/invalid charset falls back to
 UTF-8 replacement decoding. Empty successful responses are allowed. Proxy
 environment variables are ignored, TLS verification stays enabled, and cookies
-are not forwarded between redirects. URL queries/credentials are redacted in tool
+are not forwarded between redirects, and every request sends the `User-Agent` from
+`webConnect.userAgent`, which defaults to `ONE/<VERSION> (+https://one.noxgle.com)`
+and is never written into your settings file. Surrounding whitespace is trimmed and
+the stored value is sent unchanged on every redirect hop; a value containing CR or LF,
+any other control character (including at the ends), non-ASCII text, or longer than
+512 characters is rejected before the request starts, by the same rule in
+`one config` writes, `one doctor` and the tool itself. URL
+queries/credentials are redacted in tool
 runtime diagnostics and metadata, not necessarily in original conversation input
 or returned document content. Do not put secrets in URLs or prompts.
 

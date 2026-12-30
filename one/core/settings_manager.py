@@ -11,7 +11,7 @@ from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from one.config import get_agent_dir
+from one.config import default_web_connect_user_agent, get_agent_dir
 from one.core.persistence import atomic_write_text, ensure_private_dir, ensure_private_file, load_json_text_safe
 from one.core.temperature import DEFAULT_TEMPERATURE, normalize_temperature
 
@@ -107,6 +107,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
         "extractMainContent": True,
         "preserveLinks": True,
         "preserveCodeBlocks": True,
+        # Derived from the package version so the advertised identity tracks
+        # releases.  Never written into a user's settings file: the default is
+        # applied at read time only.
+        "userAgent": default_web_connect_user_agent(),
     },
     "subagents": {
         "enabled": True,
@@ -1135,11 +1139,14 @@ class SettingsManager:
         bash = self.merged().get("bash", {})
         return bool(bash.get("showOutput", False)) if isinstance(bash, dict) else False
 
-    def get_web_connect_settings(self) -> dict[str, int | float | bool]:
+    def get_web_connect_settings(self) -> dict[str, int | float | bool | str]:
         """Return validated limits for the GET-only ``web_connect`` tool."""
         raw = self.merged().get("webConnect", {})
         if not isinstance(raw, dict):
             raise ValueError("webConnect settings must be an object")
+        # The one source of the User-Agent rule lives with the tool that sends
+        # the header, so the settings layer and the request cannot drift apart.
+        from one.tools.web_connect import validate_web_connect_user_agent
 
         def positive_number(name: str) -> int | float:
             value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
@@ -1170,6 +1177,9 @@ class SettingsManager:
             "extractMainContent": boolean("extractMainContent"),
             "preserveLinks": boolean("preserveLinks"),
             "preserveCodeBlocks": boolean("preserveCodeBlocks"),
+            "userAgent": validate_web_connect_user_agent(
+                raw.get("userAgent", DEFAULT_SETTINGS["webConnect"]["userAgent"])
+            ),
         }
 
     def set_bash_show_output(self, enabled: bool, persist: bool = True) -> None:
@@ -1363,6 +1373,12 @@ class SettingsManager:
             not isinstance(value, int) or isinstance(value, bool) or value <= 0
         ):
             raise ValueError("generation.maxOutputTokens must be a positive integer")
+        if key == "webConnect.userAgent":
+            # Reject an unusable value at write time instead of persisting a
+            # settings file that makes every later web_connect call fail.
+            from one.tools.web_connect import validate_web_connect_user_agent
+
+            value = validate_web_connect_user_agent(value)
         for part in parts:
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part):
                 raise ValueError(f"Invalid config key segment: {part}")

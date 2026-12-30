@@ -14,13 +14,15 @@ import math
 import re
 import zlib
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
 from bs4 import BeautifulSoup
 from markdownify import markdownify
+
+from one.config import default_web_connect_user_agent
 
 _MODES = frozenset({"auto", "raw", "text"})
 _REDIRECT_CODES = frozenset({301, 302, 303, 307, 308})
@@ -33,9 +35,42 @@ _REMOVABLE_SELECTORS = (
 )
 _MAIN_SELECTORS = ("article", "main", "[role='main']", ".post-content", ".entry-content", ".markdown-body")
 
+# Upper bound for a configured ``webConnect.userAgent``.  A User-Agent is a
+# short identity token; an unbounded value would only bloat every request.
+MAX_USER_AGENT_LENGTH = 512
+# Printable ASCII only (RFC 7230 field-value minus obs-text): rejects CR, LF,
+# NUL, any other control character, and non-ASCII text httpx could not encode.
+_USER_AGENT_ALLOWED = re.compile(r"^[\x20-\x7e]+$")
+
 
 class WebConnectError(ValueError):
     """A controlled error safe to expose as a tool failure."""
+
+
+def validate_web_connect_user_agent(value: object) -> str:
+    """Return a single-line ``User-Agent`` header value or raise a controlled error.
+
+    Surrounding whitespace is trimmed; the remaining value is transmitted
+    unchanged.  A control character (CR/LF in particular) is rejected wherever it
+    appears, including at the ends, so a configured value can never inject an
+    extra header into the request and trimming can never launder one.
+    """
+    if not isinstance(value, str):
+        raise WebConnectError("webConnect.userAgent must be a string")
+    if any(ord(char) < 0x20 or ord(char) == 0x7F for char in value):
+        raise WebConnectError(
+            "webConnect.userAgent must contain printable ASCII only (no CR/LF or other control characters)"
+        )
+    agent = value.strip()
+    if not agent:
+        raise WebConnectError("webConnect.userAgent must not be empty")
+    if not _USER_AGENT_ALLOWED.fullmatch(agent):
+        raise WebConnectError(
+            "webConnect.userAgent must contain printable ASCII only (no CR/LF or other control characters)"
+        )
+    if len(agent) > MAX_USER_AGENT_LENGTH:
+        raise WebConnectError(f"webConnect.userAgent must be at most {MAX_USER_AGENT_LENGTH} characters")
+    return agent
 
 
 @dataclass(frozen=True)
@@ -47,6 +82,9 @@ class WebConnectSettings:
     extract_main_content: bool = True
     preserve_links: bool = True
     preserve_code_blocks: bool = True
+    # Resolved per instance so the default always tracks the running package
+    # version instead of an import-time snapshot.
+    user_agent: str = field(default_factory=default_web_connect_user_agent)
 
     @classmethod
     def from_mapping(cls, settings: Mapping[str, Any] | None) -> WebConnectSettings:
@@ -62,6 +100,8 @@ class WebConnectSettings:
             "preserve_links": source.get("preserveLinks", True),
             "preserve_code_blocks": source.get("preserveCodeBlocks", True),
         }
+        if "userAgent" in source:
+            values["user_agent"] = validate_web_connect_user_agent(source["userAgent"])
         try:
             return cls(**values)
         except TypeError as exc:
@@ -111,6 +151,10 @@ def _validate_settings(settings: WebConnectSettings) -> None:
         raise WebConnectError("webConnect.maxRedirects must be a non-negative integer")
     if any(not isinstance(value, bool) for value in (settings.extract_main_content, settings.preserve_links, settings.preserve_code_blocks)):
         raise WebConnectError("webConnect extraction settings must be booleans")
+    # A directly constructed instance must not smuggle a value the validator
+    # would have normalized: the field is compared against its own validated form.
+    if validate_web_connect_user_agent(settings.user_agent) != settings.user_agent:
+        raise WebConnectError("webConnect.userAgent must not have leading or trailing whitespace")
 
 
 def _content_kind(content_type: str) -> str:
@@ -228,7 +272,14 @@ async def _fetch(url: str, settings: WebConnectSettings, transport: httpx.AsyncB
             # This client is deliberately stateless across redirect hops.  In
             # particular, a Set-Cookie response must not affect the next URL.
             client.cookies.clear()
-            request = client.build_request("GET", current, headers={"Accept-Encoding": "gzip, deflate, identity"})
+            request = client.build_request(
+                "GET",
+                current,
+                headers={
+                    "Accept-Encoding": "gzip, deflate, identity",
+                    "User-Agent": settings.user_agent,
+                },
+            )
             try:
                 response = await client.send(request, stream=True)
             except httpx.HTTPError as exc:

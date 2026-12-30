@@ -220,9 +220,13 @@ e.g. `chatgpt.experimentalStableSessionId`, `chatgpt.promptCache.*`).
 **bash** — `bash.showOutput` (default false).
 
 **webConnect** — `webConnect.{timeoutSec,maxResponseBytes,maxOutputChars,
-maxRedirects,extractMainContent,preserveLinks,preserveCodeBlocks}`.
+maxRedirects,extractMainContent,preserveLinks,preserveCodeBlocks,userAgent}`.
 `web_connect` works in Default and Readonly without `bash`. Proxy env ignored,
-TLS enabled, cookies not forwarded between redirects.
+TLS enabled, cookies not forwarded between redirects. `webConnect.userAgent` is the
+HTTP `User-Agent` sent on every request and redirect hop; it defaults to
+`ONE/<VERSION> (+https://one.noxgle.com)` derived from `one/config.py:VERSION` and is
+never written into a settings file. Values with CR/LF, other control characters,
+non-ASCII text or over 512 characters are rejected before the request starts.
 
 **Subagents**
 * `subagents.enabled`, `maxConcurrent`, `maxDepth`, `timeoutSec` (idle alias),
