@@ -31,6 +31,20 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   setting are unchanged; no relay, proxy, dependency or network-routing change is
   introduced, and the client IP and TLS fingerprint are unaffected.
 
+- **Contributor rule: a merged PR must close the issue it completes (#143).**
+  `CONTRIBUTING.md` now states the issue-linkage convention instead of leaving it as an
+  undocumented habit: a PR that finishes an issue carries `Closes #<number>` or
+  `Fixes #<number>` in its body so the merge closes it, and `Refs <issue URL>` is the
+  deliberate non-closing link, usable only when the body says what shipped, what did not,
+  and which issue owns the rest. The same rule appears as an `Issue linkage:` field in the
+  PR-body validation template and as item 7 of the submission checklist. Motivation: PR
+  #129 merged the fix for #123 while linking it as `Refs`, which closes nothing, so a
+  completed `bug` stayed in the open list until it was closed by hand with an explanatory
+  comment. `tests/test_test_suites.py` gained
+  `test_contributing_states_the_issue_linkage_convention` so the rule cannot silently
+  leave the file. Contributor guidance only: no behavior, CLI, settings, event, or API
+  change, and no version bump.
+
 - **Task DAG #109 - detect nodes racing over shared files.** Declared dependencies
   order nodes, not files, so a node with no dependency on a writer could review a
   version a concurrent sibling was still replacing and its findings were copied
