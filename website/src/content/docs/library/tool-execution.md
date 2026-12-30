@@ -31,6 +31,24 @@ call, the original `toolCallId` correlation, and a replay in the order the
 provider asked for the calls. A text-only response with a single tool call is
 unchanged.
 
+### What the model is told
+
+The shared prompt follows the same split (#135). When the active provider
+declares native tool calling (`supports_native_tools`), the prompt allows
+several independent tool calls in one assistant response and encourages batching
+independent reads and lookups when useful. It does not promise concurrency:
+only an all-`parallel_safe` batch may overlap under `tools.maxParallelCalls`,
+serial, mutating, MCP, extension and undeclared calls keep their restrictions,
+and abort, budget, approval and renderer gates still apply. Dependent calls must
+wait for the result of the earlier call, and `finish`, `ask_user` and
+`request_parent_input` must be the only call in a response.
+
+The text-only JSON fallback keeps its single-dict contract, because that parser
+still accepts exactly one tool call per response. The choice lives in
+`one/resources/resource_loader.py` (`_apply_prompt_placeholders`) and is passed
+by `AgentSession._build_runtime_system_prompt`, so the default prompt and the
+preset tool protocol cannot disagree about the active mode.
+
 ## Bounded parallel execution of a safe batch
 
 Batched calls used to run one after another, so two independent reads paid the
@@ -263,6 +281,10 @@ expected; run the change in a fresh process to see it take effect.
   `one/resources/resource_loader.py`, injected through `_apply_prompt_placeholders`
   into `_BASE_PROMPT` (`RESOURCE CONTROL`) and `_PRESET_TOOL_PROTOCOL`, so a
   replacement preset role and the default prompt cannot diverge on this rule.
+  The same injection selects the tool-call protocol block (native multi-call vs
+  text-only single JSON dict) from the provider capability; tests cover both
+  modes, the preset protocol and the legacy loader fallbacks in
+  `tests/test_resource_loader.py`.
 - Generated inventories: [Built-in tools reference](../reference/tools.md) lists
   the declared policy per tool, and [Settings reference](../reference/settings.md)
   lists the default.

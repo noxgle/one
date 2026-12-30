@@ -8,6 +8,33 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Shared prompt aligned with native multi-call batching (#135).** The model-facing
+  instructions used to tell every model to emit exactly ONE tool call per response
+  and that execution order equals the order of its responses, contradicting the
+  native tool batching and bounded parallel dispatch from #98. Both shared prompt
+  locations (`_BASE_PROMPT` in `one/resources/resource_loader.py` and
+  `_PRESET_TOOL_PROTOCOL`) now select their tool-call block from one injected
+  policy: `DefaultResourceLoader.get_system_prompt(..., native_tool_calling=...)`
+  is driven by the active provider's `supports_native_tools`, and
+  `AgentSession._build_runtime_system_prompt` passes that flag (falling back
+  through older loader signatures). Native mode allows several independent tool
+  calls in one assistant response, encourages batching independent reads/lookups
+  when useful (optional, not a requirement), keeps dependent calls sequential by
+  waiting for the result, restates that only an all-`parallel_safe` batch may run
+  concurrently under `tools.maxParallelCalls` with abort, budget, approval and
+  renderer gates unchanged, and keeps `finish`, `ask_user` and
+  `request_parent_input` alone in a response. The text-only JSON fallback keeps
+  its existing single-dict contract byte-for-byte (and its strict-JSON wording),
+  so smaller/non-native models are not asked for output the parser cannot read.
+  The shared managed-process policy also states that a tracked `bash`
+  background group is owned and cleaned up at the session boundary while
+  `spawn_subagent` and Task DAG tools run independent agent work, not arbitrary
+  tool calls or persistent shell processes. The `# MCP Tools` section and the
+  tool-list heading in `_BASE_PROMPT` follow the same selection, so native mode
+  no longer tells the model to print tool calls as `{"name": ..., "args": ...}`
+  JSON while the text-only fallback keeps that wording. No runtime execution
+  policy, tool schema, event or parser contract changed.
+
 - **web_connect identifies ONE by default (#125).** Every request the built-in
   `web_connect` tool makes now sends
   `User-Agent: ONE/<VERSION> (+https://one.noxgle.com)`, with the version read from
