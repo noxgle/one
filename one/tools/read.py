@@ -12,6 +12,18 @@ from pathlib import Path
 
 from .common import resolve_to_cwd, truncate_head
 
+#: Byte bound for the read-time content fingerprint (#109).  It lives next to
+#: the reader that computes it so the registered `read` body and the Task DAG
+#: file ledger cannot drift apart on the bound (#119).
+MAX_READ_SNAPSHOT_BYTES = 8 * 1024 * 1024
+
+#: Internal result channel for that fingerprint.  The registered `read` body
+#: returns the snapshot it computed together with the model-visible result,
+#: under this key; `AgentSession` pops it before the result reaches payloads,
+#: evidence, or provider context.  It is not a tool argument and never appears
+#: in a tool result (#119).
+READ_SNAPSHOT_RESULT_KEY = "_readSnapshot"
+
 
 def _read_tool(
     cwd: str,
@@ -100,18 +112,26 @@ def _read_tool(
     return result, snapshot
 
 
-def read_tool(cwd: str, path: str, offset: int | None = None, limit: int | None = None) -> dict:
-    result, _ = _read_tool(cwd, path, offset, limit, max_snapshot_bytes=None)
-    return result
-
-
-def read_tool_with_snapshot(
+def read_tool(
     cwd: str,
     path: str,
     offset: int | None = None,
     limit: int | None = None,
     *,
-    max_snapshot_bytes: int,
-) -> tuple[dict, dict | None]:
-    """Read a text file and fingerprint the exact bytes used for its response."""
-    return _read_tool(cwd, path, offset, limit, max_snapshot_bytes=max_snapshot_bytes)
+    max_snapshot_bytes: int | None = MAX_READ_SNAPSHOT_BYTES,
+) -> dict:
+    """Read a text file and fingerprint the exact bytes the response shows.
+
+    This is the body `one/tools/index.py` registers as the `read` tool and the
+    body `AgentSession._execute_tool_by_name` executes: replacing the registered
+    `ToolDef.fn` is what replaces what runs (#119).
+
+    The fingerprint is carried in the returned dict under
+    ``READ_SNAPSHOT_RESULT_KEY``.  Only bounded regular files are fingerprinted,
+    and the caller removes the key: it is an internal channel, never part of a
+    tool result the model, the TUI, or evidence ever sees.
+    """
+    result, snapshot = _read_tool(cwd, path, offset, limit, max_snapshot_bytes=max_snapshot_bytes)
+    if snapshot is not None:
+        result[READ_SNAPSHOT_RESULT_KEY] = snapshot
+    return result

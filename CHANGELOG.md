@@ -24,7 +24,18 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   not-yet-dispatched fan-in node in its prompt while pinning each upstream artifact
   as `ref`/`kind`/`sha256`/`mtime` instead of a bare path. Observational only: no
   node is serialized, no dispatch is blocked, and no task status, retry disposition
-  or outcome changes.
+  or outcome changes. The read fingerprint now travels on the registered
+  `ToolDef.fn` seam rather than a private import inside `AgentSession` (#119):
+  `one/tools/read.py:read_tool` is both the registered `read` body and the
+  snapshot-capable one, it returns the fingerprint under the internal
+  `READ_SNAPSHOT_RESULT_KEY` channel that `AgentSession` removes before the
+  result reaches a payload, evidence or the provider, and the byte bound is
+  declared once next to the reader and re-exported by the ledger. Replacing
+  `all_tools["read"].fn` again replaces what actually runs, so the
+  worker-thread, off-event-loop and lifecycle contracts in
+  `tests/test_agent_tool_calls.py` and `tests/test_progress_summary.py` cover
+  `read` like the rest of the read-only family instead of leaving the
+  registered function unused.
 
 - **Stable prompt cache for every provider (#112, follow-up to #93/#108).** The Active
   Plan and Current Date no longer rewrite the system prompt for non-Codex adapters, so

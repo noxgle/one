@@ -24,6 +24,7 @@ from one.core.task_graph_files import (
     CONFLICT_STALE_READ,
     CONFLICT_SUPERSEDED_WRITE,
     MAX_FILE_CONFLICTS,
+    MAX_READ_SNAPSHOT_BYTES,
     READ_ARTIFACT_KIND,
     conflicts_for_task,
     dependency_closure,
@@ -31,10 +32,28 @@ from one.core.task_graph_files import (
     normalize_file_ref,
 )
 from one.core.task_graph_metrics import graph_diagnostics
+from one.tools.index import all_tools
 
 STALE_SHA = hashlib.sha256(b"spec wrote this out of scope").hexdigest()
 FINAL_SHA = hashlib.sha256(b"impl-seg produced this").hexdigest()
 SIMPLE_SHA = hashlib.sha256(b"impl-sieve produced this").hexdigest()
+
+
+def test_the_registered_read_body_is_the_snapshot_capable_one() -> None:
+    """Issue #119: `read` has one body, and it is the one dispatch executes.
+
+    Before this fix `AgentSession` imported a snapshot-capable helper directly
+    while `one/tools/index.py` advertised a different function, so the
+    registered `ToolDef.fn` was dead code for `read` and the worker-thread /
+    progress-summary contracts could not intercept it.
+    """
+    from one.tools.read import MAX_READ_SNAPSHOT_BYTES as READ_BOUND
+    from one.tools.read import read_tool
+
+    assert all_tools["read"].fn is read_tool
+    # One byte bound shared by the reader and this ledger, not two copies.
+    assert MAX_READ_SNAPSHOT_BYTES is READ_BOUND
+
 
 # Same shape as the issue timeline: impl-seg runs 1300-1650, audit runs 1350-1570
 # (entirely inside impl-seg's window) and reads the file impl-seg is replacing.
@@ -458,14 +477,17 @@ async def test_read_tool_records_the_content_identity_it_actually_saw(
         return handle
 
     worker_threads: list[int] = []
-    original_read = read_module.read_tool_with_snapshot
+    # Issue #119: patch the registered dispatch seam itself.  `AgentSession`
+    # executes `all_tools["read"].fn`, so intercepting there is what proves the
+    # read runs off the caller's thread and still records its own fingerprint.
+    original_read = all_tools["read"].fn
 
     def track_worker(*args: Any, **kwargs: Any):
         worker_threads.append(threading.get_ident())
         return original_read(*args, **kwargs)
 
     monkeypatch.setattr(Path, "open", replace_after_open)
-    monkeypatch.setattr(read_module, "read_tool_with_snapshot", track_worker)
+    monkeypatch.setattr(all_tools["read"], "fn", track_worker)
     caller_thread = threading.get_ident()
     result = await agent._execute_tool_by_name("read", {"path": "repo/seg.py"})
 
@@ -473,6 +495,8 @@ async def test_read_tool_records_the_content_identity_it_actually_saw(
     assert worker_threads and worker_threads[0] != caller_thread
     assert "version one" in result["content"][0]["text"]
     assert target.read_text() == "version two"
+    # The internal fingerprint channel never reaches the tool result (#119).
+    assert read_module.READ_SNAPSHOT_RESULT_KEY not in result
 
     snapshots = agent.read_snapshots()
     assert len(snapshots) == 1
