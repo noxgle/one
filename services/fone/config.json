@@ -31,6 +31,7 @@
   "rate_limit": {
     "prompts": 30,
     "default": 300,
+    "auth": 30,
     "window": 60.0
   }
 }

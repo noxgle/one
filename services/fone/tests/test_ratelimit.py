@@ -1,6 +1,9 @@
 """Testy rate-limitu, nagłówków limitów, /metrics i capu długości promptu."""
 from __future__ import annotations
 
+import hashlib
+from types import SimpleNamespace
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -15,16 +18,30 @@ from fone.models import (
     PromptRequestStream,
 )
 from fone.ratelimit import (
+    AUTH_SCOPE,
     DEFAULT_SCOPE,
     PROMPT_SCOPE,
     RateLimiter,
+    auth_failure_guard,
     build_metrics_router,
     classify_request,
+    client_identity,
     install_rate_limit,
 )
 
 _SESSION_ID = "a" * 32
 _PROMPT_URL = f"/v1/sessions/{_SESSION_ID}/prompts"
+#: Adres klienta, który `TestClient` podstawia domyślnie — testy budżetu `auth`
+#: muszą go znać, żeby sprawdzić, który kubełek został użyty.
+_TEST_CLIENT_HOST = "testclient"
+
+
+def _fake_request(host: str | None, headers: dict[str, str] | None = None):
+    """Minimalny obiekt requesta do testu `client_identity` (bez aplikacji)."""
+    return SimpleNamespace(
+        client=SimpleNamespace(host=host) if host is not None else None,
+        headers=headers or {},
+    )
 
 
 class FakeClock:
@@ -44,15 +61,22 @@ def _client(
     *,
     prompt_limit: int = 2,
     default_limit: int = 10,
+    auth_limit: int = 30,
     window_seconds: float = 60.0,
     keys: list[str] | None = None,
     clock: FakeClock | None = None,
+    client_host: str = _TEST_CLIENT_HOST,
 ) -> tuple[TestClient, RateLimiter, FakeClock]:
-    """Zbuduj aplikację z limiterem, stubami endpointów i opcjonalnym auth."""
+    """Zbuduj aplikację z limiterem, stubami endpointów i opcjonalnym auth.
+
+    Wiring jest identyczny jak w `fone/main.py`: limiter instalowany przed
+    auth, a auth dostaje `auth_failure_guard` (issue #71).
+    """
     clock = clock or FakeClock()
     limiter = RateLimiter(
         prompt_limit=prompt_limit,
         default_limit=default_limit,
+        auth_limit=auth_limit,
         window_seconds=window_seconds,
         time_func=clock,
     )
@@ -64,7 +88,7 @@ def _client(
     keys_provider = (lambda: keys) if keys is not None else (lambda: [])
     install_rate_limit(app, limiter=limiter, keys_provider=keys_provider)
     if keys is not None:
-        install_auth(app, keys_provider=lambda: keys)
+        install_auth(app, keys_provider=lambda: keys, on_auth_failure=auth_failure_guard(limiter))
     app.include_router(build_metrics_router(limiter))
 
     @app.post("/v1/sessions/{session_id}/prompts")
@@ -87,7 +111,7 @@ def _client(
     async def health() -> dict:
         return {"status": "healthy"}
 
-    return TestClient(app), limiter, clock
+    return TestClient(app, client=(client_host, 12345)), limiter, clock
 
 
 # ── Limity i nagłówki ─────────────────────────────────────────────────────
@@ -137,10 +161,164 @@ def test_limit_is_per_api_key() -> None:
     assert client.post(_PROMPT_URL, headers=other).status_code == 200
 
 
-def test_unauthorized_requests_are_not_rate_limited() -> None:
-    client, _, _ = _client(prompt_limit=1, keys=["k1"])
+# ── Budget odrzuconego auth (issue #71) ───────────────────────────────
+
+
+def test_auth_failures_are_bounded_per_client_ip() -> None:
+    """Rotacja błędnych tokenów nie może być całkowicie nielimitowana (issue #71).
+
+    Przed poprawką 50 różnych błędnych kluczy dawało 50 x 401 i zero liczników w
+    limiterze; teraz adres klienta wyczerpuje budżet `auth` i dostaje 429.
+    """
+    client, limiter, _ = _client(prompt_limit=1, keys=["k1"], auth_limit=3)
+
+    codes = [
+        client.post(_PROMPT_URL, headers={"Authorization": f"Bearer wrong-{i}"}).status_code
+        for i in range(6)
+    ]
+    assert codes == [401, 401, 401, 429, 429, 429]
+
+    blocked = client.post(_PROMPT_URL, headers={"Authorization": "Bearer wrong-999"})
+    assert blocked.json()["error"]["code"] == "rate_limited"
+    assert int(blocked.headers["Retry-After"]) >= 1
+    assert blocked.headers["X-RateLimit-Limit"] == "3"
+    assert blocked.headers["X-RateLimit-Remaining"] == "0"
+    assert limiter.limit_for(AUTH_SCOPE) == 3
+
+
+def test_repeated_same_wrong_key_is_also_bounded() -> None:
+    """Ten sam zły klucz powtarzany w kółko też musi trafiać w limit."""
+    client, _, _ = _client(keys=["k1"], auth_limit=2)
+
+    headers = {"Authorization": "Bearer guess-same"}
+    assert client.post(_PROMPT_URL, headers=headers).status_code == 401
+    assert client.post(_PROMPT_URL, headers=headers).status_code == 401
+    assert client.post(_PROMPT_URL, headers=headers).status_code == 429
+
+
+def test_auth_budget_does_not_touch_the_valid_key_budget() -> None:
+    """Budżet `auth` jest osobny: 401 nie zdejmuje nic z budżetu poprawnego klucza.
+
+    To cel architektury warstw (auth jako warstwa zewnętrzna) — poprawka go
+    zachowuje, tylko dokłada limit liczony po adresie klienta.
+    """
+    headers = {"Authorization": "Bearer k1"}
+    client, limiter, _ = _client(prompt_limit=2, keys=["k1"], auth_limit=2)
+
+    assert client.post(_PROMPT_URL, headers=headers).status_code == 200
+    assert client.post(_PROMPT_URL, headers=headers).status_code == 200
+
+    # Atak idzie z tego samego adresu, który ma poprawny klucz.
+    for token in ("wrong-a", "wrong-b"):
+        assert client.post(
+            _PROMPT_URL, headers={"Authorization": f"Bearer {token}"}
+        ).status_code == 401
+    assert client.post(
+        _PROMPT_URL, headers={"Authorization": "Bearer wrong-c"}
+    ).status_code == 429
+
+    # Budżet poprawnego klucza (`prompts`) zużyły dokładnie dwa poprawne prompty,
+    # a budżet `auth` — dwa odrzucone tokeny. Kubełki się nie przenikają.
+    key_bucket = (f"key:{hashlib.sha256(b'k1').hexdigest()}", PROMPT_SCOPE)
+    auth_bucket = (f"ip:{_TEST_CLIENT_HOST}", AUTH_SCOPE)
+    assert len(limiter._buckets[key_bucket]) == 2
+    assert len(limiter._buckets[auth_bucket]) == 2
+
+
+def test_auth_budget_is_per_ip_so_other_clients_are_unaffected() -> None:
+    """Budżet jest liczony po adresie: ofiara ataku nie traci dostępu."""
+    attacker, _, _ = _client(keys=["k1"], auth_limit=1, client_host="198.51.100.7")
+    victim, _, _ = _client(keys=["k1"], auth_limit=1, client_host="203.0.113.9")
+
+    assert attacker.get("/v1/jobs", headers={"Authorization": "Bearer nope"}).status_code == 401
+    assert attacker.get("/v1/jobs", headers={"Authorization": "Bearer nope"}).status_code == 429
+    assert victim.get("/v1/jobs", headers={"Authorization": "Bearer nope"}).status_code == 401
+
+
+def test_auth_budget_slides_after_window_expiry() -> None:
+    client, _, clock = _client(keys=["k1"], auth_limit=1)
+
+    assert client.post(_PROMPT_URL).status_code == 401
+    assert client.post(_PROMPT_URL).status_code == 429
+
+    clock.advance(60.1)
+    assert client.post(_PROMPT_URL).status_code == 401
+
+
+def test_auth_budget_zero_keeps_previous_behavior() -> None:
+    """`auth_limit=0` (`FONE_RATE_LIMIT_AUTH=0`) wyłącza limit 401 bez zmian."""
+    client, _, _ = _client(keys=["k1"], auth_limit=0)
+
+    for _ in range(5):
+        response = client.post(_PROMPT_URL)
+        assert response.status_code == 401
+        assert "X-RateLimit-Limit" not in response.headers
+
+
+def test_dev_mode_has_no_auth_budget_because_auth_is_off() -> None:
+    """W trybie dev nie ma 401, więc budżet `auth` nie jest używany."""
+    client, limiter, _ = _client(keys=[], auth_limit=1)
+
+    assert client.post(
+        _PROMPT_URL, headers={"Authorization": "Bearer whatever"}
+    ).status_code == 200
+    assert limiter.metrics_text().count('scope="auth"') == 2
+    assert 'fone_rate_limit_allowed_total{scope="auth"} 0' in limiter.metrics_text()
+    assert 'fone_rate_limit_rejected_total{scope="auth"} 0' in limiter.metrics_text()
+
+
+def test_auth_budget_is_visible_in_metrics() -> None:
+    """Metryki muszą pokazywać presję brute-force (issue #71)."""
+    client, _, _ = _client(keys=["k1"], auth_limit=2)
+
+    assert client.post(_PROMPT_URL).status_code == 401
+    assert client.post(_PROMPT_URL).status_code == 401
+    assert client.post(_PROMPT_URL).status_code == 429
+
+    text = client.get("/metrics", headers={"Authorization": "Bearer k1"}).text
+    assert 'fone_rate_limit_allowed_total{scope="auth"} 2' in text
+    assert 'fone_rate_limit_rejected_total{scope="auth"} 1' in text
+
+
+def test_public_health_probes_do_not_consume_the_auth_budget() -> None:
+    """Probe `/health` nie marnują budżetu `auth` (liveness musi zostać publiczne)."""
+    client, _, _ = _client(keys=["k1"], auth_limit=1)
+
+    for _ in range(4):
+        assert client.get("/health").status_code == 200
+        assert client.head("/health/").status_code == 200
+
+    # Budżet (1) jest nietknięty — pierwsze błędne auth nadal daje 401, nie 429.
+    assert client.get("/v1/jobs").status_code == 401
+
+
+def test_localhost_metrics_scrape_does_not_consume_the_auth_budget() -> None:
+    """`/metrics` z localhosta bez klucza to dozwolony scrape, nie odrzucone auth."""
+    client, _, _ = _client(keys=["k1"], auth_limit=1, client_host="127.0.0.1")
+
     for _ in range(3):
-        assert client.post(_PROMPT_URL).status_code == 401
+        assert client.get("/metrics").status_code == 200
+
+    # Cały budżet (1) został dla naprawdę odrzuconej próby.
+    headers = {"Authorization": "Bearer nope"}
+    assert client.get("/v1/jobs", headers=headers).status_code == 401
+    assert client.get("/v1/jobs", headers=headers).status_code == 429
+
+
+def test_unauthenticated_metrics_attempt_counts_as_a_failed_auth() -> None:
+    """Scrape `/metrics` bez klucza spoza localhosta to też odrzucone auth."""
+    client, _, _ = _client(keys=["k1"], auth_limit=1)
+
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics").status_code == 429
+
+
+def test_client_identity_ignores_the_token_and_uses_the_ip() -> None:
+    """`client_identity` nie zależy od tokena — w tym cały sens tego budżetu."""
+    first = _fake_request("198.51.100.7")
+    second = _fake_request("198.51.100.7", {"authorization": "Bearer something-else"})
+    assert client_identity(first) == client_identity(second) == "ip:198.51.100.7"
+    assert client_identity(_fake_request(None)) == "ip:unknown"
 
 
 def test_dev_mode_ignores_bearer_for_identity() -> None:

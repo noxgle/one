@@ -153,7 +153,7 @@ Pełna lista zmiennych i opisów znajduje się w docstringu `fone/config.py` (to
 | `FONE_MAX_MESSAGE_BYTES` | 32768 | Limit promptu w UTF-8 |
 | `FONE_MAX_TRANSCRIPT_BYTES` | 5 MB | Limit transkryptu (0 = bez zapisu) |
 | `FONE_IDEMPOTENCY_TTL` | 86400 s | Retencja `Idempotency-Key` |
-| `FONE_RATE_LIMIT_PROMPTS` / `_DEFAULT` / `_WINDOW` | 30 / 300 / 60 s | Rate limit; 0 = bez limitu |
+| `FONE_RATE_LIMIT_PROMPTS` / `_DEFAULT` / `_AUTH` / `_WINDOW` | 30 / 300 / 30 / 60 s | Rate limit; 0 = bez limitu. `_AUTH` liczy odrzucone 401 po adresie klienta |
 
 `config.json` obsługuje klucze najwyższego poziomu (`max_concurrent_tasks`, `command_timeout`, `log_level`, `log_format`, `data_dir`, `idempotency_ttl`, `job_event_flush_interval`) oraz sekcje `timeouts`, `limits`, `http`, `rate_limit`. Nieznane klucze są ignorowane.
 
@@ -332,7 +332,7 @@ deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzen
 | Job wisi | `GET /v1/jobs?status=running`, logi po `job_id`, `POST /v1/jobs/{id}/abort` |
 | Worker crash-loop | Logi `fone.worker`, `one --version`, katalog `/data/one-home`; `error.message` joba ma przyczynę z stderr procesu |
 | 401 | Ustaw `FONE_API_KEYS`; klucze są czytane per żądanie |
-| 429 | Rate limit; zwiększ `FONE_RATE_LIMIT_*` lub odczekaj okno |
+| 429 | Rate limit; zwiększ `FONE_RATE_LIMIT_*` lub odczekaj okno. Po serii 401 z tego samego adresu: budżet `auth` (`FONE_RATE_LIMIT_AUTH`) |
 | 413 | Zmniejsz body albo zwiększ `FONE_MAX_BODY_BYTES` |
 | Dużo logów | `FONE_LOG_LEVEL=WARNING`; JSON i tak filtruje się po `job_id` |
 

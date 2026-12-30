@@ -49,6 +49,7 @@ def test_defaults_without_config_file(tmp_path: Path) -> None:
     assert config.event_flush_interval == 1.0
     assert config.rate_limit_prompts == 30
     assert config.rate_limit_default == 300
+    assert config.rate_limit_auth == 30
     assert config.rate_limit_window == 60.0
 
 
@@ -79,7 +80,7 @@ def test_env_overrides_config_file_and_nested_sections(tmp_path: Path) -> None:
             "timeouts": {"accept_timeout": 3.0, "job_wallclock_max": 60.0},
             "limits": {"max_sessions": 2, "max_message_bytes": 1024},
             "http": {"port": 9000, "cors_origins": ["https://a.example"]},
-            "rate_limit": {"prompts": 5, "window": 30.0},
+            "rate_limit": {"prompts": 5, "auth": 9, "window": 30.0},
         },
     )
 
@@ -90,6 +91,7 @@ def test_env_overrides_config_file_and_nested_sections(tmp_path: Path) -> None:
             "FONE_PORT": "9100",
             "FONE_MAX_SESSIONS": "3",
             "FONE_RATE_LIMIT_PROMPTS": "7",
+            "FONE_RATE_LIMIT_AUTH": "4",
         },
     )
 
@@ -101,6 +103,7 @@ def test_env_overrides_config_file_and_nested_sections(tmp_path: Path) -> None:
     assert config.timeouts.accept_timeout == 3.0
     assert config.timeouts.job_wallclock_max == 60.0
     assert config.rate_limit_prompts == 7
+    assert config.rate_limit_auth == 4
     assert config.rate_limit_window == 30.0
 
 

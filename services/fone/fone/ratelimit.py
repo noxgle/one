@@ -3,7 +3,11 @@
 Założenia:
 - Limit liczony per tożsamość: hash klucza API (gdy Bearer obecny) albo adres
   klienta (tryb dev). Surowy klucz nie jest przechowywany w pamięci.
-- Dwa poziomy: ``prompts`` (kosztowne promptowanie) i ``default`` (reszta).
+- Trzy poziomy: ``prompts`` (kosztowne promptowanie), ``default`` (reszta) i
+  ``auth`` (żądania odrzucone przez warstwę uwierzytelniania).
+- Zakres ``auth`` jest liczony wyłącznie po adresie klienta (issue #71): bez
+  tego budżetu rotacja błędnych tokenów Bearer była całkowicie nielimitowana i
+  niewidoczna w metrykach, a budżet poprawnego klucza pozostawał nietknięty.
 - ``/health`` i ``/metrics`` są zwolnione z limitu (probes/monitoring).
 - Okno przesuwne: każdy wpis to timestamp żądania; stare wpisy są usuwane.
 - Stan jest per-proces (przy wielu workerach uvicorna limity nie sumują się).
@@ -20,14 +24,16 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 
 from .auth import parse_bearer
 from .errors import CODE_RATE_LIMITED, error_response
 
 PROMPT_SCOPE = "prompts"
 DEFAULT_SCOPE = "default"
-SCOPES = (PROMPT_SCOPE, DEFAULT_SCOPE)
+#: Żądania odrzucone przez auth (401/429): kubełek per adres klienta (issue #71).
+AUTH_SCOPE = "auth"
+SCOPES = (PROMPT_SCOPE, DEFAULT_SCOPE, AUTH_SCOPE)
 
 _PROMPT_PATH_RE = re.compile(r"^/v1/sessions/[0-9a-f]{32}/prompts$")
 _LEGACY_PROMPT_PATHS = frozenset({"/prompt", "/prompt/stream"})
@@ -73,6 +79,16 @@ def classify_request(method: str, path: str) -> str:
     return DEFAULT_SCOPE
 
 
+def client_identity(request: Request) -> str:
+    """Wyznacz tożsamość niezależną od tokena: adres klienta.
+
+    Używane dla zakresu ``auth`` (issue #71): identyczność atakującego wynika z
+    adresu, nie z tokena, którego właśnie zgaduje.
+    """
+    host = request.client.host if request.client else "unknown"
+    return f"ip:{host}"
+
+
 def request_identity(
     request: Request,
     keys_provider: Callable[[], Sequence[str]] | None = None,
@@ -100,11 +116,13 @@ class RateLimiter:
         *,
         prompt_limit: int = 30,
         default_limit: int = 300,
+        auth_limit: int = 30,
         window_seconds: float = 60.0,
         time_func: Callable[[], float] | None = None,
     ) -> None:
         self.prompt_limit = max(0, int(prompt_limit))
         self.default_limit = max(0, int(default_limit))
+        self.auth_limit = max(0, int(auth_limit))
         self.window_seconds = max(1.0, float(window_seconds))
         self._time = time_func or time.time
         self._buckets: dict[tuple[str, str], deque[float]] = {}
@@ -113,14 +131,18 @@ class RateLimiter:
 
     def limit_for(self, scope: str) -> int:
         """Limit dla zakresu (0 = bez limitu)."""
-        return self.prompt_limit if scope == PROMPT_SCOPE else self.default_limit
+        if scope == PROMPT_SCOPE:
+            return self.prompt_limit
+        if scope == AUTH_SCOPE:
+            return self.auth_limit
+        return self.default_limit
 
     def check(self, identity: str, scope: str) -> RateLimitResult:
         """Sprawdź i ewidencjonuj jedno żądanie.
 
         Args:
-            identity: Wynik ``request_identity`` (hash klucza lub IP).
-            scope: ``prompts`` albo ``default``.
+            identity: Wynik ``request_identity`` albo ``client_identity``.
+            scope: ``prompts``, ``default`` albo ``auth``.
 
         Returns:
             Wynik z limitem, pozostałym budżetem i czasem resetu.
@@ -182,7 +204,8 @@ class RateLimiter:
     def metrics_text(self) -> str:
         """Zwróć metryki w formacie tekstowym Prometheusa."""
         lines = [
-            "# HELP fone_rate_limit_allowed_total Liczba przepuszczonych żądań.",
+            "# HELP fone_rate_limit_allowed_total Liczba żądań przepuszczonych "
+            "(dla zakresu auth: nieudanych prób, które nadal dostały 401).",
             "# TYPE fone_rate_limit_allowed_total counter",
         ]
         for scope in SCOPES:
@@ -220,6 +243,40 @@ def _apply_headers(response, result: RateLimitResult) -> None:
     response.headers["X-RateLimit-Reset"] = str(result.reset_at)
 
 
+def auth_failure_guard(
+    limiter: RateLimiter,
+) -> Callable[[Request], JSONResponse | None]:
+    """Zbuduj decyzję o żądaniu odrzuconym przez warstwę auth (issue #71).
+
+    Limiter jest warstwą wewnętrzną względem auth, więc żądania z błędnym
+    kluczem nigdy do niego nie docierają: bez tej funkcji 401 były całkowicie
+    nielimitowane, a rotacja tokenów nie tworzyła nawet kubełka. Budżet
+    ``auth`` jest liczony po adresie klienta (nie po tokenie), więc nie
+    zdejmuje nic z budżetu poprawnego klucza.
+
+    Args:
+        limiter: Ten sam limiter, którego liczniki trafiają do ``/metrics``.
+
+    Returns:
+        Funkcję wywoływaną przez auth tuż przed odpowiedzią 401. Zwraca
+        ``None``, gdy żądanie może nadal dostać 401, albo odpowiedź 429 z
+        ``Retry-After``, gdy adres klienta wyczerpał budżet w tym oknie.
+    """
+
+    def guard(request: Request) -> JSONResponse | None:
+        result = limiter.check(client_identity(request), AUTH_SCOPE)
+        if result.allowed:
+            return None
+        response = error_response(
+            429, CODE_RATE_LIMITED, "Too many failed authentication attempts"
+        )
+        _apply_headers(response, result)
+        response.headers["Retry-After"] = str(result.retry_after)
+        return response
+
+    return guard
+
+
 def install_rate_limit(
     app: FastAPI,
     limiter: RateLimiter | None = None,
@@ -229,7 +286,9 @@ def install_rate_limit(
     """Zainstaluj middleware rate-limitu.
 
     Ważne: wywołaj PRZED ``install_auth`` — auth ma być warstwą zewnętrzną,
-    żeby odrzucone 401 nie zużywały budżetu klucza/IP.
+    żeby odrzucone 401 nie zużywały budżetu klucza/IP. Odrzucenia auth są
+    limitowane osobno: podaj wynik ``auth_failure_guard(limiter)`` jako
+    ``on_auth_failure`` dla ``install_auth`` (issue #71).
 
     Args:
         app: Aplikacja FastAPI.

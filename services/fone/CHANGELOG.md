@@ -160,6 +160,32 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ### Fixed
 
+- **Odmowa uwierzytelniania nie była poza limitem** (issue #71). Auth jest
+  warstwą zewnętrzną względem rate-limitu (`install_rate_limit` przed
+  `install_auth`), więc żądanie odrzucone przez 401 nigdy nie docierało do
+  limitera: 50 różnych błędnych kluczy Bearer dawało 50 x 401, zero 429 i zero
+  liczników (`fone_rate_limit_tracked_buckets 1` = tylko poprawny klucz), a
+  powtarzanie tego samego błędnego klucza też było nielimitowane. Poprawka nie
+  zmienia kolejności warstw i nie zdejmuje nic z budżetu poprawnego klucza:
+  `fone/auth.py` dostaje opcjonalny zaczep `on_auth_failure`, a `fone/main.py`
+  podaje mu `auth_failure_guard(rate_limiter)` — osobny zakres `auth`
+  (`AUTH_SCOPE`) liczony wyłącznie po adresie klienta (`client_identity`), z
+  `Retry-After` i nagłówkami `X-RateLimit-*` po wyczerpaniu okna. Konfiguracja:
+  `FONE_RATE_LIMIT_AUTH` / `rate_limit.auth` (domyślnie 30 / okno; `0` wyłącza
+  limit i zachowuje dotychczasowe zachowanie 401). Presja brute-force jest teraz
+  widoczna w `/metrics` jako `fone_rate_limit_allowed_total` i
+  `fone_rate_limit_rejected_total` z etykietą `scope="auth"` — wcześniej te
+  liczniki dowodziły, że atak jest niewidoczny.
+  `tests/test_ratelimit.py::test_unauthorized_requests_are_not_rate_limited`
+  zamykał tę lukę (asercja: 3 x 401 bez limitu); został zastąpiony dwunastoma
+  testami budżetu `auth` (per-IP, ten sam zły klucz, osobność od budżetu
+  poprawnego klucza, izolacja adresów klientów, przesuwne okno, `0` = bez zmian,
+  widoczność w metrykach, `client_identity` niezależny od tokena, oraz to, że
+  `GET/HEAD /health` i dozwolony scrape `/metrics` z localhosta nie marnują tego
+  budżetu, a scrape `/metrics` bez klucza spoza localhosta jest nim objęty).
+  Publiczne kontrakty HTTP i OpenAPI bez zmian: `/metrics` nie wchodzi do OpenAPI,
+  a kody odpowiedzi istniejących operacji pozostały identyczne.
+
 - **Anulowanie oczekującego joba przy użyciu SQLite** (issue #69). Job anulowany
   w kolejce sesji lub podczas oczekiwania na globalny semafor pozostaje w stanie
   `aborted`. Jego prompt nie trafia do workera.

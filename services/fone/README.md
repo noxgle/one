@@ -370,6 +370,7 @@ Pełne opisy znajdują się w docstringu `fone/config.py`. Poniżej najważniejs
 | `FONE_JOB_EVENT_FLUSH_INTERVAL` | `1.0` s | Interwał flushowania eventów joba |
 | `FONE_RATE_LIMIT_PROMPTS` | `30` / okno | Limit promptów; `0` wyłącza |
 | `FONE_RATE_LIMIT_DEFAULT` | `300` / okno | Limit pozostałych żądań; `0` wyłącza |
+| `FONE_RATE_LIMIT_AUTH` | `30` / okno | Limit odrzuconych prób uwierzytelniania (401), liczony po adresie klienta; `0` wyłącza |
 | `FONE_RATE_LIMIT_WINDOW` | `60` s | Długość okna rate-limitu |
 | `FONE_ONE_VERSION` | puste (compose: `0.1.178` z `ONE_AGENT_VERSION`) | Startowa brama wersji procesu `one`: worker nie startuje, gdy `one --version` zwraca inną wersję, a `/ready` melduje `process_pool: false`. Puste = brama wyłączona |
 
@@ -516,6 +517,12 @@ wolumenie pod `/data/one-home/`; dlatego najprościej skonfigurować je przez TU
   `FONE_FORWARDED_ALLOW_IPS` i `FONE_TRUSTED_HOSTS`.
 - **Rate limit**: `FONE_RATE_LIMIT_PROMPTS` i `FONE_RATE_LIMIT_DEFAULT`;
   `/health` i `/metrics` są zwolnione z limitu.
+- **Brute-force kluczy Bearer**: odrzucone `401` konsumują osobny budżet `auth`
+  liczony po adresie klienta (`FONE_RATE_LIMIT_AUTH`, domyślnie 30 / okno) — po
+  jego wyczerpaniu serwer odpowiada `429` z `Retry-After` zamiast `401`. Budżet
+  jest osobny od budżetu poprawnego klucza, więc atak nie odbiera dostępu
+  prawowitemu klientowi; presja jest widoczna w `/metrics` jako
+  `fone_rate_limit_*_total{scope="auth"}`.
 - **`/metrics`**: bez klucza tylko z localhosta. Przy scrapowaniu przez sieć
   dodaj Bearer.
 - **Sekrety**: `.env` poza repozytorium, `chmod 600`; logi fone przechodzą przez
@@ -810,6 +817,7 @@ w obrazie równa się pinowi `ONE_AGENT_VERSION` (kontekst buildu = korzeń repo
 | Job wisi w `running` | `GET /v1/jobs?status=running`, logi po `job_id` | `POST /v1/jobs/{id}/abort`; sprawdź providera |
 | Worker crash-loop | Logi `fone.worker`, `one --version`, uprawnienia `one-home` | Napraw konfigurację, restart kontenera |
 | 401 | Czy `FONE_API_KEYS` ustawione; nagłówek Bearer | Wyślij poprawny klucz albo wyłącz auth lokalnie |
+| Dużo `401`, potem `429` na tych samych ścieżkach | Budżet `auth` wyczerpany przez nieudane próby logowania z tego adresu | `fone_rate_limit_rejected_total{scope="auth"}` z `/metrics`; odczekaj okno albo zwiększ `FONE_RATE_LIMIT_AUTH` |
 | 429 | Rate limit | Odczekaj okno lub zwiększ `FONE_RATE_LIMIT_*` |
 | 413 | Body większe niż `FONE_MAX_BODY_BYTES` | Zmniejsz upload lub zwiększ limit |
 | Zmiany `.env` nie działają | `docker compose restart` nie odtwarza kontenera | `docker compose up -d --force-recreate` |
