@@ -264,6 +264,8 @@ _TEXT_ONLY_ACTION_STRATEGY = (
     "- If the task needs multiple steps, keep returning the next step in the following response."
 )
 _TEXT_ONLY_ACTION_ORDER = "- Execution order = order of your responses."
+_TEXT_ONLY_TOOLS_HEADER = "TOOLS (JSON only, double quotes):"
+_NATIVE_TOOLS_HEADER = "TOOLS (native tool-calling interface; JSON argument schemas below):"
 _NATIVE_ACTION_STRATEGY = (
     '- If no tool is needed, call finish directly: finish {"summary":"<your answer>","goal_success":true}.\n'
     "- You may emit several independent native tool calls in one assistant response and batch independent reads/lookups when useful; batching is optional, not a requirement to parallelize every task.\n"
@@ -345,7 +347,7 @@ EXECUTION FLOW
 - Call 'finish' the moment the objective is reached or the answer is delivered. Never add extra steps after success.
 - Never use bash to echo chat/greeting text; respond through finish.summary.
 
-TOOLS (JSON only, double quotes):
+__TOOLS_HEADER__
 __TOOLS__
 
 ERROR HANDLING
@@ -407,17 +409,20 @@ def _apply_prompt_placeholders(
     if native_tool_calling:
         action_strategy = _NATIVE_ACTION_STRATEGY
         action_order = _NATIVE_ACTION_ORDER
+        tools_header = _NATIVE_TOOLS_HEADER
         response_format = _NATIVE_RESPONSE_FORMAT
         preset_protocol = _NATIVE_PRESET_PROTOCOL
     else:
         action_strategy = _TEXT_ONLY_ACTION_STRATEGY
         action_order = _TEXT_ONLY_ACTION_ORDER
+        tools_header = _TEXT_ONLY_TOOLS_HEADER
         response_format = _TEXT_ONLY_RESPONSE_FORMAT
         preset_protocol = _TEXT_ONLY_PRESET_PROTOCOL
     return (
         text.replace("__TOOLS__", tools_list)
         .replace("__DEFAULT_TOOL_TIMEOUT__", str(default_timeout))
         .replace("__MANAGED_PROCESS_POLICY__", _MANAGED_PROCESS_POLICY)
+        .replace("__TOOLS_HEADER__", tools_header)
         .replace("__ACTION_STRATEGY_POLICY__", action_strategy)
         .replace("__ACTION_ORDER_POLICY__", action_order)
         .replace("__RESPONSE_FORMAT_POLICY__", response_format)

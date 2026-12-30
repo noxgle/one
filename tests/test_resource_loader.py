@@ -306,6 +306,8 @@ def test_native_prompt_allows_independent_batches_and_keeps_dependencies_sequent
     assert "batching is optional" in prompt
     assert "Do not batch a call whose arguments depend on another call's result" in prompt
     assert "RESPONSE FORMAT (NATIVE TOOL CALLING)" in prompt
+    assert "TOOLS (native tool-calling interface; JSON argument schemas below):" in prompt
+    assert "TOOLS (JSON only, double quotes):" not in prompt
     # Runtime stays authoritative: no promise that every batch overlaps.
     assert "Only an all-parallel_safe batch may run concurrently" in prompt
     assert "tools.maxParallelCalls" in prompt
@@ -345,6 +347,8 @@ def test_text_only_json_fallback_keeps_the_single_call_contract() -> None:
     # The fallback must not advertise native multi-call output it cannot parse.
     assert "NATIVE TOOL CALLING" not in prompt
     assert "several independent native tool calls" not in prompt
+    assert "TOOLS (JSON only, double quotes):" in prompt
+    assert "native tool-calling interface" not in prompt
 
     preset_prompt = loader.get_system_prompt(
         selected_tools=["read", "grep", "finish"], base_role="CUSTOM ROLE"
