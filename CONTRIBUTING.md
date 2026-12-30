@@ -240,6 +240,7 @@ different revision is not validation of your submitted code.
 ```text
 Problem and result: <trigger; behavior before and after the change>
 Related discussion: <issue URL and scope agreement, or "none">
+Issue linkage: <Closes #<number> when the merge completes the issue, or Refs <issue URL> plus why it stays open>
 Approach: <why this fix; compatibility effects>
 Validation:
   Passed: <exact command, revision/environment, observed result, log>
@@ -257,6 +258,14 @@ Lead with the problem and the resulting behavior. Explain why the approach is ne
 compatibility effects. Link the issue and the scope agreement when applicable. A file-by-file narration or an
 AI-generated summary of the diff is not a substitute for this explanation.
 
+- **A PR that completes an issue closes it.** Put GitHub's closing keyword in the PR body on its own line,
+  `Closes #<number>` or `Fixes #<number>`, so the merge closes the issue. A bare issue link or `Refs <issue URL>`
+  closes nothing, and a merged fix whose issue is still open reads as unfinished work: it keeps a resolved `bug` in
+  the open list, invites a duplicate report, and makes `gh issue list --state open` an unreliable backlog.
+- **`Refs <issue URL>` is the deliberate non-closing link.** Use it when the merge must not close the issue — part of
+  an agreed scope, a follow-up, or a thread that stays open for the rest of the work — and say so in the same body:
+  what shipped, what did not, and which issue owns the remainder. Close an issue by hand only with a comment that
+  records that decision.
 - Keep unrelated formatting, cleanup, dependency changes, and speculative abstractions out of the PR.
 - Preserve existing behavior outside the intended change. New features are opt-in unless the issue agreed otherwise.
 - Update documentation where it changes what a user or developer needs to know. Avoid repeated summaries, speculative
@@ -331,6 +340,7 @@ discovery.
 4. Snapshots, generated inventories, `CHANGELOG.md`, and a version bump when the change is user-visible.
 5. No private data (keys, tokens, IPs, absolute personal paths, session contents) in the diff.
 6. PR title prefixed with its area; body states problem, result, approach, and honest validation.
+7. The PR body carries `Closes #<number>` for the issue it completes, or explains why that issue stays open.
 
 ## Questions?
 

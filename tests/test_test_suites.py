@@ -176,6 +176,22 @@ def test_quick_suite_is_documented_as_smoke_only() -> None:
     assert "Not a substitute for validating a change" in contributing
 
 
+def test_contributing_states_the_issue_linkage_convention() -> None:
+    """A merged fix must be able to close its issue, and the rule must be written down.
+
+    PR #129 merged the fix for #123 while linking it as `Refs`, which closes nothing, so a
+    completed `bug` stayed in the open list. These assertions keep the closing-keyword rule
+    and the deliberate non-closing form from silently leaving the file again.
+    """
+    contributing = CONTRIBUTING.read_text(encoding="utf-8")
+    assert "A PR that completes an issue closes it." in contributing
+    assert "`Closes #<number>` or `Fixes #<number>`" in contributing
+    assert "`Refs <issue URL>` is the deliberate non-closing link" in contributing
+    # The PR-body template and the submission checklist carry the same rule.
+    assert "Issue linkage: <Closes #<number>" in contributing
+    assert "7. The PR body carries `Closes #<number>`" in contributing
+
+
 def test_selector_reports_the_stage_boundary(monkeypatch, capsys) -> None:
     """A fast local run must say that it is not the pre-PR gate."""
     from scripts import test_changed
