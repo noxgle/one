@@ -10,8 +10,20 @@ from pathlib import Path
 
 APP_NAME = "one"
 LEGACY_CONFIG_DIR_NAME = ".one"
-VERSION = "0.1.191"
+VERSION = "0.1.192"
 ENV_AGENT_DIR = f"{APP_NAME.upper()}_CODING_AGENT_DIR"
+
+# Public product origin advertised in the default HTTP User-Agent of the
+# built-in ``web_connect`` tool.  Kept next to VERSION so the identity string
+# stays in sync with releases and no machine-specific detail is added.  Named
+# apart from the separate ``PUBLIC_SITE_URL`` deployment variable used by
+# ``landing_page/deploy.py``, which is unrelated to this identity.
+PRODUCT_SITE_URL = "https://one.noxgle.com"
+
+
+def default_web_connect_user_agent() -> str:
+    """Default ``User-Agent`` for ``web_connect``: identifies ONE and its version."""
+    return f"ONE/{VERSION} (+{PRODUCT_SITE_URL})"
 
 
 def _expand(path: str) -> str:

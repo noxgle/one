@@ -8,6 +8,29 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **web_connect identifies ONE by default (#125).** Every request the built-in
+  `web_connect` tool makes now sends
+  `User-Agent: ONE/<VERSION> (+https://one.noxgle.com)`, with the version read from
+  `one/config.py:VERSION` (`one/config.py:default_web_connect_user_agent()`) so the
+  advertised identity tracks releases and carries no OS, hostname, hardware or other
+  machine-specific detail. The value is configurable through the existing
+  `webConnect` settings precedence (`webConnect.userAgent` in global or project
+  `settings.json`) and is sent unchanged on every redirect hop; the generated default
+  is applied at read time and is never written into a user's settings file. One
+  validator, `one/tools/web_connect.py:validate_web_connect_user_agent()`, is used by
+  both `SettingsManager.get_web_connect_settings()` and the tool itself, so a value
+  containing CR or LF, any other control character (including at the ends), non-ASCII
+  text or more than 512 characters fails as a `WebConnectError` before the request
+  starts instead of injecting an extra header; trimming can never launder one because
+  the header sent is compared against its own validated form. The same rule runs at
+  write time in `SettingsManager.set_config_value()`, so `one config
+  webConnect.userAgent ...` rejects an unusable value (CLI exit 2) rather than
+  persisting a settings file that makes every later `web_connect` call fail, and
+  `one doctor` reports such a stored value as `settings.invalid_value`. TLS
+  verification, redirect handling, byte limits and every other request header and
+  setting are unchanged; no relay, proxy, dependency or network-routing change is
+  introduced, and the client IP and TLS fingerprint are unaffected.
+
 - **Task DAG #109 - detect nodes racing over shared files.** Declared dependencies
   order nodes, not files, so a node with no dependency on a writer could review a
   version a concurrent sibling was still replacing and its findings were copied

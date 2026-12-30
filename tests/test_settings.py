@@ -8,6 +8,7 @@ from pathlib import Path
 
 import pytest
 
+from one.config import default_web_connect_user_agent
 from one.core.settings_manager import SettingsManager
 
 pytestmark = pytest.mark.smoke
@@ -699,7 +700,18 @@ def test_web_connect_defaults_and_project_merge_are_validated() -> None:
         "extractMainContent": True,
         "preserveLinks": True,
         "preserveCodeBlocks": True,
+        "userAgent": default_web_connect_user_agent(),
     }
+
+
+def test_web_connect_user_agent_default_tracks_the_package_version() -> None:
+    """The default User-Agent comes from `one.config.VERSION` and is never written to disk."""
+    from one.config import VERSION
+    from one.core.settings_manager import DEFAULT_SETTINGS
+
+    assert DEFAULT_SETTINGS["webConnect"]["userAgent"] == f"ONE/{VERSION} (+https://one.noxgle.com)"
+    assert SettingsManager.in_memory().get_web_connect_settings()["userAgent"] == f"ONE/{VERSION} (+https://one.noxgle.com)"
+    assert SettingsManager.in_memory().get_web_connect_settings()["userAgent"] == default_web_connect_user_agent()
 
 
 @pytest.mark.parametrize(
@@ -711,6 +723,12 @@ def test_web_connect_defaults_and_project_merge_are_validated() -> None:
         ({"maxOutputChars": False}, "maxOutputChars"),
         ({"maxRedirects": -1}, "maxRedirects"),
         ({"extractMainContent": 1}, "extractMainContent"),
+        ({"userAgent": 1}, "userAgent"),
+        ({"userAgent": None}, "userAgent"),
+        ({"userAgent": ""}, "userAgent"),
+        ({"userAgent": "One/1.0\r\nX-Injected: 1"}, "userAgent"),
+        ({"userAgent": "zażółć"}, "userAgent"),
+        ({"userAgent": "a" * 513}, "userAgent"),
     ],
 )
 def test_web_connect_malformed_settings_fail_closed(value: object, message: str) -> None:
@@ -1095,3 +1113,19 @@ def test_favorite_models_are_not_read_from_the_project_layer_for_persistence(tmp
     assert json.loads((project_dir / ".one" / "settings.json").read_text(encoding="utf-8")) == {
         "favoriteModels": ["project/model"]
     }
+
+
+def test_set_config_value_rejects_an_unusable_web_connect_user_agent(tmp_path) -> None:
+    """A rejected User-Agent fails at write time instead of persisting a broken tool."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    for bad in ("", "   ", "MyAgent/1.0\r\nX-Injected: 1", "a" * 513, 5):
+        with pytest.raises(ValueError, match="userAgent"):
+            settings.set_config_value("webConnect.userAgent", bad)
+    assert not path.exists()
+    settings.set_config_value("webConnect.userAgent", "  MyAgent/1.0  ")
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["webConnect"]["userAgent"] == "MyAgent/1.0"
+    assert settings.get_web_connect_settings()["userAgent"] == "MyAgent/1.0"
