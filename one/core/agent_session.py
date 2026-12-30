@@ -59,6 +59,12 @@ from one.core.presets import PresetDefinition, PresetError, apply_preset_overrid
 from one.core.run_context import NodeState, RunContext
 from one.core.run_usage import extract_usage_counts, normalize_usage
 from one.core.sampling import normalize_top_k, normalize_top_p, optional_top_k, optional_top_p
+from one.core.self_modify_imports import (
+    SELF_EDIT_STALE_MODULE_WARNING,
+    record_self_edit,
+    render_stale_module_note,
+    stale_import_hint,
+)
 from one.core.session_manager import COMPACTION_DERIVATIVE_TYPES, SessionManager, compaction_failure_metadata
 from one.core.settings_manager import SUBAGENT_TIMEOUT_CEILING_SEC, THINKING_LEVELS, SettingsManager
 from one.core.subagent_monitor import SubagentMonitor
@@ -3496,6 +3502,7 @@ class AgentSession:
                 self._active_tool_tasks.discard(task)
         if not isinstance(result, dict):
             raise RuntimeError(f"Invalid result from tool: {tool_name}")
+        self._note_self_edit_outcome(tool_name, args, result)
         return result
 
     def _new_tool_call_id(self) -> str:
@@ -4130,6 +4137,12 @@ class AgentSession:
                 }
             else:
                 error_text = str(e).strip() or e.__class__.__name__
+                # An ImportError on a module this process was told to edit is the
+                # stale-module effect of a self-edit (#123), not a broken file.
+                # Name it here so the failure is actionable instead of mysterious.
+                stale_hint = stale_import_hint(e)
+                if stale_hint:
+                    error_text = f"{error_text}\n\n{stale_hint['hint']}"
                 payload = {
                     "ok": False,
                     "tool": tool_name,
@@ -4137,6 +4150,8 @@ class AgentSession:
                     "error": error_text,
                     "errorType": e.__class__.__name__,
                 }
+                if stale_hint:
+                    payload["details"] = {"staleSelfEdit": stale_hint}
                 # Keep sensitive tool arguments out of error events too.
                 error_event_args = _sanitise_tool_args(tool_name, args)
                 if tool_name == "read_image":
@@ -10309,6 +10324,72 @@ class AgentSession:
     def touched_paths(self) -> list[str]:
         """Files this session wrote/edited, in first-touch order (T085)."""
         return list(self._touched_paths)
+
+    def _note_self_edit_outcome(self, tool_name: str, args: dict[str, Any], result: dict[str, Any]) -> None:
+        """Report a self-edit that left this process running pre-edit modules (#123).
+
+        Python caches imported modules, so editing a ``.py`` file that this
+        interpreter already imported does not change the running session: the
+        loaded module object keeps the pre-edit body, and a module imported for
+        the first time afterwards resolves its imports against that stale
+        object.  Detection names the affected modules in the tool result and
+        emits an additive ``warning`` event so the later ``ImportError`` is not
+        a mystery.
+
+        Observational only: the tool's own text, success flag and details stay
+        intact, nothing is reloaded or re-executed, and a detection failure can
+        never break the tool call that triggered it.
+        """
+        if tool_name not in {"write", "edit", "apply_patch"}:
+            return
+        if result.get("ok") is False:
+            return
+        paths: list[Any] = []
+        if tool_name == "apply_patch":
+            from one.tools.apply_patch import patch_section_paths
+
+            patch_text = args.get("patchText")
+            paths = patch_section_paths(patch_text) if isinstance(patch_text, str) else []
+        else:
+            path = args.get("path") or args.get("file")
+            if not isinstance(path, str) and tool_name == "edit":
+                edits = args.get("edits")
+                if isinstance(edits, list) and edits and isinstance(edits[0], dict):
+                    candidate = edits[0].get("path") or edits[0].get("file")
+                    if isinstance(candidate, str):
+                        path = candidate
+            if isinstance(path, str):
+                paths = [path]
+        if not paths:
+            return
+        try:
+            reports = record_self_edit(paths, self.session_manager.cwd, tool=tool_name)
+            note = render_stale_module_note(reports)
+        except Exception:  # noqa: BLE001 - detection is never allowed to break a tool call
+            return
+        if not reports or not note:
+            return
+        content = result.get("content")
+        if isinstance(content, list):
+            content.append({"type": "text", "text": note})
+        else:
+            output = result.get("output")
+            result["output"] = f"{output}\n\n{note}" if isinstance(output, str) and output else note
+        details = result.get("details")
+        if not isinstance(details, dict):
+            details = {}
+            result["details"] = details
+        details["staleSelfEdits"] = reports
+        self._emit({
+            "type": "warning",
+            "warning": SELF_EDIT_STALE_MODULE_WARNING,
+            "tool": tool_name,
+            "reason": (
+                f"{len(reports)} edited Python file(s) are modules this process already "
+                "imported; restart the session to run the edited code"
+            ),
+            "count": len(reports),
+        })
 
     def _note_read_snapshot(self, snapshot: dict[str, Any] | None) -> None:
         """Store the snapshot captured from the exact bytes returned by read (#109).

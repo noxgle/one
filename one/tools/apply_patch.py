@@ -51,6 +51,27 @@ def _parse_hunks(raw_lines: list[str]) -> list[Hunk]:
     return hunks
 
 
+def patch_section_paths(patchText: str) -> list[str]:
+    """Return the file paths an envelope names, without touching the filesystem.
+
+    Header-only scan of the same section markers ``apply_patch_tool`` parses, so a
+    caller can learn which files a patch claims to change.  Malformed envelopes
+    yield an empty list rather than an error: this is a reporting aid, and
+    ``apply_patch_tool`` remains the only validator that mutates anything.
+    """
+    if not isinstance(patchText, str) or not patchText:
+        return []
+    paths: list[str] = []
+    for line in patchText.replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        for prefix in (_ADD, _DELETE, _UPDATE, _MOVE):
+            if line.startswith(prefix + " "):
+                value = line[len(prefix):].strip()
+                if value:
+                    paths.append(value)
+                break
+    return paths
+
+
 def _validate_hunks(hunks: list[Hunk], file_content: str, path: str = "<file>") -> str:
     """Locate ordered exact hunks in the original file; reject ambiguous matches."""
     lines = file_content.split("\n")

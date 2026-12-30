@@ -137,7 +137,7 @@ case "$suite" in
             tests/test_subagent_metadata_header.py tests/test_subagent_model_availability.py \
             tests/test_subagent_monitor.py tests/test_task_graph_tools.py \
             tests/test_task_dispatcher.py tests/test_subagent_policy.py tests/test_parent_input.py \
-            tests/test_write_tool_diagnostic.py "$@"
+            tests/test_write_tool_diagnostic.py tests/test_self_modify_imports.py "$@"
         ;;
     auth)
         set -- tests/test_auth_and_cli.py tests/test_auth_precedence.py tests/test_login_validation.py \
@@ -172,7 +172,7 @@ case "$suite" in
             tests/test_parallel_tool_execution.py \
             tests/test_settings_prompt_cache.py tests/test_steering_mode_queue.py \
             tests/test_stream_suppression.py tests/test_system_prompt.py \
-            tests/test_unlimited_steps.py "$@"
+            tests/test_self_modify_imports.py tests/test_unlimited_steps.py "$@"
         ;;
     sessions)
         set -- tests/test_session_manager.py tests/test_session_branching_export.py \

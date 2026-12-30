@@ -1655,6 +1655,22 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   reasoning reads the `reasoning` field, and mid-stream error chunks raise a
   provider error instead of ending silently.
 
+- **Self-edits left the session running pre-edit modules (#123)** — editing a
+  `.py` file that the running interpreter had already imported changed the file
+  on disk but not the live session, because Python caches imported modules. A
+  module imported for the first time *after* such an edit resolved its imports
+  against the stale object and failed with an `ImportError` on code that was
+  correct on disk, and `spawn_subagent` children and Task DAG nodes inherited the
+  same failure. `write`, `edit` and `apply_patch` now report which edited files
+  are already-imported modules - the names defined on disk but missing from the
+  loaded module, in the tool result and as a `self_edit_stale_module` warning -
+  and an `ImportError` on one of those modules says so in its own error text and
+  names the restart as the remedy instead of implying the file was broken.
+  Observational only: nothing is reloaded or re-executed, the tool's own text,
+  success flag and details are unchanged, a detection failure can never break
+  the edit that triggered it, and a valid edit outside the loaded set gains
+  nothing.
+
 ### Documentation
 
 - **Contributor guide** — `CONTRIBUTING.md` now covers the whole contributor
