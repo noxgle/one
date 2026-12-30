@@ -942,6 +942,12 @@ def test_changelog_documents_the_handshake_states_and_metrics() -> None:
             # Issue #58: metryki pulpa workerów sesji opisane w wpisach `Fixed`.
             "fone_worker_dead",
             "fone_worker_restarts_total",
+            # Issue #71: liczniki rate-limitu (w tym nowy zakres `auth`) opisane
+            # w wpisie `Fixed`. Nie są metrykami handshake'u — są realnie
+            # renderowane przez `RateLimiter.metrics_text()` do `/metrics`.
+            "fone_rate_limit_allowed_total",
+            "fone_rate_limit_rejected_total",
+            "fone_rate_limit_tracked_buckets",
         }
     )
     assert not invented, f"CHANGELOG FONE opisuje próbki, których nie ma: {invented}"

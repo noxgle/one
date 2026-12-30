@@ -36,7 +36,12 @@ from .models import (
     set_max_message_bytes,
 )
 from .protocol_handshake import protocol_handshake_metric_lines, protocol_handshake_status
-from .ratelimit import RateLimiter, build_metrics_router, install_rate_limit
+from .ratelimit import (
+    RateLimiter,
+    auth_failure_guard,
+    build_metrics_router,
+    install_rate_limit,
+)
 from .redact import redact
 from .rpc_bridge import RpcBridgeManager, RpcCommand
 from .sessions import SessionRegistry
@@ -205,11 +210,14 @@ rate_limiter = install_rate_limit(
     limiter=RateLimiter(
         prompt_limit=CONFIG.rate_limit_prompts,
         default_limit=CONFIG.rate_limit_default,
+        auth_limit=CONFIG.rate_limit_auth,
         window_seconds=CONFIG.rate_limit_window,
     ),
     keys_provider=load_api_keys,
 )
-install_auth(app)
+# Issue #71: auth jako warstwa zewnętrzna nie może być wyłączeniem z limitu —
+# odrzucone 401 konsumują osobny budżet `auth` liczony po adresie klienta.
+install_auth(app, on_auth_failure=auth_failure_guard(rate_limiter))
 # Hardening instalujemy po auth: nagłówki bezpieczeństwa obejmują także
 # odpowiedzi 401/429, a CORS obsługuje preflight przed warstwą auth.
 install_http_hardening(app, HTTP)

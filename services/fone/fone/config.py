@@ -82,6 +82,9 @@ Zmienne środowiskowe
     Limit promptów na okno; ``0`` wyłącza limit (domyślnie 30).
 ``FONE_RATE_LIMIT_DEFAULT``
     Limit pozostałych żądań na okno; ``0`` wyłącza limit (domyślnie 300).
+``FONE_RATE_LIMIT_AUTH``
+    Limit odrzuconych prób uwierzytelniania na okno, liczony po adresie
+    klienta (issue #71); ``0`` wyłącza limit (domyślnie 30).
 ``FONE_RATE_LIMIT_WINDOW``
     Długość okna rate-limitu w sekundach (domyślnie 60).
 ``FONE_API_KEYS``
@@ -780,6 +783,8 @@ class AppConfig:
         event_flush_interval: Interwał flushowania eventów joba.
         rate_limit_prompts: Limit promptów na okno (0 = bez limitu).
         rate_limit_default: Limit pozostałych żądań na okno (0 = bez limitu).
+        rate_limit_auth: Limit odrzuconych prób auth na okno, liczony po
+            adresie klienta (0 = bez limitu; issue #71).
         rate_limit_window: Długość okna rate-limitu w sekundach.
     """
 
@@ -795,6 +800,7 @@ class AppConfig:
     event_flush_interval: float
     rate_limit_prompts: int
     rate_limit_default: int
+    rate_limit_auth: int
     rate_limit_window: float
     one_version: str | None
 
@@ -928,6 +934,16 @@ class AppConfig:
                 "default",
                 rate_values,
                 300,
+                env=source,
+                minimum=0,
+                file_prefix="rate_limit.",
+            ),
+            rate_limit_auth=_resolve(
+                "int",
+                "FONE_RATE_LIMIT_AUTH",
+                "auth",
+                rate_values,
+                30,
                 env=source,
                 minimum=0,
                 file_prefix="rate_limit.",

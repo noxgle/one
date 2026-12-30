@@ -121,6 +121,7 @@ Najważniejsze zmienne:
 | `FONE_MAX_SESSIONS` | 8 | Limit sesji |
 | `FONE_MAX_RUNNING_JOBS` | 8 | Globalny semafor jobów |
 | `FONE_RATE_LIMIT_PROMPTS` | 30 / 60 s | Limit promptów; 0 wyłącza |
+| `FONE_RATE_LIMIT_AUTH` | 30 / 60 s | Limit odrzuconych prób auth (401) na adres klienta; 0 wyłącza |
 
 Pełna lista z opisami: docstring `fone/config.py`.
 
@@ -539,6 +540,11 @@ docker compose exec fone df -h /data
 - [ ] Klucze providerów modelu przekazywane bezpiecznie; nie w obrazie i nie w repo.
 - [ ] `FONE_TRUSTED_HOSTS` i `FONE_CORS_ORIGINS` ustawione dla publicznej domeny.
 - [ ] Rate limit włączony (`FONE_RATE_LIMIT_*`); body limit spójny z proxy.
+- [ ] Limit odrzuconego auth włączony (`FONE_RATE_LIMIT_AUTH`, domyślnie 30 / okno) —
+      bez niego błędne klucze Bearer są całkowicie nielimitowane; presję widać w
+      `fone_rate_limit_rejected_total{scope="auth"}` z `/metrics`.
+- [ ] Przy reverse proxy ustawione `FONE_PROXY_HEADERS` + `FONE_FORWARDED_ALLOW_IPS` —
+      inaczej budżet `auth` liczony jest po adresie proxy, a nie po adresie atakującego.
 - [ ] Kontener działa jako non-root (UID 10001), bez `--privileged` i bez Docker socket.
 - [ ] Rozważ `no-new-privileges` i `read_only: true` (z tmpfs dla `/tmp`).
 - [ ] Backup szyfrowany, przechowywany poza hostem, regularnie testowany.
