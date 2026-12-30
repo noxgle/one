@@ -210,6 +210,29 @@ budget, watchdog, and cancellation subtree. Those children dispatch their own
 tool batches, so a child may itself overlap two of its reads under
 `maxParallelCalls`. See [Task DAG orchestration](../library/task-graph.md).
 
+## Self-edits to ONE's own source stay inert in the running session
+
+`write`, `edit` and `apply_patch` change the file on disk. Python caches every
+imported module in `sys.modules`, so editing a `.py` file that the running
+interpreter already imported does not change that session: the loaded module
+object keeps its pre-edit body, and a module imported for the first time
+*after* the edit resolves its imports against the stale object. That is how a
+live session can fail with `ImportError` on code that is correct on disk and
+correct in a fresh process (`spawn_subagent` children and Task DAG nodes share
+the parent interpreter and fail the same way).
+
+ONE reports this instead of reloading anything. When an edit names a file whose
+module is already imported, the tool result carries a `[stale-module]` note and
+`details.staleSelfEdits` naming the module and the module-level names that exist
+on disk but not in the loaded object, and a `warning: self_edit_stale_module`
+event is emitted. An `ImportError` raised later inside a tool call then states
+that the module was edited after it was imported and that the remedy is a
+session restart, rather than implying the file is broken. Detection is
+observational only: no module is re-executed, the tool's own text, success flag
+and details are unchanged, and a detection failure cannot break the edit that
+triggered it. Treat a live-session `ImportError` on a just-edited file as
+expected; run the change in a fresh process to see it take effect.
+
 ## Where this is implemented and tested
 
 - Policy metadata and the allowlist: `one/tools/index.py`.
@@ -243,3 +266,11 @@ tool batches, so a child may itself overlap two of its reads under
 - Generated inventories: [Built-in tools reference](../reference/tools.md) lists
   the declared policy per tool, and [Settings reference](../reference/settings.md)
   lists the default.
+- Self-edit staleness: `one/core/self_modify_imports.py` (`record_self_edit`,
+  `render_stale_module_note`, `stale_import_hint`),
+  `AgentSession._note_self_edit_outcome` and the `ImportError` hint in
+  `AgentSession._run_tool_call`, plus `patch_section_paths` in
+  `one/tools/apply_patch.py`. `tests/test_self_modify_imports.py` reproduces the
+  incident shape offline: a module imported before an edit, a fresh import after
+  it, the note and `details.staleSelfEdits`, the explanatory error text, and the
+  negatives where nothing is reported.
