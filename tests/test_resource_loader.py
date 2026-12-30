@@ -287,3 +287,151 @@ def test_apply_patch_prompt_explains_context_and_mismatch_recovery() -> None:
     assert "prefix unchanged context lines with a space" in prompt
     assert "ambiguous hunks fail" in prompt
     assert "On mismatch re-read and rebuild the patch" in prompt
+
+
+# ---------------------------------------------------------------------------
+# Native multi-call protocol vs text-only JSON fallback (Issue #135)
+# ---------------------------------------------------------------------------
+
+
+def test_native_prompt_allows_independent_batches_and_keeps_dependencies_sequential() -> None:
+    loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent")
+    prompt = loader.get_system_prompt(selected_tools=["read", "grep", "finish"], native_tool_calling=True)
+
+    assert "ONE tool call per response" not in prompt
+    assert "Each response must be a single valid tool call." not in prompt
+    assert "Execution order = order of your responses." not in prompt
+    assert "You may emit several independent native tool calls in one assistant response" in prompt
+    assert "batch independent reads/lookups when useful" in prompt
+    assert "batching is optional" in prompt
+    assert "Do not batch a call whose arguments depend on another call's result" in prompt
+    assert "RESPONSE FORMAT (NATIVE TOOL CALLING)" in prompt
+    # Runtime stays authoritative: no promise that every batch overlaps.
+    assert "Only an all-parallel_safe batch may run concurrently" in prompt
+    assert "tools.maxParallelCalls" in prompt
+    assert "abort, budget, approval and renderer gates still apply" in prompt
+    assert "Control-flow tools (finish, ask_user, request_parent_input) must be the only call in a response." in prompt
+    # Text-only JSON instructions must not leak into native mode.
+    assert "RESPONSE FORMAT (STRICT JSON ONLY)" not in prompt
+    assert "Return exactly ONE dict per response" not in prompt
+
+
+def test_native_preset_protocol_does_not_reintroduce_one_call_restriction() -> None:
+    loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent")
+    prompt = loader.get_system_prompt(
+        selected_tools=["read", "grep", "finish"], base_role="CUSTOM ROLE", native_tool_calling=True
+    )
+
+    assert "CUSTOM ROLE" in prompt
+    assert "# Tool Protocol" in prompt
+    assert "Call the provided tools through the provider's native tool-call interface, not as JSON text." in prompt
+    assert "You may emit several independent tool calls in one response" in prompt
+    assert "do not batch a call whose arguments depend on another call's result" in prompt
+    assert "Only an all-parallel_safe batch may run concurrently, bounded by tools.maxParallelCalls" in prompt
+    assert "Control-flow tools (finish, ask_user, request_parent_input) must be the only call in a response." in prompt
+    assert "Return ONLY one JSON dict per response" not in prompt
+    assert "ONE tool call per response" not in prompt
+
+
+def test_text_only_json_fallback_keeps_the_single_call_contract() -> None:
+    loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent")
+    prompt = loader.get_system_prompt(selected_tools=["read", "grep", "finish"])
+
+    assert "Return exactly ONE dict per response:" in prompt
+    assert "Each response must be a single valid tool call." in prompt
+    assert "Return exactly ONE tool call per response; the harness loops until the task is done." in prompt
+    assert "Execution order = order of your responses." in prompt
+    assert "RESPONSE FORMAT (STRICT JSON ONLY)" in prompt
+    # The fallback must not advertise native multi-call output it cannot parse.
+    assert "NATIVE TOOL CALLING" not in prompt
+    assert "several independent native tool calls" not in prompt
+
+    preset_prompt = loader.get_system_prompt(
+        selected_tools=["read", "grep", "finish"], base_role="CUSTOM ROLE"
+    )
+    assert "Return ONLY one JSON dict per response:" in preset_prompt
+    assert "Do not output prose, reasoning, extra fields, or text outside that JSON call." in preset_prompt
+    assert "native tool-call interface" not in preset_prompt
+
+
+def test_prompt_templates_leave_no_unfilled_placeholders() -> None:
+    from one.resources.resource_loader import _BASE_PROMPT, _PRESET_TOOL_PROTOCOL, _apply_prompt_placeholders
+
+    for template in (_BASE_PROMPT, _PRESET_TOOL_PROTOCOL):
+        for native in (False, True):
+            text = _apply_prompt_placeholders(template, "- read {}", 30, native)
+            assert "__" not in text.replace("__TOOLS__", "")
+
+
+def test_prompt_states_background_work_choices_accurately() -> None:
+    loader = _make_loader(cwd="/tmp/fake", agent_dir="/tmp/fake_agent")
+    for native in (False, True):
+        prompt = loader.get_system_prompt(selected_tools=["read", "bash", "finish"], native_tool_calling=native)
+        assert "a tracked bash background process group is owned and cleaned up at the session boundary" in prompt
+        assert "spawn_subagent and Task DAG tools run independent agent work" in prompt
+        assert "not arbitrary tool calls or persistent shell processes" in prompt
+
+
+def test_runtime_selects_the_prompt_protocol_from_provider_capability(tmp_path) -> None:
+    """AgentSession drives the prompt mode from supports_native_tools."""
+    from one.core.agent_session import AgentSession
+    from one.core.auth_storage import AuthStorage
+    from one.core.model_registry import ModelRegistry
+    from one.core.session_manager import SessionManager
+
+    settings = _make_settings()
+    loader = _make_loader(cwd=str(tmp_path), agent_dir=str(tmp_path / "agent"), settings=settings)
+    registry = ModelRegistry.create(AuthStorage.in_memory())
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+
+    class _Native:
+        supports_native_tools = True
+
+    class _TextOnly:
+        supports_native_tools = False
+
+    agent = AgentSession(
+        SessionManager.in_memory(str(tmp_path)), settings, registry, loader, model, "medium",
+        tools=["read", "finish"],
+    )
+    agent.providers = {"openai": _TextOnly()}  # type: ignore[assignment]
+    text_only = agent._build_runtime_system_prompt()
+    assert "Return exactly ONE tool call per response" in text_only
+    assert "You may emit several independent native tool calls" not in text_only
+
+    agent.providers = {"openai": _Native()}  # type: ignore[assignment]
+    native = agent._build_runtime_system_prompt()
+    assert "ONE tool call per response" not in native
+    assert "You may emit several independent native tool calls in one assistant response" in native
+    assert "Only an all-parallel_safe batch may run concurrently" in native
+
+
+def test_legacy_loader_without_the_new_keyword_still_builds_a_prompt(tmp_path) -> None:
+    from one.core.agent_session import AgentSession
+    from one.core.auth_storage import AuthStorage
+    from one.core.model_registry import ModelRegistry
+    from one.core.session_manager import SessionManager
+
+    class _TwoArgLoader:
+        def get_system_prompt(self, selected_tools=None, base_role=None):  # noqa: ARG002
+            return "TWO ARG LOADER"
+
+    class _OneArgLoader:
+        def get_system_prompt(self):
+            return "ONE ARG LOADER"
+
+    class _Native:
+        supports_native_tools = True
+
+    settings = _make_settings()
+    registry = ModelRegistry.create(AuthStorage.in_memory())
+    model = registry.find("openai", "gpt-4.1")
+    assert model is not None
+    for loader, expected in ((_TwoArgLoader(), "TWO ARG LOADER"), (_OneArgLoader(), "ONE ARG LOADER")):
+        agent = AgentSession(
+            SessionManager.in_memory(str(tmp_path)), settings, registry, loader, model, "medium",
+            tools=["read", "finish"],
+        )
+        agent.providers = {"openai": _Native()}  # type: ignore[assignment]
+        assert expected in agent._build_runtime_system_prompt()

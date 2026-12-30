@@ -249,8 +249,52 @@ _MANAGED_PROCESS_POLICY_LINES: tuple[str, ...] = (
     "- Do not start detached background processes unnecessarily.",
     "- A long-running service the task requires must be a tracked background launch (bash 'background': true), never a bare '&' whose timeout kills the whole group.",
     "- Manage it from its launch result (PID, log path, startup status), poll readiness with a deadline, stop temporary ones when no longer needed; ONE terminates every tracked group at the session boundary.",
+    "- Background work is not persistence: a tracked bash background process group is owned and cleaned up at the session boundary; spawn_subagent and Task DAG tools run independent agent work, not arbitrary tool calls or persistent shell processes.",
 )
 _MANAGED_PROCESS_POLICY = "\n".join(_MANAGED_PROCESS_POLICY_LINES)
+
+# Tool-call protocol blocks (Issue #135).  The native tool-calling path can
+# accept several independent tool calls in one assistant response, while the
+# text-only JSON fallback still parses exactly one JSON dict per response.
+# Both modes are injected verbatim into the shared prompt locations, so the
+# default prompt, replacement preset roles and the parser cannot disagree.
+_TEXT_ONLY_ACTION_STRATEGY = (
+    '- If no tool is needed, answer directly: {"tool":"finish","args":{"summary":"<your answer>","goal_success":true}}.\n'
+    "- Return exactly ONE tool call per response; the harness loops until the task is done.\n"
+    "- If the task needs multiple steps, keep returning the next step in the following response."
+)
+_TEXT_ONLY_ACTION_ORDER = "- Execution order = order of your responses."
+_NATIVE_ACTION_STRATEGY = (
+    '- If no tool is needed, call finish directly: finish {"summary":"<your answer>","goal_success":true}.\n'
+    "- You may emit several independent native tool calls in one assistant response and batch independent reads/lookups when useful; batching is optional, not a requirement to parallelize every task.\n"
+    "- Do not batch a call whose arguments depend on another call's result: wait for the result, reassess, then issue the dependent operation.\n"
+    "- Only an all-parallel_safe batch may run concurrently, bounded by tools.maxParallelCalls; serial, mutating, control-flow, MCP, extension and undeclared calls stay sequential, and abort, budget, approval and renderer gates still apply.\n"
+    "- Control-flow tools (finish, ask_user, request_parent_input) must be the only call in a response."
+)
+_NATIVE_ACTION_ORDER = (
+    "- Results of one batch return together; dependent steps wait for their result."
+)
+_TEXT_ONLY_RESPONSE_FORMAT = """RESPONSE FORMAT (STRICT JSON ONLY)
+Return ONLY JSON. No prose. No explanations.
+Return exactly ONE dict per response:
+1) No tool needed (greeting, question, task done): {"tool":"finish","args":{"summary":"<answer text>","goal_success":true}}
+2) Tool needed: {"tool":"<name>","args":{...}}
+RULES:
+- Each response must be a single valid tool call.
+- No extra fields.
+- No text outside JSON."""
+_NATIVE_RESPONSE_FORMAT = """RESPONSE FORMAT (NATIVE TOOL CALLING)
+Return tool calls through the provider's native tool-call interface; do not print tool calls as JSON text or prose.
+When finish is available, call finish to end the task with the final answer and goal_success; finish is terminal and must not ask for missing information.
+Several independent calls may be sent in one response; dependent calls must wait for their result, and control-flow tools must be the only call.
+No extra fields and no malformed calls."""
+_TEXT_ONLY_PRESET_PROTOCOL = """Return ONLY one JSON dict per response: {"tool":"<name>","args":{...}}.
+For a final answer use {"tool":"finish","args":{"summary":"<answer text>","goal_success":true}}; finish is terminal and must not ask for missing information.
+Do not output prose, reasoning, extra fields, or text outside that JSON call."""
+_NATIVE_PRESET_PROTOCOL = """Call the provided tools through the provider's native tool-call interface, not as JSON text.
+You may emit several independent tool calls in one response and batch independent reads/lookups when useful, but do not batch a call whose arguments depend on another call's result. Only an all-parallel_safe batch may run concurrently, bounded by tools.maxParallelCalls; serial, mutating, control-flow, MCP, extension and undeclared calls stay sequential, and abort, budget, approval and renderer gates still apply.
+Control-flow tools (finish, ask_user, request_parent_input) must be the only call in a response. For a final answer call finish once; finish is terminal and must not ask for missing information.
+No extra fields and no malformed calls."""
 
 # Injected via replace() (not str.format) because the text contains literal JSON braces.
 _BASE_PROMPT = """You are ONE an autonomous terminal agent. Solve the task via shell/file ops.
@@ -291,11 +335,9 @@ After creating a plan, do not call finish immediately. Execute the planned steps
 
 ACTION STRATEGY
 - Decide FIRST whether any tool is needed. Greetings, questions, small talk and stateless queries need NO tool.
-- If no tool is needed, answer directly: {"tool":"finish","args":{"summary":"<your answer>","goal_success":true}}.
-- Return exactly ONE tool call per response; the harness loops until the task is done.
-- If the task needs multiple steps, keep returning the next step in the following response.
+__ACTION_STRATEGY_POLICY__
 - If uncertainty exists, prefer the simplest next step.
-- Execution order = order of your responses.
+__ACTION_ORDER_POLICY__
 - Stop immediately once the answer is delivered. Do not invent extra steps.
 
 EXECUTION FLOW
@@ -334,44 +376,52 @@ CONTEXT OPTIMIZATION
 - Never pass raw large outputs directly to next steps.
 - Prefer distilled summaries over full logs.
 
-RESPONSE FORMAT (STRICT JSON ONLY)
-Return ONLY JSON. No prose. No explanations.
-Return exactly ONE dict per response:
-1) No tool needed (greeting, question, task done): {"tool":"finish","args":{"summary":"<answer text>","goal_success":true}}
-2) Tool needed: {"tool":"<name>","args":{...}}
-RULES:
-- Each response must be a single valid tool call.
-- No extra fields.
-- No text outside JSON.
+__RESPONSE_FORMAT_POLICY__
 """
 
 # A replacement preset supplies the role, not the execution contract.  Keep
 # this deliberately narrower than _BASE_PROMPT: default goals/planning are not
-# reintroduced, while JSON invocation, completion, evidence and safety rules
-# remain invariant for every model-facing role.
+# reintroduced, while invocation, completion, evidence and safety rules remain
+# invariant for every model-facing role.  The inline call block is selected by
+# the provider's native tool-calling capability, not by the preset role.
 _PRESET_TOOL_PROTOCOL = """# Tool Protocol
 Available tools (JSON arguments):
 __TOOLS__
 Use only listed tools. Default timeout is __DEFAULT_TOOL_TIMEOUT__ seconds.
-Return ONLY one JSON dict per response: {"tool":"<name>","args":{...}}.
-For a final answer use {"tool":"finish","args":{"summary":"<answer text>","goal_success":true}}; finish is terminal and must not ask for missing information.
-Do not output prose, reasoning, extra fields, or text outside that JSON call.
+__PRESET_TOOL_CALL_POLICY__
 Inspect tool results before claiming success; preserve evidence/result safety and do not invent verification.
 Never retry identical failing commands; no interactive tools, and no unbounded loops or waits: poll with a deadline or a cancellation path.
 __MANAGED_PROCESS_POLICY__
 """
 
 
-def _apply_prompt_placeholders(text: str, tools_list: str, default_timeout: Any) -> str:
+def _apply_prompt_placeholders(
+    text: str, tools_list: str, default_timeout: Any, native_tool_calling: bool = False
+) -> str:
     """Fill one prompt template with the shared runtime values.
 
     Both shared prompt locations go through here, so the managed-process policy
-    cannot diverge between the default prompt and the preset tool protocol.
+    and the tool-call mode policy cannot diverge between the default prompt and
+    the preset tool protocol.
     """
+    if native_tool_calling:
+        action_strategy = _NATIVE_ACTION_STRATEGY
+        action_order = _NATIVE_ACTION_ORDER
+        response_format = _NATIVE_RESPONSE_FORMAT
+        preset_protocol = _NATIVE_PRESET_PROTOCOL
+    else:
+        action_strategy = _TEXT_ONLY_ACTION_STRATEGY
+        action_order = _TEXT_ONLY_ACTION_ORDER
+        response_format = _TEXT_ONLY_RESPONSE_FORMAT
+        preset_protocol = _TEXT_ONLY_PRESET_PROTOCOL
     return (
         text.replace("__TOOLS__", tools_list)
         .replace("__DEFAULT_TOOL_TIMEOUT__", str(default_timeout))
         .replace("__MANAGED_PROCESS_POLICY__", _MANAGED_PROCESS_POLICY)
+        .replace("__ACTION_STRATEGY_POLICY__", action_strategy)
+        .replace("__ACTION_ORDER_POLICY__", action_order)
+        .replace("__RESPONSE_FORMAT_POLICY__", response_format)
+        .replace("__PRESET_TOOL_CALL_POLICY__", preset_protocol)
     )
 
 
@@ -644,7 +694,12 @@ class DefaultResourceLoader:
     def get_agents_files(self) -> dict[str, Any]:
         return {"agentsFiles": self._agents_files}
 
-    def get_system_prompt(self, selected_tools: list[str] | None = None, base_role: str | None = None) -> str:
+    def get_system_prompt(
+        self,
+        selected_tools: list[str] | None = None,
+        base_role: str | None = None,
+        native_tool_calling: bool = False,
+    ) -> str:
         tools = selected_tools if selected_tools is not None else ["read", "bash", "edit", "write"]
 
         tools_list = "\n".join(f"- {t} {TOOL_ARG_SCHEMAS.get(t, '{}')}" for t in tools) if tools else "(none)"
@@ -654,10 +709,14 @@ class DefaultResourceLoader:
         prompt = (
             f"{_build_header(self.cwd)}\n\n{role}"
             if role
-            else _build_header(self.cwd) + _apply_prompt_placeholders(_BASE_PROMPT, tools_list, default_timeout)
+            else _build_header(self.cwd) + _apply_prompt_placeholders(
+                _BASE_PROMPT, tools_list, default_timeout, native_tool_calling
+            )
         )
         if custom_preset_role:
-            prompt += "\n\n" + _apply_prompt_placeholders(_PRESET_TOOL_PROTOCOL, tools_list, default_timeout)
+            prompt += "\n\n" + _apply_prompt_placeholders(
+                _PRESET_TOOL_PROTOCOL, tools_list, default_timeout, native_tool_calling
+            )
         # Preserve the historical --system-prompt branch byte-for-byte: it did
         # not append project/skill context. Preset roles intentionally retain
         # the invariant context below.

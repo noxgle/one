@@ -1360,16 +1360,26 @@ class AgentSession:
         if not callable(getter):
             prompt = "You are an expert coding assistant."
         else:
+            provider = self.providers.get(self.model.provider) if self.model else None
+            native_tool_calling = bool(getattr(provider, "supports_native_tools", False))
+            base_role = self._preset.body if self._preset and self._preset.id != "default" else None
             try:
-                prompt = getter(selected_tools=visible_tools, base_role=(self._preset.body if self._preset and self._preset.id != "default" else None))
+                prompt = getter(
+                    selected_tools=visible_tools,
+                    base_role=base_role,
+                    native_tool_calling=native_tool_calling,
+                )
             except TypeError:
-                # Older loaders commonly accept selected_tools but not the new
-                # role argument; preserve live tool visibility before the
+                # Older loaders commonly accept selected_tools but not the newer
+                # keyword arguments; preserve live tool visibility before the
                 # truly legacy no-argument fallback.
                 try:
-                    prompt = getter(selected_tools=visible_tools)
+                    prompt = getter(selected_tools=visible_tools, base_role=base_role)
                 except TypeError:
-                    prompt = getter()
+                    try:
+                        prompt = getter(selected_tools=visible_tools)
+                    except TypeError:
+                        prompt = getter()
 
         prompt += self._preset_transition_reminder()
 
