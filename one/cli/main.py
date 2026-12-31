@@ -17,7 +17,7 @@ from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
 from one.core.persistence import ensure_private_dir, load_json_text_safe
 from one.core.session_manager import SessionManager, get_default_session_dir
-from one.core.settings_manager import SettingsManager
+from one.core.settings_manager import SettingsManager, parse_config_value_text
 from one.core.temperature import temperature_for_mode
 from one.core.threaded_agent_runtime import RuntimeBootstrapSpec
 from one.core.tui_runtime_host import TUI_COMMANDS, TuiBootstrap, create_tui_runtime
@@ -426,18 +426,31 @@ async def _run(argv: list[str]) -> int:
                     return 1
                 print(json.dumps({"key": args[0], "value": cur}, ensure_ascii=False, indent=2))
                 return 0
-            raw = " ".join(args[1:])
-            val: object = raw
+            # ``--`` survives in command_args (the shared parser consumed its own
+            # end-of-options marker), so join the value tokens after it: a value
+            # that starts with ``-`` reaches the validator as a number instead of
+            # the string ``"-- -5"``.
+            value_args = args[1:]
+            if value_args and value_args[0] == "--":
+                value_args = value_args[1:]
+            if not value_args:
+                print(f"Usage: one config <key> <jsonValue> (missing value for {args[0]})")
+                return 2
+            raw = " ".join(value_args)
             try:
-                val = json.loads(raw)
-            except Exception:
-                pass
-            try:
-                settings.set_config_value(args[0], val)
+                # One shared raw-value rule for CLI, TUI and interactive
+                # (`settings_manager.parse_config_value_text`): JSON first, and
+                # text that is not JSON only for a key whose default is a string.
+                val: object = parse_config_value_text(settings, args[0], raw)
             except ValueError as e:
                 print(str(e))
                 return 2
-            print(f"Updated config: {args[0]}")
+            try:
+                scope = settings.set_config_value(args[0], val)
+            except ValueError as e:
+                print(str(e))
+                return 2
+            print(f"Updated config: {args[0]} ({scope} settings)")
             return 0
 
     if parsed.api_key and parsed.model:

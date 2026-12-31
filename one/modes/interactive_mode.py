@@ -16,6 +16,7 @@ from one.config import get_agent_dir
 from one.core.oauth import OAuthError, oauth_login_hint
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
+from one.core.settings_manager import parse_config_value_text
 from one.core.types import ModelInfo
 from one.tools.common import sanitize_display_text
 
@@ -1229,12 +1230,17 @@ class InteractiveMode:
                     print(json.dumps({"key": key, "value": cur}, ensure_ascii=False, indent=2))
                     continue
                 key, raw = parts
-                val: Any = raw
                 try:
-                    val = json.loads(raw)
-                except Exception:
-                    pass
-                session.settings_manager.set_config_value(key, val)
+                    # Same raw-value rule as the CLI (#137 review C2): one shared
+                    # helper instead of a local ``json.loads`` with a bare
+                    # ``except: pass``.
+                    val = parse_config_value_text(session.settings_manager, key, raw)
+                    session.settings_manager.set_config_value(key, val)
+                except ValueError as exc:
+                    # A rejected value must not end the session: report the
+                    # sanitized rule and keep reading commands.
+                    print(sanitize_display_text(str(exc)))
+                    continue
                 print(f"Updated {key}.")
                 continue
             if line.strip() == "/subagents":

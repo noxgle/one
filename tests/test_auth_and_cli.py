@@ -255,6 +255,32 @@ def test_cli_package_and_config_commands(tmp_path: Path):
     assert missing_cfg.returncode == 1
     assert "not found" in missing_cfg.stdout.lower()
 
+    # #137: a parent-key write is validated through the same rules as its leaf
+    # keys, and a non-JSON value for a numeric key is a usage error, not a
+    # persisted string.  settings.json must stay absent (nothing half-written).
+    settings_path = tmp_path / ".one" / "agent" / "settings.json"
+    baseline = settings_path.read_text(encoding="utf-8")
+
+    def expect_rejected(args: list[str], fragment: str) -> None:
+        result = run_cmd_no_check(["config", *args])
+        assert result.returncode == 2, f"{args}: {result.returncode} {result.stdout!r}"
+        assert fragment in result.stdout, f"{args}: {result.stdout!r}"
+        assert settings_path.read_text(encoding="utf-8") == baseline
+
+    expect_rejected(["webConnect.maxRedirects", "--", "-5"], "non-negative integer")
+    expect_rejected(["webConnect.maxRedirects", "-5"], "non-negative integer")
+    expect_rejected(["webConnect", '{"userAgent": "bad\\r\\ninject", "maxRedirects": -5}'], "webConnect")
+    expect_rejected(["generation", '{"maxOutputTokens": 0}'], "positive integer")
+    expect_rejected(["context", '{"policy": "nonsense"}'], "endpoint-max")
+    expect_rejected(["webConnect.maxRedirects", "not-a-number"], "requires a JSON value")
+    expect_rejected(["providers.timeoutSec", "9"], "providers.timeoutSec")
+    expect_rejected(["bad key", "1"], "Invalid config key segment")
+
+    # Bare text keeps working for a key whose getter accepts a plain string.
+    assert run_cmd_no_check(["config", "theme", "dark"]).returncode == 0
+    assert json.loads(settings_path.read_text(encoding="utf-8"))["theme"] == "dark"
+    settings_path.write_text(baseline, encoding="utf-8")
+
     # update with an explicit package: up-to-date check
     up_to_date = run_cmd(["update", "my-ext"]).stdout
     assert "up to date" in up_to_date.lower()

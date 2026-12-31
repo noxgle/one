@@ -8,6 +8,110 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Settings writes validate the setting, not the typed key (#137).**
+  `SettingsManager.set_config_value()` previously guarded only three exact dotted
+  leaf keys (`context.policy`, `generation.maxOutputTokens`,
+  `webConnect.userAgent`), so a parent write bypassed every rule: `one config
+  webConnect '{"userAgent":"bad\r\ninject","maxRedirects":-5}'`, `one config
+  generation '{"maxOutputTokens":0}'` and `one config context '{"policy":"nonsense"}'`
+  all exited 0 and persisted a file that `get_web_connect_settings()` and the other
+  getters then rejected, leaving `web_connect` dead until `settings.json` was edited
+  by hand. Validation is now a property of the setting: dotted-path segments are
+  validated first (a malformed key never reaches validation or persistence), the leaf
+  value is normalized through its own validator (`webConnect.userAgent`
+  `"  MyAgent/1.0  "` → `"MyAgent/1.0"` is what gets persisted), and every validated
+  setting the write can affect is re-checked against the merged settings the runtime
+  getters read, so a parent write hits the same rules as its leaf keys. Rejected
+  writes restore the previous `_global`/`_initial` state and `_save_global()` never
+  runs, so nothing is persisted and nothing is mutated in memory (the rollback style
+  already used by `set_tool_approval`). Validated on write: `context.policy`,
+  `generation.maxOutputTokens`, `generation.defaultTopP`/`defaultTopK`
+  (`one/core/sampling.py:optional_top_p`/`optional_top_k`), the whole `webConnect`
+  group through the new module-level `validate_web_connect_settings()` (now the single
+  rule source shared by `get_web_connect_settings()`, the write guard and the Doctor;
+  `one/tools/web_connect.py:validate_web_connect_user_agent()` stays the User-Agent
+  rule), `askUser.timeoutSec` (>= 0), `providers.timeoutSec` (>= 10), `runBudget`
+  through `RunLimits.from_config` and `presets` through `validate_preset_overrides`.
+  Open-ended groups (`providerProfiles`, `mcpServers`, `thinkingBudgets`, `compaction`
+  sub-maps, `tools.*`, `tui.*`) stay unvalidated on write, because their getters
+  normalize them to defaults today. The rules live in one shared surface,
+  `SettingsManager.validate_config_value(key, value)`, which returns the normalized
+  value or raises `ValueError` naming the key, and one shared raw-text parser,
+  `settings_manager.parse_config_value_text()`, used by `one/cli/main.py`, the Textual
+  `/config` path, the legacy TUI `/config` path and `one/modes/interactive_mode.py`, so
+  no mode re-derives the rule or swallows a `json.loads` failure in a bare
+  `except: pass`. Every validator on this surface is ValueError-only: an arbitrarily
+  large int or `1e999` (which `math.isfinite()`/`float()` turn into `OverflowError`) is
+  reported as `webConnect.timeoutSec must be a positive finite number`, and the rollback
+  also catches `OverflowError`/`TypeError`, so a rejected value can never leave a
+  settings layer poisoned for the rest of the session. When the offending value lives in
+  the other layer the error names that scope and its file — `project settings:
+  webConnect.maxRedirects must be a non-negative integer; fix it in the project settings
+  file (/path/to/.one/settings.json)` — and the repair itself succeeds, because
+  validation runs against the settings as they would be after the write (`Updated
+  config: webConnect.maxRedirects (project settings)`). A write to a validated group key
+  persists the normalized subtree, so `one config webConnect '{"userAgent": "
+  MyAgent/1.0  ", "maxRedirects": 2}'` stores `"MyAgent/1.0"`, and a key with an empty
+  segment is rejected instead of silently collapsing (`Invalid config key segment:
+  'webConnect..maxRedirects' has an empty segment`). `one/cli/main.py` no longer
+  swallows a JSON parse failure: `one config webConnect.maxRedirects -- -5` now reaches
+  the validator as the number `-5` (the leading `--` is dropped before the value tokens
+  are joined) and is rejected with
+  `webConnect.maxRedirects must be a non-negative integer` and CLI exit 2 instead of
+  persisting the string `"-- -5"`; a non-JSON value for a key whose validated type is
+  numeric or boolean is a usage error (exit 2) ending with `requires a JSON value
+  (number, boolean, string or object)`, while bare text for an unvalidated open key
+  (`one config theme dark`) and every previously valid JSON value
+  (`one config theme '"dark"'`, `one config tools.maxSteps 9`, `one config
+  context.policy provider-default`) keep working unchanged. Interactive and legacy-TUI
+  `/config` now report the rejection and keep the session running instead of dying on an
+  unhandled traceback. `one doctor` reports a stored numeric `webConnect` limit out of
+  range — including a non-finite stored value — as `settings.invalid_value` (matching
+  the existing `webConnect.userAgent` precedent), keeps `settings.nested_type` quiet for
+  a value like `-5`, whose type is valid, and no longer collapses to a generic `A
+  diagnostic check failed safely.` with no settings findings. `subagents.timeoutSec`
+  alias behavior, RPC `set_config_value` framing, tool schemas and events are unchanged.
+  Review follow-up (P2): `get_run_limits()` and `get_preset_overrides()` validate every
+  settings layer before merging, so a write guarded only against the merged view could be
+  accepted while the getter it was meant to fix kept raising — a global
+  `runBudget.maxTokens = -1` shadowed by a valid project `runBudget` merges cleanly and
+  `one config runBudget.maxTimeSec 60` exited 0. Such a write is now also checked against
+  the raw layers, for exactly the settings whose getters validate layers (`runBudget`,
+  `presets`), and is rejected with the offending scope, key and file named while both
+  files stay untouched; `validate_config_value()` applies the same two views so no mode
+  diverges, and the repair write of the offending key still lands in the layer that holds
+  it. `webConnect` deliberately keeps its merged-view rule, because
+  `get_web_connect_settings()` validates the merged settings, so a value shadowed there
+  stays a Doctor finding rather than a reason to block unrelated writes in the group.
+  Review follow-up (P3): a stored number too large for a float (`runBudget.maxTimeSec:
+  10**400`, a 400-digit `generation.defaultTopP`) raised `OverflowError` inside
+  `RunLimits.__post_init__` and inside `optional_top_p()`, which neither
+  `SettingsManager.get_run_limits()` nor the Doctor caught, so one bad value produced an
+  unhandled traceback (CLI exit 1) or a generic `check.failed` with no settings findings
+  at all. `RunLimits` is now ValueError-only through a non-raising finiteness check that
+  reports `runBudget.maxTimeSec must be a non-negative finite number`, and the Doctor's
+  `generation`, `runBudget` and `presets` validators catch the same
+  `TypeError`/`ValueError`/`OverflowError` set already used for `webConnect` and
+  `subagents`, reporting `settings.invalid_value`, `settings.run_budget_invalid` or
+  `settings.presets_invalid` instead.
+  Review follow-up (P2, second pass): the rejection message now names each offending
+  layer's own defect instead of repeating one blamed rule for every layer, so a global
+  `runBudget.maxTokens = -1` and a project `runBudget.maxCostUsd = "oops"` are reported as
+  the two different problems they are; offender detection uses the getters' own presence
+  rule, so a layer that does not name the setting holds no value, cannot be blamed for a
+  rejected write and is never offered as a repair target. Review follow-up (P3, second
+  pass): the legacy `budget` group had no write rule at all, so `one config
+  budget.maxTimeSec 1e999` exited 0 and persisted `inf`, which
+  `get_budget_max_time_sec()` then turned into an uncaught `OverflowError` inside
+  `AgentSession._budget_exceeded()` — a crash in the middle of a turn. `budget` is
+  validated on write now, against the merged settings only (its getter reads the merged
+  settings), and the rule is exactly the getter's usability rule: a float, `null` and an
+  arbitrarily large integer stay accepted as they always were, while a non-number, a
+  boolean and `inf`/`-inf`/`nan` are rejected with `budget.maxTimeSec must be a finite
+  number` and nothing persisted. A `settings.json` edited by hand can still hold such a
+  value, so the getter keeps its own guard and raises the same naming `ValueError` on the
+  settings contract instead of `OverflowError`.
+
 - **Warnings now carry a human sentence on every transport (#130).** A
   `type: "warning"` event has a stable contract: `warning` is the machine code,
   `message` is one bounded human sentence, and `reason` is a short machine label.

@@ -7,6 +7,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 from copy import deepcopy
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -227,6 +228,356 @@ def _deep_merge(a: dict[str, Any], b: dict[str, Any]) -> dict[str, Any]:
         else:
             out[k] = v
     return out
+
+
+# --- Shared write-time validation surface (#137) -----------------------------
+#
+# A setting's rule belongs to the setting, not to the exact dotted key the user
+# happened to type.  ``set_config_value()`` therefore validates the RESULTING
+# subtree through the same getter/validator the runtime uses, so a parent write
+# (`one config webConnect '{...}'`) cannot bypass a leaf guard, and
+# ``validate_config_value()`` exposes the same rule to every caller (CLI, TUI,
+# interactive, RPC, runtime host) instead of letting each mode re-derive it.
+#
+# Boundary: only settings with one authoritative validator/getter are listed.
+# Open-ended groups (``providerProfiles``, ``mcpServers``, ``thinkingBudgets``,
+# ``compaction`` sub-maps, ``tools.*``, ``tui.*``) are normalized to defaults by
+# their getters at read time today; adding a write-time rule for them would be a
+# behavior change beyond #137, so they stay unvalidated here on purpose.
+#
+# Totality rule: a validator on this surface may raise ``ValueError`` and nothing
+# else.  ``math.isfinite()`` and ``float()`` raise ``OverflowError`` for an
+# arbitrarily large int, and every caller of this surface (CLI, TUI, interactive,
+# RPC, the runtime host and the Doctor) handles ``ValueError`` only, so a leaked
+# ``OverflowError``/``TypeError`` would escape the rollback in
+# ``set_config_value()`` or abort a whole Doctor check.
+CONTEXT_POLICIES = ("endpoint-max", "provider-default")
+ASK_USER_TIMEOUT_MIN_SEC = 0
+PROVIDER_TIMEOUT_MIN_SEC = 10
+
+
+def _is_finite_number(value: Any) -> bool:
+    """``math.isfinite`` that never raises: an oversized int is not finite.
+
+    ``math.isfinite(10**400)`` and ``float(10**400)`` both raise
+    ``OverflowError``, so a plain range check is not total.  This is the one
+    finite-number test the settings validators use.
+    """
+    try:
+        return bool(math.isfinite(value))
+    except (OverflowError, TypeError):
+        return False
+
+
+def _validate_web_connect_user_agent(value: Any) -> str:
+    """The User-Agent rule, imported lazily from the tool that sends the header.
+
+    Lazy on purpose: ``one.tools.web_connect`` pulls in httpx/BeautifulSoup, and
+    settings loading must not depend on them.
+    """
+    from one.tools.web_connect import validate_web_connect_user_agent
+
+    return validate_web_connect_user_agent(value)
+
+
+def validate_web_connect_settings(raw: Any) -> dict[str, int | float | bool | str]:
+    """Validate one ``webConnect`` subtree with the tool's own rules.
+
+    Single rule source for the whole group: the settings getter, the write-time
+    guard and the Doctor all call this, so a stored layer, a new write and the
+    request that uses the limits cannot drift apart.  Defaults come from
+    ``DEFAULT_SETTINGS`` so a partial subtree validates like the getter does.
+    """
+    if not isinstance(raw, dict):
+        raise ValueError("webConnect settings must be an object")
+
+    def positive_number(name: str) -> int | float:
+        value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"webConnect.{name} must be a positive finite number")
+        if not _is_finite_number(value) or value <= 0:
+            raise ValueError(f"webConnect.{name} must be a positive finite number")
+        return value
+
+    def positive_integer(name: str) -> int:
+        value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"webConnect.{name} must be a positive integer")
+        return value
+
+    def boolean(name: str) -> bool:
+        value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
+        if not isinstance(value, bool):
+            raise ValueError(f"webConnect.{name} must be a boolean")
+        return value
+
+    redirects = raw.get("maxRedirects", DEFAULT_SETTINGS["webConnect"]["maxRedirects"])
+    if isinstance(redirects, bool) or not isinstance(redirects, int) or redirects < 0:
+        raise ValueError("webConnect.maxRedirects must be a non-negative integer")
+    return {
+        "timeoutSec": positive_number("timeoutSec"),
+        "maxResponseBytes": positive_integer("maxResponseBytes"),
+        "maxOutputChars": positive_integer("maxOutputChars"),
+        "maxRedirects": redirects,
+        "extractMainContent": boolean("extractMainContent"),
+        "preserveLinks": boolean("preserveLinks"),
+        "preserveCodeBlocks": boolean("preserveCodeBlocks"),
+        "userAgent": _validate_web_connect_user_agent(
+            raw.get("userAgent", DEFAULT_SETTINGS["webConnect"]["userAgent"])
+        ),
+    }
+
+
+def _is_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+def _validate_context_policy(value: Any) -> str:
+    if not isinstance(value, str) or value not in CONTEXT_POLICIES:
+        raise ValueError("context.policy must be 'endpoint-max' or 'provider-default'")
+    return value
+
+
+def _validate_max_output_tokens(value: Any) -> int:
+    if not _is_positive_int(value):
+        raise ValueError("generation.maxOutputTokens must be a positive integer")
+    return value
+
+
+def _validate_top_p(value: Any) -> float | None:
+    """generation.defaultTopP through ``one/core/sampling.py``.
+
+    The oversized-int guard lives here because ``normalize_top_p()`` calls
+    ``float(value)``, which raises ``OverflowError`` for an arbitrarily large int,
+    and this surface is ValueError-only.  Every other case keeps the sampling
+    module's own message so the rule stays in ``one/core/sampling.py``.
+    """
+    from one.core.sampling import optional_top_p
+
+    if isinstance(value, int) and not isinstance(value, bool) and not _is_finite_number(value):
+        raise ValueError("generation.defaultTopP must be a finite number from 0.0 to 1.0")
+    try:
+        return optional_top_p(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"generation.defaultTopP: {exc}") from exc
+
+
+def _validate_top_k(value: Any) -> int | None:
+    from one.core.sampling import optional_top_k
+
+    if isinstance(value, int) and not isinstance(value, bool) and not _is_finite_number(value):
+        raise ValueError("generation.defaultTopK must be a finite whole number from 0 to 1000000")
+    try:
+        return optional_top_k(value)
+    except (ValueError, OverflowError) as exc:
+        raise ValueError(f"generation.defaultTopK: {exc}") from exc
+
+
+def _validate_ask_user_timeout(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < ASK_USER_TIMEOUT_MIN_SEC:
+        raise ValueError(f"askUser.timeoutSec must be an integer >= {ASK_USER_TIMEOUT_MIN_SEC}")
+    return value
+
+
+def _validate_provider_timeout(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < PROVIDER_TIMEOUT_MIN_SEC:
+        raise ValueError(f"providers.timeoutSec must be an integer >= {PROVIDER_TIMEOUT_MIN_SEC}")
+    return value
+
+
+def _read_config_path(settings: dict[str, Any], parts: list[str]) -> Any:
+    cur: Any = settings
+    for index, part in enumerate(parts):
+        if not isinstance(cur, dict):
+            raise ValueError(f"{'.'.join(parts[:index])} must be an object")
+        cur = cur.get(part)
+    return cur
+
+
+def _validate_run_budget(value: Any) -> Any:
+    """runBudget rule: ``RunLimits.from_config``, kept ValueError-only.
+
+    ``PresetError`` subclasses ``ValueError``; ``TypeError``/``OverflowError`` are
+    converted so every settings caller handles exactly one exception type.
+    """
+    from one.core.run_context import RunLimits
+
+    try:
+        return RunLimits.from_config(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _validate_presets(value: Any) -> Any:
+    """presets rule: ``validate_preset_overrides``, kept ValueError-only."""
+    from one.core.presets import validate_preset_overrides
+
+    try:
+        return validate_preset_overrides(value)
+    except (ValueError, TypeError, OverflowError) as exc:
+        raise ValueError(str(exc)) from exc
+
+
+def _validate_budget_number(name: str, value: Any) -> Any:
+    """One legacy ``budget`` limit: a number ``int()`` can actually convert.
+
+    ``budget`` is the pre-runBudget setting, and its getter converts with ``int()``.
+    A stored ``1e999`` (JSON parses it to ``inf``) made that conversion raise
+    ``OverflowError`` inside ``AgentSession._budget_exceeded()``, i.e. inside the model
+    loop (#137 review P3).  The rule is exactly the getter's usability rule, so no
+    config that used to work is refused: a float, ``null`` and an arbitrarily large
+    integer stay accepted (Python converts them and a huge limit just means "no
+    limit"), while a non-number, a bool and ``inf``/``-inf``/``nan`` are refused before
+    anything is persisted.  Unknown ``budget`` keys stay unvalidated for the Doctor to
+    report, exactly like unknown ``webConnect`` keys.
+    """
+    if value is None:
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"budget.{name} must be a finite number")
+    try:
+        int(value)
+    except (OverflowError, ValueError) as exc:
+        # ``int(inf)``/``int(nan)`` are the conversions the getter could never finish.
+        raise ValueError(f"budget.{name} must be a finite number") from exc
+    return value
+
+
+def _validate_budget_settings(value: Any) -> Any:
+    """budget rule: the object its getters read, kept ValueError-only."""
+    if not isinstance(value, dict):
+        raise ValueError("budget must be an object")
+    for name in ("maxTokens", "maxTimeSec"):
+        if name in value:
+            _validate_budget_number(name, value[name])
+    return value
+
+
+# Leaf settings: one validator per dotted key.  The same function normalizes the
+# value before it is persisted and re-checks the effective value after a write,
+# so what ONE persists is exactly what ONE accepts.
+_CONFIG_VALUE_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+    "context.policy": _validate_context_policy,
+    "generation.maxOutputTokens": _validate_max_output_tokens,
+    "generation.defaultTopP": _validate_top_p,
+    "generation.defaultTopK": _validate_top_k,
+    "webConnect.userAgent": _validate_web_connect_user_agent,
+    "askUser.timeoutSec": _validate_ask_user_timeout,
+    "providers.timeoutSec": _validate_provider_timeout,
+}
+
+# Group settings: one validator for the whole subtree, so a parent write hits the
+# same rules as its leaf keys.  This is what makes `one config webConnect '{...}'`
+# fail on the leaf that is actually unusable.
+_CONFIG_GROUP_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+    "webConnect": validate_web_connect_settings,
+    "runBudget": _validate_run_budget,
+    "presets": _validate_presets,
+    "budget": _validate_budget_settings,
+}
+
+
+def _normalize_web_connect_group(value: Any) -> Any:
+    """Normalize only the ``webConnect`` keys a parent write actually supplies.
+
+    ``validate_web_connect_settings()`` fills in every default; persisting its
+    result would freeze derived defaults (notably the version-tracked
+    ``userAgent``) into the user's file.  The validated subtree is therefore
+    applied back onto the written subtree key by key, and unknown keys stay
+    untouched for the Doctor to report.
+    """
+    if not isinstance(value, dict):
+        return value
+    validated = validate_web_connect_settings(value)
+    normalized = dict(value)
+    for name, item in validated.items():
+        if name in value:
+            normalized[name] = item
+    return normalized
+
+
+# Groups whose persisted form is the validated form, so a parent write and a leaf
+# write persist the same bytes.  ``runBudget``/``presets`` validate but do not
+# rewrite the written object.
+_CONFIG_GROUP_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
+    "webConnect": _normalize_web_connect_group,
+}
+
+#: Settings whose runtime getters validate every raw layer before merging:
+#: ``get_run_limits`` and ``get_preset_overrides``.  A write is accepted only when
+#: those same layers hold valid values, because otherwise the write leaves its own
+#: getter unusable (#137 review P2).  ``webConnect`` is deliberately absent:
+#: ``get_web_connect_settings`` validates the merged view, so a value there that is
+#: shadowed by another layer is a Doctor concern, not a reason to block every
+#: unrelated write in the group.  ``budget`` is absent for the same reason:
+#: ``get_budget_settings`` reads the merged settings only.
+_PER_LAYER_VALIDATED_SETTINGS: frozenset[str] = frozenset({"runBudget", "presets"})
+
+
+def _validate_effective_setting(settings: dict[str, Any], dotted: str) -> Any:
+    """Run one setting's rule against the settings the runtime getters read."""
+    group_validator = _CONFIG_GROUP_VALIDATORS.get(dotted)
+    if group_validator is not None:
+        return group_validator(settings.get(dotted, {}))
+    return _CONFIG_VALUE_VALIDATORS[dotted](_read_config_path(settings, dotted.split(".")))
+
+
+def _config_validated_keys_intersecting(parts: list[str]) -> list[str]:
+    """Validated settings a write to ``parts`` can change, most specific first.
+
+    A leaf write intersects its own setting and every group above it; a group
+    write intersects the group and every validated leaf below it.  The order is
+    part of the message contract: the setting the user named is reported before
+    an ancestor group, and a group before the leaves below it.
+    """
+    typed = ".".join(parts)
+    matched: list[str] = []
+    for dotted in list(_CONFIG_GROUP_VALIDATORS) + list(_CONFIG_VALUE_VALIDATORS):
+        validated = dotted.split(".")
+        if validated[: len(parts)] == parts or parts[: len(validated)] == validated:
+            matched.append(dotted)
+    matched.sort(key=lambda dotted: (0 if dotted == typed or dotted.startswith(typed + ".") else 1, dotted))
+    return matched
+
+
+def _config_default_is_text(key: str) -> bool:
+    """True when the default for ``key`` is a string, i.e. bare text is a value.
+
+    This is what separates ``one config theme dark`` (a plain string is the value)
+    from ``one config webConnect.maxRedirects dark`` (the value must be JSON).
+    """
+    try:
+        return isinstance(_read_config_path(DEFAULT_SETTINGS, key.split(".")), str)
+    except ValueError:
+        return False
+
+
+def parse_config_value_text(settings: Any, key: str, raw: str) -> Any:
+    """Parse one raw ``/config`` value token the same way in every mode.
+
+    The CLI, the legacy TUI ``/config`` handler and the interactive ``/config``
+    handler each had their own ``json.loads`` with a bare ``except: pass``, so the
+    same text could persist as a string in one mode and be rejected in another.
+    JSON is tried first, so ``theme '"dark"'``, numbers, booleans and objects keep
+    working.  Text that is not JSON stays a plain string only for a key whose
+    default is a string (``theme dark``, ``context.policy provider-default``);
+    otherwise it raises ``ValueError`` naming the key once.  A settings object
+    without the shared validator (a duck-typed test double) keeps the old
+    behavior.
+    """
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+    validator = getattr(settings, "validate_config_value", None)
+    if validator is None:
+        return raw
+    try:
+        return validator(key, raw)
+    except ValueError as exc:
+        if _config_default_is_text(key):
+            raise ValueError(str(exc)) from exc
+        raise ValueError(f"{key} requires a JSON value (number, boolean, string or object)") from exc
 
 
 class SettingsManager:
@@ -797,7 +1148,10 @@ class SettingsManager:
     def get_context_policy(self) -> str:
         context = self.merged().get("context", {})
         policy = context.get("policy") if isinstance(context, dict) else None
-        return policy if isinstance(policy, str) and policy in {"endpoint-max", "provider-default"} else "endpoint-max"
+        # ``CONTEXT_POLICIES`` is the one list of accepted policies; the read-time
+        # fallback stays silent, the write-time guard raises (see
+        # ``_validate_context_policy``).
+        return policy if isinstance(policy, str) and policy in CONTEXT_POLICIES else "endpoint-max"
 
     def get_compaction_threshold_percent(self) -> float:
         return float(self.get_compaction_settings().get("thresholdPercent", 80))
@@ -1140,47 +1494,12 @@ class SettingsManager:
         return bool(bash.get("showOutput", False)) if isinstance(bash, dict) else False
 
     def get_web_connect_settings(self) -> dict[str, int | float | bool | str]:
-        """Return validated limits for the GET-only ``web_connect`` tool."""
-        raw = self.merged().get("webConnect", {})
-        if not isinstance(raw, dict):
-            raise ValueError("webConnect settings must be an object")
-        # The one source of the User-Agent rule lives with the tool that sends
-        # the header, so the settings layer and the request cannot drift apart.
-        from one.tools.web_connect import validate_web_connect_user_agent
+        """Return validated limits for the GET-only ``web_connect`` tool.
 
-        def positive_number(name: str) -> int | float:
-            value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
-            if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-                raise ValueError(f"webConnect.{name} must be a positive finite number")
-            return value
-
-        def positive_integer(name: str) -> int:
-            value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
-            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
-                raise ValueError(f"webConnect.{name} must be a positive integer")
-            return value
-
-        def boolean(name: str) -> bool:
-            value = raw.get(name, DEFAULT_SETTINGS["webConnect"][name])
-            if not isinstance(value, bool):
-                raise ValueError(f"webConnect.{name} must be a boolean")
-            return value
-
-        redirects = raw.get("maxRedirects", DEFAULT_SETTINGS["webConnect"]["maxRedirects"])
-        if isinstance(redirects, bool) or not isinstance(redirects, int) or redirects < 0:
-            raise ValueError("webConnect.maxRedirects must be a non-negative integer")
-        return {
-            "timeoutSec": positive_number("timeoutSec"),
-            "maxResponseBytes": positive_integer("maxResponseBytes"),
-            "maxOutputChars": positive_integer("maxOutputChars"),
-            "maxRedirects": redirects,
-            "extractMainContent": boolean("extractMainContent"),
-            "preserveLinks": boolean("preserveLinks"),
-            "preserveCodeBlocks": boolean("preserveCodeBlocks"),
-            "userAgent": validate_web_connect_user_agent(
-                raw.get("userAgent", DEFAULT_SETTINGS["webConnect"]["userAgent"])
-            ),
-        }
+        The rules live in ``validate_web_connect_settings`` so the read-time
+        getter, the write-time guard and the Doctor share one source.
+        """
+        return validate_web_connect_settings(self.merged().get("webConnect", {}))
 
     def set_bash_show_output(self, enabled: bool, persist: bool = True) -> None:
         if persist:
@@ -1210,10 +1529,29 @@ class SettingsManager:
         return RunLimits.from_config(self.merged().get("runBudget", {}))
 
     def get_budget_max_tokens(self) -> int:
-        return int(self.get_budget_settings().get("maxTokens") or 0)
+        return self._budget_limit("maxTokens")
 
     def get_budget_max_time_sec(self) -> int:
-        return int(self.get_budget_settings().get("maxTimeSec") or 0)
+        return self._budget_limit("maxTimeSec")
+
+    def _budget_limit(self, name: str) -> int:
+        """One legacy ``budget`` limit as an int, on the ValueError-only contract.
+
+        ``budget`` is validated on write now (see ``_validate_budget_number``), so the
+        config surface cannot persist a value this conversion cannot finish.  The guard
+        stays for a value that is already in a settings file: a stored ``1e999`` (JSON
+        parses it to ``inf``) made ``int()`` raise ``OverflowError`` inside
+        ``AgentSession._budget_exceeded()``, i.e. inside the model loop (#137 review P3).
+        A value ``int()`` could already handle keeps its exact previous behavior,
+        including an arbitrarily large integer, which Python converts and which simply
+        means "effectively no limit".  Only a value that could not be converted raises,
+        and it names the setting instead of surfacing an unchecked exception class.
+        """
+        value = self.get_budget_settings().get(name) or 0
+        try:
+            return int(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"budget.{name} must be a finite number") from exc
 
     def get_packages(self) -> list[str]:
         return list(self.merged().get("packages", []))
@@ -1361,41 +1699,370 @@ class SettingsManager:
         self._global["packages"] = sorted(set(packages))
         self._save_global()
 
-    def set_config_value(self, key: str, value: Any) -> None:
-        # Dotted-path setter for simple CLI config edits.
+    def set_config_value(self, key: str, value: Any) -> str:
+        """Dotted-path setter for config edits, validated at write time.
+
+        Returns the settings scope the value was written to (``"global"``, or
+        ``"project"`` for a repair write; see ``_config_repair_scope``).
+
+        Order is the contract: the key segments are validated before anything is
+        mutated, the value is normalized through the setting's own validator
+        (leaf or group), and the RESULTING settings are validated through the
+        same rules the runtime getters use (see ``validate_config_value``).  A
+        rejected value leaves no file and no in-memory change, mirroring the
+        rollback style of ``set_tool_approval``: ``_save_global()`` never runs for
+        a rejection.  The rollback catches every exception a validator could
+        possibly raise, so a validator bug can never leave a poisoned layer.
+        """
         self._require_writable_global()
-        parts = [p for p in key.split(".") if p]
+        parts = self._config_key_parts(key)
+        self._reject_descend_through_leaf(parts)
+        dotted = ".".join(parts)
+        normalized = self._normalize_config_value(parts, value)
+        alias_parts = self._settings_write_alias(dotted)
+        validated = self._validated_keys_for_write(parts, alias_parts)
+        if not validated:
+            # No setting on this path has a rule, so there is nothing to validate
+            # and nothing to roll back: no layer copy is made for such a write.
+            self._apply_config_write(self._global, parts, normalized, alias_parts)
+            self._save_global()
+            return "global"
+
+        # Which stored layers already hold an invalid value for each setting this
+        # write can change.  Captured before the write so a message can tell a
+        # pre-existing value in another file apart from the value just written.
+        stored = self._stored_config_offenders(validated)
+        previous_global = deepcopy(self._global)
+        previous_initial = deepcopy(self._initial) if self._initial is not None else None
+        previous_project: dict[str, Any] | None = None
+        try:
+            self._apply_config_write(self._global, parts, normalized, alias_parts)
+            failure = self._first_config_failure(self.merged(), validated)
+            if failure is None:
+                # The merged view can hide an invalid value in one raw layer for a
+                # setting whose getter validates the layers; accepting the write would
+                # leave that getter unusable (#137 review P2).
+                failure = self._first_layer_config_failure(self._config_write_layers(), validated)
+            if failure is None:
+                self._save_global()
+                return "global"
+            blamed, message = failure
+            if not self._config_repair_possible(stored, blamed):
+                raise self._config_error(blamed, message, parts, stored.get(blamed, []))
+            # Repair: the value is shadowed by the project layer, so a global-only
+            # write can never make the effective settings valid.  Apply the same
+            # write to the layer that holds the invalid value instead.
+            self._global = previous_global
+            self._initial = previous_initial
+            previous_project = deepcopy(self._project)
+            self._apply_config_write(self._project, parts, normalized, alias_parts)
+            failure = self._first_config_failure(self.merged(), validated)
+            if failure is None:
+                failure = self._first_layer_config_failure(self._config_write_layers(), validated)
+            if failure is not None:
+                self._project = previous_project
+                raise self._config_error(failure[0], failure[1], parts, stored.get(failure[0], []))
+        except (ValueError, OverflowError, TypeError):
+            self._global = previous_global
+            self._initial = previous_initial
+            if previous_project is not None:
+                self._project = previous_project
+            raise
+        self._save_project()
+        return "project"
+
+    def validate_config_value(self, key: str, value: Any) -> Any:
+        """Return the normalized value ONE would persist for ``key``.
+
+        The shared validation surface for every caller (CLI, TUI, interactive,
+        RPC, runtime host): the dotted key is validated first, the value is
+        normalized through its own validator (leaf or group, so normalization is
+        what gets persisted), and every validated setting the write can affect is
+        checked against the settings the runtime getters would read.  A parent
+        write such as ``webConnect`` therefore hits the same rules as its leaf
+        keys, and a rejection carries the same scoped message ``set_config_value``
+        would raise.  Nothing is mutated or persisted here; ``set_config_value``
+        is the enforcement point.
+        """
+        parts = self._config_key_parts(key)
+        self._reject_descend_through_leaf(parts)
+        dotted = ".".join(parts)
+        normalized = self._normalize_config_value(parts, value)
+        alias_parts = self._settings_write_alias(dotted)
+        validated = self._validated_keys_for_write(parts, alias_parts)
+        if not validated:
+            return normalized
+        stored = self._stored_config_offenders(validated)
+        candidate = deepcopy(self.merged())
+        # The same two views the setter checks: the merged settings and the raw
+        # layers the per-layer getters validate (#137 review P2).
+        preview = self._preview_config_layers()
+        self._write_into(candidate, parts, normalized, alias_parts)
+        self._write_into(preview[0][1], parts, normalized, alias_parts)
+        failure = self._first_config_failure(candidate, validated)
+        if failure is None:
+            failure = self._first_layer_config_failure(preview, validated)
+        if failure is not None and self._config_repair_possible(stored, failure[0]):
+            # Mirror the repair rule so a preview never rejects a value the setter
+            # would accept.
+            candidate = deepcopy(self.merged())
+            preview = self._preview_config_layers()
+            self._write_into(candidate, parts, normalized, alias_parts)
+            self._write_into(preview[1][1], parts, normalized, alias_parts)
+            failure = self._first_config_failure(candidate, validated)
+            if failure is None:
+                failure = self._first_layer_config_failure(preview, validated)
+        if failure is not None:
+            raise self._config_error(failure[0], failure[1], parts, stored.get(failure[0], []))
+        return normalized
+
+    @staticmethod
+    def _config_key_parts(key: str) -> list[str]:
+        """Split and validate a dotted config key before any mutation."""
+        if not isinstance(key, str):
+            raise ValueError("Invalid config key")
+        parts = key.split(".")
         if not parts:
             raise ValueError("Invalid config key")
-        if key == "context.policy" and (not isinstance(value, str) or value not in {"endpoint-max", "provider-default"}):
-            raise ValueError("context.policy must be 'endpoint-max' or 'provider-default'")
-        if key == "generation.maxOutputTokens" and (
-            not isinstance(value, int) or isinstance(value, bool) or value <= 0
-        ):
-            raise ValueError("generation.maxOutputTokens must be a positive integer")
-        if key == "webConnect.userAgent":
-            # Reject an unusable value at write time instead of persisting a
-            # settings file that makes every later web_connect call fail.
-            from one.tools.web_connect import validate_web_connect_user_agent
-
-            value = validate_web_connect_user_agent(value)
         for part in parts:
+            if not part:
+                # Empty segments used to be dropped silently, so
+                # ``webConnect..maxRedirects`` wrote ``webConnect.maxRedirects``.
+                raise ValueError(f"Invalid config key segment: {key!r} has an empty segment")
             if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", part):
                 raise ValueError(f"Invalid config key segment: {part}")
-        self._write_config_path(self._global, parts, value)
-        if self._initial is not None:
-            self._write_config_path(self._initial, parts, deepcopy(value))
-        alias_parts = self._settings_write_alias(key)
+        return parts
+
+    @staticmethod
+    def _reject_descend_through_leaf(parts: list[str]) -> None:
+        """Refuse a key that descends through a validated scalar setting.
+
+        ``webConnect.maxRedirects`` is a number, not an object, so
+        ``webConnect.maxRedirects.extra`` would persist a subtree that every getter
+        rejects (#137 review m2).
+        """
+        for index in range(1, len(parts)):
+            leaf = ".".join(parts[:index])
+            if leaf in _CONFIG_VALUE_VALIDATORS:
+                raise ValueError(
+                    f"Invalid config key: {leaf} is a setting, not an object (cannot write {'.'.join(parts)})"
+                )
+
+    @staticmethod
+    def _normalize_config_value(parts: list[str], value: Any) -> Any:
+        """Normalize a written value through its setting's own validator.
+
+        A leaf write uses the leaf validator; a write whose parts equal a
+        validated GROUP key uses the group normalizer, so a parent write persists
+        the same normalized subtree a leaf write would (#137 review M3).
+        """
+        dotted = ".".join(parts)
+        normalizer = _CONFIG_VALUE_VALIDATORS.get(dotted) or _CONFIG_GROUP_NORMALIZERS.get(dotted)
+        return normalizer(value) if normalizer is not None else value
+
+    @staticmethod
+    def _validated_keys_for_write(parts: list[str], alias_parts: list[str] | None) -> list[str]:
+        """Validated settings a write (and its alias) can change."""
+        validated = _config_validated_keys_intersecting(parts)
         if alias_parts is not None:
-            # ``subagents.timeoutSec`` is the legacy name of the child idle
-            # timeout. Persisting only the legacy name let a newer
-            # ``idleTimeoutSec`` in another layer silently shadow the value the
-            # user just wrote, so both names are written into the same layer
-            # (the same normalization the Doctor v0->1 migration performs).
-            self._write_config_path(self._global, alias_parts, value)
-            if self._initial is not None:
-                self._write_config_path(self._initial, alias_parts, deepcopy(value))
-        self._save_global()
+            validated += [dotted for dotted in _config_validated_keys_intersecting(alias_parts)
+                          if dotted not in validated]
+        return validated
+
+    def _config_layers(self) -> tuple[tuple[str, dict[str, Any], Path | None], ...]:
+        """The raw layers the merged settings are built from, with their files.
+
+        For an in-memory manager the raw global source is ``_initial`` (the
+        mapping it was constructed with), exactly like the getters treat it.
+        """
+        global_layer = self._initial if self._in_memory else self._global
+        return (("global", global_layer if global_layer is not None else {}, self._global_path),
+                ("project", self._project, self._project_path))
+
+    def _stored_config_offenders(
+        self, validated: list[str]
+    ) -> dict[str, list[tuple[str, Path | None, str]]]:
+        """Stored layers that already hold an invalid value, per validated setting.
+
+        Computed before the write so the rejection message can name the scope and
+        file of a value the user did not just write (``project settings: ...``),
+        mirroring ``get_run_limits`` and ``get_preset_overrides``.  Each entry also
+        carries that layer's own failure message: two layers can fail the same setting
+        for different reasons, and each must be reported as its own defect (#137 review
+        P2 follow-up).
+        """
+        layers = self._config_layers()
+        return {
+            dotted: [offender
+                      for scope, layer, path in layers
+                      if (offender := self._layer_offender(scope, layer, path, dotted)) is not None]
+            for dotted in validated
+        }
+
+    @staticmethod
+    def _first_config_failure(settings: dict[str, Any], validated: list[str]) -> tuple[str, str] | None:
+        """First validated setting ``settings`` fails, with that setting's message."""
+        for dotted in validated:
+            try:
+                _validate_effective_setting(settings, dotted)
+            except (ValueError, OverflowError, TypeError) as exc:
+                return dotted, str(exc)
+        return None
+
+    @staticmethod
+    def _layer_failure(layer: dict[str, Any], dotted: str) -> str | None:
+        """The message one raw layer fails with for ``dotted``, or None when it is valid.
+
+        ``None`` is the valid answer, so a caller tests ``is not None``: a validator may
+        report an empty message.
+        """
+        try:
+            _validate_effective_setting(layer, dotted)
+        except (ValueError, OverflowError, TypeError) as exc:
+            return str(exc)
+        return None
+
+    @staticmethod
+    def _layer_names_setting(layer: dict[str, Any], dotted: str) -> bool:
+        """Whether one raw layer actually holds a value for ``dotted``.
+
+        The getters only validate a scope that names the setting (``get_run_limits``
+        checks ``if "runBudget" in settings``), so an absent key contributes no value
+        and cannot be the layer holding an invalid one.  A layer whose ancestor is not
+        an object does name the setting badly, so it stays an offender and reports its
+        own message (``generation must be an object``).
+        """
+        current: Any = layer
+        for part in dotted.split("."):
+            if not isinstance(current, dict):
+                return True
+            if part not in current:
+                return False
+            current = current[part]
+        return True
+
+    @classmethod
+    def _layer_offender(
+        cls, scope: str, layer: dict[str, Any], path: Path | None, dotted: str
+    ) -> tuple[str, Path | None, str] | None:
+        """``(scope, file, that layer's own message)`` when the layer holds an invalid value."""
+        if not cls._layer_names_setting(layer, dotted):
+            return None
+        message = cls._layer_failure(layer, dotted)
+        if message is None:
+            return None
+        return scope, path, message
+
+    def _config_write_layers(self) -> tuple[tuple[str, dict[str, Any]], ...]:
+        """The two raw mappings the per-layer getters validate.
+
+        ``get_run_limits`` and ``get_preset_overrides`` validate ``_global`` and
+        ``_project``, so the write-time rule reads those two rather than
+        ``_config_layers()``, which reports ``_initial`` as the global source of an
+        in-memory manager.
+        """
+        return (("global", self._global), ("project", self._project))
+
+    def _preview_config_layers(self) -> tuple[tuple[str, dict[str, Any]], ...]:
+        """Detached copies of the write layers, for a mutation-free preview."""
+        scope, layer = self._config_write_layers()[0]
+        return ((scope, deepcopy(layer)), ("project", deepcopy(self._project)))
+
+    @staticmethod
+    def _first_layer_config_failure(
+        layers: tuple[tuple[str, dict[str, Any]], ...], validated: list[str]
+    ) -> tuple[str, str] | None:
+        """First per-layer setting for which a raw layer still holds an invalid value.
+
+        Mirrors ``get_run_limits``/``get_preset_overrides``, which validate each scope
+        before merging and therefore raise on a value the merged view hides: a global
+        ``runBudget.maxTokens = -1`` shadowed by a valid project ``runBudget`` merges
+        clean, yet the getter still fails (#137 review P2).  Only
+        ``_PER_LAYER_VALIDATED_SETTINGS`` are examined, with the getters' own presence
+        guard -- a layer that does not name the setting contributes no value, so an
+        absent key never invents a failure.
+        """
+        for dotted in validated:
+            if dotted not in _PER_LAYER_VALIDATED_SETTINGS:
+                continue
+            for _scope, layer in layers:
+                if dotted not in layer:
+                    continue
+                try:
+                    _validate_effective_setting(layer, dotted)
+                except (ValueError, OverflowError, TypeError) as exc:
+                    return dotted, str(exc)
+        return None
+
+    def _config_repair_possible(self, stored: dict[str, list[tuple[str, Path | None, str]]], blamed: str) -> bool:
+        """True when the invalid value lives in a writable project layer.
+
+        Chosen semantics for #137 (review M1): the settings the runtime getters
+        read must be valid, so an invalid value in the project layer does block an
+        unrelated global write — the message then names the project scope and file.
+        But a project value also *shadows* the global layer, so a global-only write
+        of that key could never repair it.  When the stored invalid value is in the
+        project layer, the same write is retried against that layer (the precedence
+        the dedicated setters ``set_subagents_enabled``/``set_agent_autonomous``
+        already follow), and it is accepted only if the merged settings become
+        valid.  A write that would have succeeded never changes layer because of
+        this rule; it only decides where a would-be rejection lands.  A malformed
+        project file is never repaired from here: it stays locked and the caller
+        must edit it by hand.
+        """
+        if self._project_is_locked:
+            return False
+        return any(scope == "project" for scope, _path, _message in stored.get(blamed, []))
+
+    def _config_error(self, blamed: str, message: str, parts: list[str],
+                      offenders: list[tuple[str, Path | None, str]]) -> ValueError:
+        """Build a rejection message that names the scope, the key and the file.
+
+        Mirrors ``get_run_limits``/``get_preset_overrides``, which prefix the
+        offending scope: a value the user never wrote must not be reported as if it
+        were theirs, and the message says where to fix it.  When the invalid value
+        came from this write instead of a stored layer, the message names the dotted
+        key the user typed and the setting that key replaced.
+        """
+        typed = ".".join(parts)
+        if not offenders:
+            if blamed == typed:
+                return ValueError(message)
+            if typed.startswith(blamed + "."):
+                # The blamed setting is an ancestor of the key the user typed
+                # (`webConnect.maxRedirects.extra`), so the message must also name
+                # the key that was actually written.
+                return ValueError(f"{message} (from the write to {typed})")
+            # A parent write: the rule names the leaf the typed key replaced.
+            return ValueError(f"{message} (the write to {typed} replaced {blamed})")
+        segments = []
+        for scope, path, offender_message in offenders:
+            location = f"the {scope} settings file ({path})" if path is not None else f"the {scope} settings layer"
+            segments.append(f"{scope} settings: {offender_message}; fix it in {location}")
+        return ValueError("; ".join(segments))
+
+    def _apply_config_write(
+        self, target: dict[str, Any], parts: list[str], value: Any, alias_parts: list[str] | None
+    ) -> None:
+        """Write one normalized value (and its alias) into one settings layer."""
+        self._write_into(target, parts, value, alias_parts)
+        if self._initial is not None and target is self._global:
+            self._write_into(self._initial, parts, deepcopy(value), alias_parts)
+
+    def _write_into(
+        self, root: dict[str, Any], parts: list[str], value: Any, alias_parts: list[str] | None
+    ) -> None:
+        """Write one value into a settings layer, plus its alias when it has one.
+
+        ``subagents.timeoutSec`` is the legacy name of the child idle timeout.
+        Persisting only the legacy name let a newer ``idleTimeoutSec`` in another
+        layer silently shadow the value the user just wrote, so both names are
+        written into the same layer (the same normalization the Doctor v0->1
+        migration performs).
+        """
+        self._write_config_path(root, parts, value)
+        if alias_parts is not None:
+            self._write_config_path(root, alias_parts, value)
 
     @staticmethod
     def _write_config_path(root: dict[str, Any], parts: list[str], value: Any) -> None:

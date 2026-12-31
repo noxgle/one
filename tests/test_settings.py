@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -1129,3 +1130,672 @@ def test_set_config_value_rejects_an_unusable_web_connect_user_agent(tmp_path) -
     persisted = json.loads(path.read_text(encoding="utf-8"))
     assert persisted["webConnect"]["userAgent"] == "MyAgent/1.0"
     assert settings.get_web_connect_settings()["userAgent"] == "MyAgent/1.0"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        # The exact parent writes from issue #137: previously exit 0 and a file
+        # the getters then rejected.
+        ("webConnect", {"userAgent": "bad\r\ninject", "maxRedirects": -5}, "webConnect"),
+        ("webConnect", {"maxRedirects": -5}, "maxRedirects must be a non-negative integer"),
+        ("webConnect", {"timeoutSec": 0}, "timeoutSec must be a positive finite number"),
+        ("webConnect", {"maxResponseBytes": 0}, "maxResponseBytes must be a positive integer"),
+        ("webConnect", {"maxOutputChars": False}, "maxOutputChars"),
+        ("webConnect", {"extractMainContent": 1}, "extractMainContent must be a boolean"),
+        ("webConnect", {"userAgent": "MyAgent/1.0\r\nX-Injected: 1"}, "userAgent"),
+        ("generation", {"maxOutputTokens": 0}, "generation.maxOutputTokens must be a positive integer"),
+        ("generation", {"maxOutputTokens": 1, "defaultTopP": 1.5}, "top_p must be between 0.0 and 1.0"),
+        ("generation", {"maxOutputTokens": 1, "defaultTopK": 1.5}, "top_k must be a whole number"),
+        ("context", {"policy": "nonsense"}, "context.policy must be 'endpoint-max' or 'provider-default'"),
+        ("askUser", {"timeoutSec": -1}, "askUser.timeoutSec must be an integer >= 0"),
+        ("providers", {"timeoutSec": 9}, "providers.timeoutSec must be an integer >= 10"),
+        ("runBudget", {"maxTokens": -1}, "runBudget.maxTokens must be a non-negative integer"),
+        ("presets", {"overrides": {"Bad ID": {}}}, "Invalid preset ID"),
+        # A leaf write is validated through the same rule as its parent.
+        ("webConnect.maxRedirects", -5, "maxRedirects must be a non-negative integer"),
+        ("generation.defaultTopP", "0.5", "top_p must be a number from 0.0 to 1.0"),
+        ("askUser.timeoutSec", -1, "askUser.timeoutSec"),
+        ("providers.timeoutSec", "300", "providers.timeoutSec"),
+    ],
+)
+def test_set_config_value_validates_parent_and_leaf_writes(
+    tmp_path: Path, key: str, value: object, message: str
+) -> None:
+    """Validation belongs to the setting, not to the exact dotted key typed (#137)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError, match=message):
+        settings.set_config_value(key, value)
+    # Nothing persisted and nothing mutated in memory: no half-written file, and
+    # a fresh manager still reads the defaults.
+    assert not path.exists()
+    # Assert on the RAW layer, not through a getter: a getter normalizes an
+    # invalid stored value to the default, so a getter-only assertion would pass
+    # even if the rejected value had been persisted (#137 review m1).
+    assert settings.get_global_settings() == SettingsManager(str(agent), str(agent)).get_global_settings()
+    assert "context" not in settings._global or "policy" not in settings._global["context"]
+    assert "generation" not in settings._global or "maxOutputTokens" not in settings._global["generation"]
+    assert "webConnect" not in settings._global or "maxRedirects" not in settings._global["webConnect"]
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert settings.get_generation_max_output_tokens() == 16_384
+    assert settings.get_context_policy() == "endpoint-max"
+    assert SettingsManager(str(agent), str(agent)).get_context_policy() == "endpoint-max"
+
+
+def test_set_config_value_rejection_rolls_back_layers_and_keeps_the_file(tmp_path: Path) -> None:
+    """A rejected write leaves the stored layer and the file exactly as they were."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    original = {"webConnect": {"maxRedirects": 2}, "theme": "hacker"}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    settings = SettingsManager(str(agent), str(agent))
+    # Raw text comparison: `get_global_settings()` merges defaults, so it would
+    # hide a persisted `maxRedirects: -1` (#137 review m1).
+    before_raw = path.read_text(encoding="utf-8")
+    before_layer = json.dumps(settings._global, sort_keys=True)
+    with pytest.raises(ValueError, match="maxRedirects"):
+        settings.set_config_value("webConnect", {"maxRedirects": -1, "timeoutSec": 3})
+    assert json.loads(path.read_text(encoding="utf-8")) == original
+    assert path.read_text(encoding="utf-8") == before_raw
+    assert json.dumps(settings._global, sort_keys=True) == before_layer
+    assert settings.get_web_connect_settings()["maxRedirects"] == 2
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("webConnect", {"maxRedirects": 0, "timeoutSec": 1.5}, {"maxRedirects": 0, "timeoutSec": 1.5}),
+        ("context", {"policy": "provider-default"}, {"policy": "provider-default"}),
+        ("generation", {"maxOutputTokens": 32_768}, {"maxOutputTokens": 32_768}),
+        ("generation", {"maxOutputTokens": 1, "defaultTopP": 0.95, "defaultTopK": 0},
+         {"maxOutputTokens": 1, "defaultTopP": 0.95, "defaultTopK": 0}),
+        ("providers", {"timeoutSec": 10}, {"timeoutSec": 10}),
+        ("askUser", {"timeoutSec": 0}, {"timeoutSec": 0}),
+        ("runBudget", {"maxTokens": 1000}, {"maxTokens": 1000}),
+    ],
+)
+def test_set_config_value_accepts_valid_parent_writes(
+    tmp_path: Path, key: str, value: object, expected: dict
+) -> None:
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    settings.set_config_value(key, value)
+    assert json.loads(path.read_text(encoding="utf-8"))[key.split(".")[0]] == expected
+    merged = SettingsManager(str(agent), str(agent)).merged()[key.split(".")[0]]
+    assert all(merged[name] == item for name, item in expected.items())
+
+
+def test_validate_config_value_is_the_shared_normalizing_validator(tmp_path: Path) -> None:
+    """The public validator normalizes, names the key, and mutates nothing."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    settings = SettingsManager(str(agent), str(agent))
+    assert settings.validate_config_value("webConnect.userAgent", "  MyAgent/1.0  ") == "MyAgent/1.0"
+    assert settings.validate_config_value("generation.maxOutputTokens", 32_768) == 32_768
+    assert settings.validate_config_value("context.policy", "provider-default") == "provider-default"
+    # An unvalidated open key keeps its value unchanged.
+    assert settings.validate_config_value("theme", "dark") == "dark"
+    with pytest.raises(ValueError, match="webConnect.maxRedirects"):
+        settings.validate_config_value("webConnect", {"maxRedirects": -1})
+    assert not (agent / "settings.json").exists()
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    with pytest.raises(ValueError, match="Invalid config key segment"):
+        settings.validate_config_value("bad key", 1)
+    assert settings.validate_config_value("subagents.timeoutSec", 900) == 900
+
+
+def test_open_ended_groups_stay_unvalidated_on_write(tmp_path: Path) -> None:
+    """Documented boundary: getters normalize these today, so writes stay permissive."""
+    settings = SettingsManager.in_memory({})
+    settings.set_config_value("compaction.minKeptMessages", True)
+    settings.set_config_value("tools.maxSteps", 0)
+    settings.set_config_value("tui.infoPanel", "anywhere")
+    settings.set_config_value("mcpServers.demo", {"command": "true"})
+    settings.set_config_value("providerProfiles.chatgpt", {"experimentalStableSessionId": False})
+    settings.set_config_value("thinkingBudgets.custom", {"arbitrary": 1})
+    assert settings.get_effective_compaction_min_kept_messages() == 8
+    assert settings.get_tool_max_steps() == 0
+    assert settings.get_tui_info_panel() == "top"
+
+
+def test_subagents_timeout_alias_write_still_validates_and_persists_both_names(tmp_path: Path) -> None:
+    """The alias behavior of ``subagents.timeoutSec`` is unchanged by #137."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    settings.set_config_value("subagents.timeoutSec", 900)
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["subagents"] == {"timeoutSec": 900, "idleTimeoutSec": 900}
+    assert settings.get_subagents_idle_timeout_sec() == 900
+    assert SettingsManager(str(agent), str(agent)).get_subagents_idle_timeout_sec() == 900
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        # A 400-digit int makes ``math.isfinite()`` raise OverflowError, and
+        # ``1e999``/``-1e999`` are non-finite floats.  Every one of them must
+        # arrive as a ValueError naming the setting (#137 review C1).
+        ("webConnect.timeoutSec", int("9" * 400), "webConnect.timeoutSec must be a positive finite number"),
+        ("webConnect.timeoutSec", 1e999, "webConnect.timeoutSec must be a positive finite number"),
+        ("webConnect.timeoutSec", -1e999, "webConnect.timeoutSec must be a positive finite number"),
+        ("webConnect", {"timeoutSec": int("9" * 400)}, "webConnect.timeoutSec must be a positive finite number"),
+        ("webConnect", {"maxResponseBytes": 1e999}, "webConnect.maxResponseBytes must be a positive integer"),
+        ("webConnect", {"timeoutSec": float("inf")}, "webConnect.timeoutSec must be a positive finite number"),
+        # ``normalize_top_p()`` calls ``float(value)``: OverflowError for a huge int.
+        ("generation.defaultTopP", int("9" * 400), "generation.defaultTopP"),
+        ("generation.defaultTopP", 1e999, "top_p must be between 0.0 and 1.0"),
+        ("generation.defaultTopK", int("9" * 400), "generation.defaultTopK"),
+        ("generation", {"maxOutputTokens": 1, "defaultTopP": int("9" * 400)}, "generation.defaultTopP"),
+    ],
+)
+def test_set_config_value_rejects_non_finite_numbers_as_value_error(
+    tmp_path: Path, key: str, value: object, message: str
+) -> None:
+    """No validator on this surface may raise anything but ValueError (#137 review C1)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError, match=message):
+        settings.set_config_value(key, value)
+    # The live manager stays usable: the rejected value never reached a layer, so
+    # the getter keeps returning the sane default for the whole session.
+    assert not path.exists()
+    assert settings.get_web_connect_settings()["timeoutSec"] == 15
+    assert settings.get_default_top_p() is None
+    assert settings.get_default_top_k() is None
+    assert settings.get_run_limits().max_tokens == 0
+    # And a later valid write through the same manager still works.
+    settings.set_config_value("webConnect.timeoutSec", 30)
+    assert settings.get_web_connect_settings()["timeoutSec"] == 30
+
+
+def test_set_config_value_rollback_survives_a_validator_that_raises_overflow_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Even a buggy validator cannot leave a poisoned layer behind (#137 review C1)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    path.write_text(json.dumps({"webConnect": {"maxRedirects": 2}}), encoding="utf-8")
+    settings = SettingsManager(str(agent), str(agent))
+
+    def broken_failure(_settings: dict, _validated: list) -> None:
+        raise OverflowError("simulated validator bug")
+
+    monkeypatch.setattr(SettingsManager, "_first_config_failure", staticmethod(broken_failure))
+    with pytest.raises(OverflowError, match="simulated validator bug"):
+        settings.set_config_value("webConnect.maxRedirects", 7)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"webConnect": {"maxRedirects": 2}}
+    assert settings._global == {"webConnect": {"maxRedirects": 2}}
+    assert settings.get_web_connect_settings()["maxRedirects"] == 2
+
+
+def test_parent_write_persists_the_normalized_subtree(tmp_path: Path) -> None:
+    """A parent write persists what the getter would return, not the raw text (#137 review M3)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    settings.set_config_value("webConnect", {"userAgent": "  MyAgent/1.0  ", "maxRedirects": 2})
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["webConnect"] == {"userAgent": "MyAgent/1.0", "maxRedirects": 2}
+    # The file equals the validated group for the keys the user wrote.
+    validated = settings.get_web_connect_settings()
+    assert {name: validated[name] for name in persisted["webConnect"]} == persisted["webConnect"]
+    # A leaf write of the same value persists the same bytes.
+    leaf_agent = tmp_path / "leaf"
+    leaf_agent.mkdir()
+    leaf_path = leaf_agent / "settings.json"
+    SettingsManager(str(leaf_agent), str(leaf_agent)).set_config_value("webConnect.userAgent", "  MyAgent/1.0  ")
+    assert json.loads(leaf_path.read_text(encoding="utf-8"))["webConnect"]["userAgent"] == "MyAgent/1.0"
+
+
+def test_parent_write_does_not_freeze_derived_defaults(tmp_path: Path) -> None:
+    """Normalization must not write the version-tracked User-Agent default to disk."""
+    from one.config import default_web_connect_user_agent
+
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    settings.set_config_value("webConnect", {"maxRedirects": 0})
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted["webConnect"] == {"maxRedirects": 0}
+    assert settings.get_web_connect_settings()["userAgent"] == default_web_connect_user_agent()
+
+
+def test_invalid_project_layer_names_its_scope_and_remains_repairable(tmp_path: Path) -> None:
+    """A bad project value blocks an unrelated write, names its file, and is repairable (#137 review M1)."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    project_path = project / ".one" / "settings.json"
+    project_path.write_text(json.dumps({"webConnect": {"maxRedirects": -5}}), encoding="utf-8")
+    global_path = agent / "settings.json"
+
+    settings = SettingsManager(str(project), str(agent))
+    # (a) An unrelated valid global write is still rejected — the effective
+    # settings the getters read must be valid — but the message names the scope,
+    # the real key and the file the user did not touch here.
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("webConnect.maxResponseBytes", 100)
+    message = str(excinfo.value)
+    assert "project settings: webConnect.maxRedirects must be a non-negative integer" in message
+    assert str(project_path) in message
+    assert not global_path.exists()
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"webConnect": {"maxRedirects": -5}}
+
+    # (b) The repair write of the offending leaf is accepted and lands in the
+    # layer that held the bad value, because that is the only layer whose write
+    # can make the merged settings valid.
+    assert settings.set_config_value("webConnect.maxRedirects", 3) == "project"
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"webConnect": {"maxRedirects": 3}}
+    assert not global_path.exists()
+    assert settings.get_web_connect_settings()["maxRedirects"] == 3
+    assert SettingsManager(str(project), str(agent)).get_web_connect_settings()["maxRedirects"] == 3
+    # The previously blocked unrelated write now succeeds.
+    assert settings.set_config_value("webConnect.maxResponseBytes", 100) == "global"
+    assert settings.get_web_connect_settings()["maxResponseBytes"] == 100
+
+
+def test_invalid_project_run_budget_names_its_scope_and_remains_repairable(tmp_path: Path) -> None:
+    """The same scope/repair rule applies to ``runBudget`` (#137 review M1)."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    project_path = project / ".one" / "settings.json"
+    project_path.write_text(json.dumps({"runBudget": {"maxTokens": -1}}), encoding="utf-8")
+    global_path = agent / "settings.json"
+
+    settings = SettingsManager(str(project), str(agent))
+    # (a) An unrelated valid write under the same group cannot make the effective
+    # budget valid, so it is rejected with the offending scope, key and file named.
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("runBudget.maxTimeSec", 60)
+    message = str(excinfo.value)
+    assert "project settings: runBudget.maxTokens must be a non-negative integer" in message
+    assert str(project_path) in message
+    assert not global_path.exists()
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": -1}}
+    with pytest.raises(ValueError, match="project settings: runBudget.maxTokens"):
+        settings.get_run_limits()
+
+    assert settings.set_config_value("runBudget.maxTokens", 1000) == "project"
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": 1000}}
+    assert settings.get_run_limits().max_tokens == 1000
+
+
+def test_invalid_global_layer_is_not_repaired_into_the_project_file(tmp_path: Path) -> None:
+    """A bad global value never writes project settings: the repair goes global."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    global_path.write_text(json.dumps({"webConnect": {"maxRedirects": -5}}), encoding="utf-8")
+    project_path = project / ".one" / "settings.json"
+
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("webConnect.maxResponseBytes", 100)
+    assert "global settings: webConnect.maxRedirects must be a non-negative integer" in str(excinfo.value)
+    assert str(global_path) in str(excinfo.value)
+    assert not project_path.exists()
+    assert settings.set_config_value("webConnect.maxRedirects", 3) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8"))["webConnect"]["maxRedirects"] == 3
+    assert not project_path.exists()
+
+
+@pytest.mark.parametrize(
+    ("key", "message"),
+    [
+        # A key that descends through a validated scalar setting is rejected as a
+        # key problem, and the message names the key the user actually typed
+        # (#137 review m2).
+        # ``webConnect.maxRedirects`` is validated as part of its group, so the
+        # group rule fires and the message still names the typed key.
+        (
+            "webConnect.maxRedirects.extra",
+            "webConnect.maxRedirects must be a non-negative integer (from the write to webConnect.maxRedirects.extra)",
+        ),
+        ("context.policy.deeper", "Invalid config key: context.policy is a setting, not an object"),
+        ("webConnect.userAgent.deeper", "Invalid config key: webConnect.userAgent is a setting, not an object"),
+        # Empty segments used to collapse silently.
+        ("webConnect..maxRedirects", "Invalid config key segment: 'webConnect..maxRedirects' has an empty segment"),
+        (".theme", "has an empty segment"),
+        ("theme.", "has an empty segment"),
+    ],
+)
+def test_config_key_rejects_deep_and_empty_segments(tmp_path: Path, key: str, message: str) -> None:
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.set_config_value(key, 1)
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.validate_config_value(key, 1)
+    assert not path.exists()
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert settings.get_context_policy() == "endpoint-max"
+
+
+def test_parse_config_value_text_is_the_one_raw_value_rule() -> None:
+    """CLI, TUI and interactive share this helper; its rule lives in one place (#137 review C2/m4)."""
+    from one.core.settings_manager import parse_config_value_text
+
+    settings = SettingsManager.in_memory({})
+    # JSON keeps working exactly as before.
+    assert parse_config_value_text(settings, "theme", '"dark"') == "dark"
+    assert parse_config_value_text(settings, "tools.maxSteps", "9") == 9
+    assert parse_config_value_text(settings, "webConnect", '{"maxRedirects": 2}') == {"maxRedirects": 2}
+    # Bare text stays a string for a key whose default is a string.
+    assert parse_config_value_text(settings, "theme", "dark") == "dark"
+    assert parse_config_value_text(settings, "context.policy", "provider-default") == "provider-default"
+    # Bare text for a numeric/boolean key is a usage error naming the key once.
+    with pytest.raises(ValueError) as excinfo:
+        parse_config_value_text(settings, "webConnect.maxRedirects", "not-a-number")
+    assert str(excinfo.value) == "webConnect.maxRedirects requires a JSON value (number, boolean, string or object)"
+    with pytest.raises(ValueError, match="providers.timeoutSec requires a JSON value"):
+        parse_config_value_text(settings, "providers.timeoutSec", "soon")
+    # A duck-typed settings double without the shared validator keeps the old behavior.
+    class _Legacy:
+        pass
+
+    assert parse_config_value_text(_Legacy(), "anything", "plain text") == "plain text"
+
+
+def test_invalid_global_run_budget_shadowed_by_project_blocks_an_unrelated_write(tmp_path: Path) -> None:
+    """A layer the merged view hides is still checked, because `get_run_limits` checks it (#137 review P2).
+
+    `get_run_limits()` validates every raw layer before merging, so a global
+    `runBudget.maxTokens = -1` hidden behind a valid project `runBudget` merges
+    cleanly and the old merged-only check accepted the write, while the getter the
+    write was supposed to fix kept raising.  Accepting such a write leaves the
+    setting unusable for the rest of the session.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"runBudget": {"maxTokens": -1}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"runBudget": {"maxTokens": 100}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    # The merged view is valid-looking: the project layer shadows the bad global one.
+    assert settings.merged()["runBudget"]["maxTokens"] == 100
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("runBudget.maxTimeSec", 60)
+    message = str(excinfo.value)
+    assert "global settings: runBudget.maxTokens must be a non-negative integer" in message
+    assert str(global_path) in message
+    # Nothing was written, in either file.
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": -1}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": 100}}
+    # The preview validator agrees with the setter, so no mode diverges.
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTokens"):
+        settings.validate_config_value("runBudget.maxTimeSec", 60)
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTokens"):
+        settings.get_run_limits()
+    # Repairable: the write of the offending key lands in the layer that holds it.
+    assert settings.set_config_value("runBudget.maxTokens", 1000) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": 1000}}
+    # The getter is usable again.  The effective value is the project one, which
+    # shadows the repaired global value exactly as the settings merge always did.
+    assert settings.get_run_limits().max_tokens == 100
+
+
+def test_invalid_global_presets_shadowed_by_project_blocks_a_presets_write(tmp_path: Path) -> None:
+    """The same per-layer rule covers `presets`, whose getter validates each scope (#137 review P2)."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"presets": {"overrides": {"Bad ID": {}}}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"presets": {"overrides": {"explore": {"model": None}}}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("presets.overrides.readonly", {"model": None})
+    message = str(excinfo.value)
+    assert "global settings: Invalid preset ID" in message
+    assert str(global_path) in message
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"presets": {"overrides": {"Bad ID": {}}}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {
+        "presets": {"overrides": {"explore": {"model": None}}}
+    }
+    assert settings.set_config_value("presets", {"overrides": {}}) == "global"
+    assert settings.get_preset_overrides() == {"explore": {"model": None}}
+
+
+def test_unrelated_write_is_blocked_only_for_settings_validated_per_layer(tmp_path: Path) -> None:
+    """`webConnect` stays merged-validated, so a shadowed value there does not block writes (#137 review P2).
+
+    `get_web_connect_settings()` validates the merged settings, not each layer, so a
+    global value shadowed by a valid project value is a Doctor finding
+    (`test_invalid_shadowed_values_and_effective_getters` in `tests/test_doctor_checks.py`)
+    and not a reason to reject every write in the group.  The per-layer rule is
+    limited to the settings whose getters validate layers.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"webConnect": {"maxRedirects": -5}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"webConnect": {"maxRedirects": 5}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert settings.set_config_value("webConnect.maxResponseBytes", 100) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {
+        "webConnect": {"maxRedirects": -5, "maxResponseBytes": 100}
+    }
+    assert settings.get_web_connect_settings()["maxResponseBytes"] == 100
+    # The pre-existing bad global value is still repairable in its own layer.
+    assert settings.set_config_value("webConnect.maxRedirects", 3) == "global"
+    # The project value still wins the merge; what matters is that the global layer
+    # no longer holds an unusable value a fresh manager would have to normalize.
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert SettingsManager(str(project), str(agent)).get_web_connect_settings()["maxRedirects"] == 5
+    assert json.loads(global_path.read_text(encoding="utf-8"))["webConnect"]["maxRedirects"] == 3
+
+
+def test_valid_layers_do_not_gain_new_write_restrictions(tmp_path: Path) -> None:
+    """The per-layer rule adds no friction when no layer holds an invalid value (#137 review P2)."""
+    agent = tmp_path / "agent"
+    (agent / ".one").mkdir(parents=True)
+    (agent / ".one" / "settings.json").write_text(
+        json.dumps({"runBudget": {"maxTokens": 100}, "presets": {"overrides": {}}}), encoding="utf-8"
+    )
+    settings = SettingsManager(str(agent), str(agent))
+    assert settings.set_config_value("runBudget.maxTimeSec", 30) == "global"
+    assert settings.set_config_value("presets.overrides.explore", {"model": None}) == "global"
+    assert settings.set_config_value("theme", "dark") == "global"
+    assert settings.get_run_limits().max_tokens == 100
+    assert settings.get_preset_overrides() == {"explore": {"model": None}}
+    assert SettingsManager.in_memory({"runBudget": {"maxTokens": 500}}).set_config_value(
+        "runBudget.maxTimeSec", 30
+    ) == "global"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("budget.maxTimeSec", 1e999, "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTimeSec", float("nan"), "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTokens", float("-inf"), "budget.maxTokens must be a finite number"),
+        ("budget.maxTimeSec", "120", "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTokens", True, "budget.maxTokens must be a finite number"),
+        ("budget", "nope", "budget must be an object"),
+    ],
+)
+def test_set_config_value_rejects_an_unusable_legacy_budget(
+    tmp_path: Path, key: str, value: object, message: str
+) -> None:
+    """`budget` had no write rule at all, so `1e999` persisted as `inf` (#137 review P3).
+
+    ``get_budget_max_time_sec()`` converts with ``int()``, and ``int(inf)`` raises
+    ``OverflowError`` — inside ``AgentSession._budget_exceeded()``, i.e. inside the model
+    loop.  The setting now has a rule of its own, so the unusable value is refused before
+    anything is persisted, and the shared preview validator agrees with the setter.
+    """
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.set_config_value(key, value)
+    assert not path.exists()
+    assert settings.get_budget_max_tokens() == 0
+    assert settings.get_budget_max_time_sec() == 0
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.validate_config_value(key, value)
+    assert not path.exists()
+    # The live manager stays usable for the rest of the session.
+    assert settings.set_config_value("budget.maxTimeSec", 60) == "global"
+    assert settings.get_budget_max_time_sec() == 60
+    assert SettingsManager(str(agent), str(agent)).get_budget_max_time_sec() == 60
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("budget.maxTimeSec", 120, 120),
+        ("budget.maxTimeSec", 12.5, 12),
+        ("budget.maxTimeSec", None, 0),
+        ("budget.maxTokens", 10 ** 400, 10 ** 400),
+    ],
+)
+def test_legacy_budget_values_the_getter_could_already_use_stay_accepted(
+    tmp_path: Path, key: str, value: object, expected: int
+) -> None:
+    """The new rule is the getter's own usability rule, not a stricter one (#137 review P3).
+
+    ``budget`` was never a validated group, so floats, ``null`` and arbitrarily large
+    integers were always accepted and ``int()`` handled them (a huge limit simply means
+    "effectively no limit").  Refusing them would break existing configs; only a value
+    ``int()`` could never convert is now rejected.
+    """
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    name = key.split(".")[1]
+    assert settings.set_config_value(key, value) == "global"
+    assert json.loads(path.read_text(encoding="utf-8"))["budget"] == {name: value}
+    getter = f"get_budget_max_{'time_sec' if name == 'maxTimeSec' else 'tokens'}"
+    fresh = SettingsManager(str(agent), str(agent))
+    assert getattr(fresh, getter)() == expected
+    assert getattr(settings, getter)() == expected
+
+
+def test_legacy_budget_unknown_key_stays_a_doctor_finding_not_a_write_rejection(tmp_path: Path) -> None:
+    """Unknown keys in `budget` keep the same treatment as unknown keys in `webConnect` (#137 review P3)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    assert settings.set_config_value("budget", {"maxTokens": 1, "canary": 1}) == "global"
+    assert json.loads(path.read_text(encoding="utf-8"))["budget"] == {"maxTokens": 1, "canary": 1}
+    assert settings.get_budget_max_tokens() == 1
+    assert SettingsManager(str(agent), str(agent)).get_default_top_p() is None
+
+
+def test_invalid_global_legacy_budget_shadowed_by_project_does_not_block_a_write(tmp_path: Path) -> None:
+    """`budget` is validated against the merged settings only, exactly like `webConnect` (#137 review P2).
+
+    ``get_budget_settings()`` reads the merged settings and never validates a raw layer, so
+    a global value the project layer shadows is a Doctor concern, not a reason to reject
+    every other write in the group.  The group stays out of ``_PER_LAYER_VALIDATED_SETTINGS``.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"budget": {"maxTimeSec": 1e999}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"budget": {"maxTimeSec": 60}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    assert settings.get_budget_max_time_sec() == 60
+    assert settings.set_config_value("budget.maxTokens", 1000) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8"))["budget"]["maxTokens"] == 1000
+    # The pre-existing bad global value is still repairable in its own layer.
+    assert settings.set_config_value("budget.maxTimeSec", 30) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8"))["budget"]["maxTimeSec"] == 30
+    # The project value still wins the merge, exactly as the settings merge always did;
+    # what matters is that the global layer no longer holds a value no getter can use.
+    assert settings.get_budget_max_time_sec() == 60
+    assert SettingsManager(str(project), str(agent)).get_budget_max_time_sec() == 60
+
+
+def test_each_offending_layer_is_reported_as_its_own_defect(tmp_path: Path) -> None:
+    """Two layers that break the same group differently are not one defect (#137 review P2 follow-up).
+
+    The message used to repeat the single blamed rule for every offending layer, so a
+    project ``runBudget.maxCostUsd = "oops"`` was reported as a ``maxTokens`` problem in
+    both scopes.  Each layer now carries the failure message it actually produced.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"runBudget": {"maxTokens": -1}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"runBudget": {"maxCostUsd": "oops"}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("runBudget.maxTimeSec", 60)
+    message = str(excinfo.value)
+    assert "global settings: runBudget.maxTokens must be a non-negative integer" in message
+    assert "project settings: runBudget.maxCostUsd must be a non-negative finite number" in message
+    assert "global settings: runBudget.maxCostUsd" not in message
+    assert "project settings: runBudget.maxTokens" not in message
+    assert str(global_path) in message and str(project_path) in message
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": -1}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxCostUsd": "oops"}}
+    with pytest.raises(ValueError) as preview:
+        settings.validate_config_value("runBudget.maxTimeSec", 60)
+    assert str(preview.value) == message
+
+
+def test_a_layer_that_does_not_name_the_setting_is_not_an_offender(tmp_path: Path) -> None:
+    """An empty layer holds no value, so it cannot be blamed for a rejected write (#137 review P2 follow-up).
+
+    ``get_run_limits``/``get_preset_overrides`` validate a scope only when it names the
+    setting.  Offender detection has to use the same presence rule: validating a layer that
+    merely lacks the key invents a failure ("generation must be an object") and then offers
+    a repair write into a layer that holds nothing.
+    """
+    agent = tmp_path / "agent"
+    (agent / ".one").mkdir(parents=True)
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("generation", {"maxOutputTokens": 0})
+    message = str(excinfo.value)
+    assert "generation.maxOutputTokens must be a positive integer" in message
+    assert "the write to generation replaced generation.maxOutputTokens" in message
+    assert "fix it in" not in message
+    assert "settings:" not in message
+    assert not (agent / ".one" / "settings.json").exists()
+    assert settings.get_generation_max_output_tokens() == 16_384
