@@ -86,7 +86,6 @@ def test_run_arguments_use_headless_isolated_configuration() -> None:
     assert "--no-session" in command
     assert "--no-extensions" in command
     assert "--no-mcp" in command
-    assert "--no-skills" in command
     assert ["--provider", "openai"] == command[command.index("--provider"):command.index("--provider") + 2]
     assert command[-1] == "@ /run/onejob/task.md".replace("@ ", "@")
 
@@ -123,6 +122,7 @@ def test_pr_container_command_fetches_in_container_and_removes_token_before_agen
     assert command[0:2] == ["docker", "run"]
     assert "--entrypoint" in command
     assert command[command.index("--preset") + 1] == "readonly"
+    assert "--no-skills" in command
     assert not any(item.endswith(",dst=/config") for item in command)
     assert any(item.startswith("/config:rw") and "uid=" in item for item in command)
     assert any("repo" in item and item.endswith(",dst=/workspace") for item in command)
