@@ -112,6 +112,35 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   value, so the getter keeps its own guard and raises the same naming `ValueError` on the
   settings contract instead of `OverflowError`.
 
+- **Warnings now carry a human sentence on every transport (#130).** A
+  `type: "warning"` event has a stable contract: `warning` is the machine code,
+  `message` is one bounded human sentence, and `reason` is a short machine label.
+  `AgentRuntimeFacade._event_projection` previously dropped `message`, so only
+  `output_truncated` was readable in the TUI and every other warning
+  (`sampling_unsupported`, `prompt_cache_fallback`, `temperature_unsupported`,
+  `tool_output_pruning_cache_conflict`, `compaction_skipped`,
+  `compaction_output_reduced`, `compaction_extractive_fallback`,
+  `compaction_truncated`) rendered nothing, while RPC already forwarded it. The
+  projection now carries a sanitized, byte-bounded `message` for `warning`
+  events only, leaving every other event DTO unchanged; RPC and interactive mode
+  forward raw events, so they carry the same fields without that bounding and a
+  client must sanitize `message` itself.
+  The TUI has one generic warning branch (message → reason → code, with the
+  previous `output_truncated` wording kept) and interactive mode prints one
+  `[Warning]` line instead of nothing; both collapse newlines so a warning is
+  one display line and never stringify a non-string `warning` code.
+  **Field values that changed:** the `self_edit_stale_module` warning's `reason`
+  was a sentence and is now the label `already_imported`, with that sentence
+  moved to `message` (a non-additive value change for any client that rendered
+  `reason`); `tool_output_pruning_cache_conflict` is now emitted once per session
+  instead of once per provider request; the `compaction_skipped` warning is now
+  emitted only when the skip left the request genuinely unsendable, because the
+  `compaction_end` line already reports an ordinary skip; and a non-finite number
+  in a projected lifecycle field becomes the literal `<non-finite>` instead of
+  raising inside the facade's event path. Documented in the portal under
+  library/architecture and guides/automation-rpc, and guarded by the new
+  `tests/test_warning_events.py`. No field was renamed or removed.
+
 - **Shared prompt aligned with native multi-call batching (#135).** The model-facing
   instructions used to tell every model to emit exactly ONE tool call per response
   and that execution order equals the order of its responses, contradicting the

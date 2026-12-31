@@ -11596,8 +11596,23 @@ if TEXTUAL_AVAILABLE:
                 # apply a snapshot against the current session view.
                 if isinstance(self.session, TuiSessionView) and event.get("epoch") == self.session.epoch:
                     self._request_status_refresh()
-            elif et == "warning" and event.get("warning") == "output_truncated":
-                self._write(sanitize_display_text(str(event.get("message", "Output token limit reached."))), "warn")
+            elif et == "warning":
+                # Issue #130: ``warning`` is the machine code and ``message`` is the
+                # bounded human sentence the facade projects.  Render it for every
+                # warning code instead of only ``output_truncated``; the journal
+                # allowlist above only schedules a transcript tail refresh and never
+                # writes text, so this single branch is the only warning line.
+                # A warning is one status line: collapse embedded newlines so a
+                # multi-line sentence cannot evict rows of the capped stream, and
+                # never stringify a non-scalar code into a raw Python object.
+                raw_code = event.get("warning")
+                code = raw_code if isinstance(raw_code, str) else ""
+                fallback = "Output token limit reached." if code == "output_truncated" else (code or "Warning")
+                prose = next(
+                    (v for v in (event.get("message"), event.get("reason")) if isinstance(v, str) and v.strip()),
+                    "",
+                )
+                self._write(" ".join(sanitize_display_text(prose or fallback).split()), "warn")
             elif et == "tui_command_error":
                 self._write(f"[{event.get('operation', 'command')}] {event.get('error', 'command failed')}", "error")
             elif et == "mcp_availability":

@@ -272,6 +272,30 @@ consumers (TUI, RPC, diagnostics) rely on. The contract is stable:
 - Every turn produces `turn_start` and `turn_end`.
 - Every agent session produces `agent_start` and `agent_end`.
 
+#### Warning events
+
+A `type: "warning"` event carries three separate fields (Issue #130):
+
+- `warning` — the machine code (`output_truncated`, `compaction_skipped`,
+  `self_edit_stale_module`, …). Stable, never prose.
+- `message` — one bounded human sentence the UI renders. Every warning
+  emission in `one/core/agent_session.py` carries one.
+- `reason` — a short machine reason label (`auto_preflight`,
+  `already_imported`), never a sentence.
+
+`AgentRuntimeFacade._event_projection` forwards `message` for `warning` events
+only, sanitized and byte-bounded like the other display prose; on other
+lifecycle events `message` remains a structured payload and does not cross the
+detached boundary. That sanitizing and bounding belongs to the facade: RPC and
+interactive mode subscribe to the session directly and forward the raw event,
+so every `warning` emission carries the same `warning` and `message` fields on
+both transports, but a client reading RPC output must treat `message` as
+unbounded text and sanitize it itself. The TUI (`_handle_session_event`) and
+interactive mode render one collapsed line per warning from `message`,
+falling back to `reason` and then to the code.
+`tests/test_warning_events.py` guards the producers, the projection, the
+rendering, and the RPC agreement.
+
 ## 4. Providers
 
 **Directory:** `one/providers/`

@@ -1761,7 +1761,7 @@ async def test_v2_sendable_skip_does_not_exhaust_preflight_guard(tmp_path):
     agent._estimate_request_tokens = lambda *a, **k: size["tokens"]
 
     # While the request still fits with output room, repeated skips are no-ops.
-    agent._v2_request_sendable = lambda: True
+    agent._v2_request_sendable = lambda *_a, **_k: True
     for _ in range(6):
         await agent._preflight_compact()
     assert len(calls) == 6, "sendable skips must not consume the guard"
@@ -1770,7 +1770,7 @@ async def test_v2_sendable_skip_does_not_exhaust_preflight_guard(tmp_path):
     # Once the request is genuinely unsendable, the guard must still allow the
     # two structural attempts before capping.
     size["tokens"] = 40000
-    agent._v2_request_sendable = lambda: False
+    agent._v2_request_sendable = lambda *_a, **_k: False
     for _ in range(4):
         with pytest.raises(RuntimeError, match="Request needs"):
             await agent._preflight_compact()

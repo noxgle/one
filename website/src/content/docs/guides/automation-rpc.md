@@ -73,6 +73,18 @@ Compatibility policy (agreed for this handshake):
   with the ordinary `Unknown command: get_protocol_info` error frame, so
   detecting the handshake needs no out-of-band version negotiation.
 
+## Warning events
+
+RPC forwards session events raw, so a warning line carries the same fields the
+TUI sees: `type: "warning"`, a machine `warning` code, a human `message`
+sentence, and — where present — a short machine `reason` label (Issue #130).
+Render `message`; treat `warning` and `reason` as machine fields. Because this
+transport forwards the raw event, the `message` text is not sanitized or
+length-bounded here the way the TUI facade bounds it: sanitize and truncate it
+in your own client before you print it. The contract and its facade projection
+are described in
+[architecture](../library/architecture.md).
+
 ## Human interaction in RPC
 
 `ask_user` availability follows `agent.autonomous`, not tool approval. Two
