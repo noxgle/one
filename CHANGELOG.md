@@ -8,6 +8,14 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Remote `onejob` skill** — adds a packaged skill that submits TODO prompts
+  to a remote Docker host over SSH without waiting for completion. The detached
+  runner writes a persistent text report, supports PyPI/GitHub/GHCR ONE images,
+  and can publish a GitHub Pull Request. The GitHub token is excluded from the
+  ONE worker and the publisher applies token-free exported patches to a fresh
+  clone instead of trusting the worker's mutable Git metadata.
+
+
 ## [0.1.195] - 2026-12-31
 
 - **Settings writes validate the setting, not the typed key (#137).**

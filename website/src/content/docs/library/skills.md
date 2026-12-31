@@ -267,3 +267,12 @@ async def test_skill_discovery():
 ## Versioning
 
 Skills follow semantic versioning via frontmatter metadata. The resource loader does not enforce version constraints, but tools (e.g., CLI, TUI) may display compatibility warnings.
+
+
+## Built-in remote `onejob` skill
+
+The packaged `onejob` skill submits a TODO prompt and repository metadata to a
+remote Docker host over SSH. It returns a job identifier immediately; the remote
+supervisor runs independently, writes a text report, and optionally publishes a
+Pull Request. See the [remote onejob guide](../guides/remote-onejob.md) for the
+TODO format, image sources, setup and security boundaries.
