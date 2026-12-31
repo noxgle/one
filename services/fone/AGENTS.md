@@ -350,13 +350,22 @@ deselectuje marker `integration`; jest niezależna od konfiguracji pytest korzen
 - **Nigdy** nie zapisuj sekretów (kluczy API, tokenów) do plików ani logów. Logi przechodzą przez `fone.redact`; nowe miejsca logowania też muszą.
 - Nie commituj `.env`, `data/`, `venv/`, `app.log`.
 - Zmiana konfiguracji wymaga restartu; błędne env zatrzymuje start (fail-fast).
-- Wersjonowanie jest osobne dla obu pakietów: wersja fone to
-  `fone/__init__.py:__version__` (`/health`, OpenAPI), wersja ONE to
-  `one/config.py:VERSION` w korzeniu repo. Pin `ONE_AGENT_VERSION` musi równać się
-  `VERSION`; pilnują tego assert buildu obrazu, `tests/test_rpc_contract.py` i
-  `tests/test_versioning.py`. Zmiana tylko testów/refactoru/comments w `services/fone`
-  nie podbija wersji ONE i nie wymaga wpisu w CHANGELOG korzenia; zmiana FONE
-  wymaga wpisu w `services/fone/CHANGELOG.md`.
+- Wersjonowanie jest niezależne: FONE bierze wersję wyłącznie z
+  `fone/__init__.py:__version__`, a `pyproject.toml` pobiera ją przez setuptools
+  `dynamic.version`; ONE bierze wersję z `one/config.py:VERSION`. Tag ONE to
+  `vX.Y.Z`, tag FONE to `fone-vX.Y.Z`; wydanie jednego pakietu nie wymaga wydania
+  drugiego. Wpisy zmian trafiają podczas developmentu do właściwego `Unreleased`,
+  a wersję podbija się przy przygotowaniu wydania tego pakietu, nie przy każdym
+  user-visible PR. Testy/refactor/comments i docs-only nie wymagają bumpa, chyba że
+  zmieniają publikowany artefakt lub wydanie ma je obejmować.
+- `ONE_AGENT_VERSION` pozostaje dokładnym pinem obrazu FONE zbudowanego z tego
+  samego commitu i musi zgadzać się z `one/config.py:VERSION`; sprawdzają to build
+  obrazu i `tests/test_rpc_contract.py`. Dla instalacji niezależnych pin
+  `FONE_ONE_VERSION` można wyłączyć (pustą wartością), gdy zgodność potwierdzają
+  protokół RPC i wymagane capabilities. Handshake `get_protocol_info` jest
+  diagnostyczny: mismatch/unsupported nie blokują startu workera; brak wymaganej
+  capability powinien blokować tylko użycie zależnej funkcji. `one-agent` nie jest
+  zależnością Pythonową FONE.
 - Nie dodawaj `one-agent` do zależności FONE (`pyproject.toml`) ani instalacji
   `one-agent==<pin>` z PyPI w `Dockerfile` — ONE jest procesem na `$PATH`.
 - Nie skaluj horyzontalnie: SQLite + wolumen = jedna replika.

@@ -305,10 +305,19 @@ and maintain.
   local tool limits stay separate. Read `one/core/run_context.py`, `run_usage.py`, `run_pricing.py`, and
   `run_history.py` before changing accounting, admission, cancellation, or inspection.
 - **CLI exit codes are contractual:** `0` success, `1` failure or not found, `2` usage or validation error.
-- **Versioning.** `one/config.py:VERSION` is the single version source and must match any tag. User-visible changes
-  need a version bump, an `Unreleased` entry in `CHANGELOG.md`, and regenerated TUI snapshots because the sidebar shows
-  the version. Tests-only, refactor-only, and comment-only changes do not bump the version. Never create release tags
-  or publish artifacts without an explicit request.
+- **Versioning and releases.** `one-agent` and `fone` are independent SemVer distributions with separate
+  versions/changelogs. ONE uses `one/config.py:VERSION` and `vX.Y.Z`; FONE uses `fone.__version__` (the dynamic
+  setuptools metadata source) and `fone-vX.Y.Z`. During development, record shipped behavior in that package's
+  `Unreleased` changelog. Bump only the package being prepared for release, then move its entries to a versioned
+  section and verify tag, source/runtime version and built metadata. Tests-only/internal-refactor/comment-only changes
+  do not need a bump; docs-only changes do not need one unless published docs/artifacts change or are intentionally
+  included. The ONE release workflow handles only `v*`; the independent FONE workflow handles only `fone-v*`, each
+  with its own PyPI Trusted Publishing environment. Release tags and publication still require explicit user intent.
+- **ONE–FONE compatibility.** The app versions are not the RPC protocol version. FONE's `get_protocol_info` handshake
+  reports a supported protocol range and command capabilities; current mismatch/unsupported verdicts are diagnostic
+  and do not block worker startup. Missing required capabilities make dependent features unavailable. The exact
+  `ONE_AGENT_VERSION` pin is retained for reproducible same-commit Docker images; `FONE_ONE_VERSION` may be unset for
+  independently installed compatible releases. FONE must not depend on/import the `one-agent` Python distribution.
 
 ## Adding a tool
 
