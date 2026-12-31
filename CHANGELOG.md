@@ -30,6 +30,44 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   workflow declares a ceiling, that the `test-base`/`test-changed` ceilings exceed the
   selector's own `--timeout` budget (so the selector, not GitHub, reports the timeout), and
   that `test-changed` carries the duration flag.
+- **Golden snapshots no longer drag the full suite with them (#156).**
+  `tests/snapshots/**` stayed in `scripts/test_changed.py:FULL_TRIGGERS` after #151 removed
+  the `one/config.py` half of #140, so every regenerated snapshot ran the complete root
+  suite in the change-selected CI jobs — and because the three TUI goldens render the
+  version string, that meant **every user-visible release** paid it. Documented case: job
+  `164025751259` on PR #147, whose whole diff was three snapshot files plus version pins,
+  printed `fallback: FULL SUITE (tests/snapshots/tui/base.txt: test, CI, packaging, or
+  project configuration)` and then `5021 passed … in 686.24s`. Snapshots are outputs of
+  specific test modules, not shared infrastructure, so they now map onto them:
+  `tests/snapshots/tui/**` → `tests/test_tui_snapshots.py`, `tests/test_tui_streaming.py`,
+  `tests/test_tui_transcript.py`, `tests/test_tui_rendering.py`; `tests/snapshots/rpc/**` →
+  `tests/test_rpc_snapshots.py`, `tests/test_rpc_mode.py`. A snapshot file no rule covers
+  still falls back, now with an honest reason (`unmapped snapshot artifact with no reader
+  entry; using the full suite`) instead of the generic configuration one: `tests/snapshots/tui_full_turn.json` is
+  deliberately left unmapped because no test module reads it any more (its full-turn test
+  was removed in `7a56182`), and `tests/test_test_changed.py::test_committed_snapshots_are_mapped_or_deliberately_unmapped`
+  fails if a committed golden is neither mapped nor listed there. The full suite is still the
+  pre-merge gate in `test-base`; only the change-selected matrix jobs stop paying for
+  unchanged areas. `tests/test_test_changed.py` is the fixed focused list here, so it is run
+  explicitly rather than relying on a suite mapping.
+- **Every golden now names the test that asserts it (#156, review follow-up).** A directory rule can
+  prove which family of tests a snapshot belongs to, not that any test compares a given file:
+  `tests/snapshots/tui/new.txt` satisfied `tests/snapshots/tui/**`, selected the right modules, and was
+  validated by nobody. `GOLDEN_READERS` maps each committed golden to the module that asserts it, the
+  selector unions those readers with the family rule so a mapping can never narrow coverage, and
+  `golden_reader_gaps()` reads that module's own source to confirm it references the golden. Four silent
+  gaps are now reported: a committed golden with no reader entry, a reader that never names it, a reader
+  that does not exist, and a manifest entry left behind by a deleted golden. A golden that deliberately
+  has no reader must be declared in `UNREFERENCED_SNAPSHOTS` (`tui_full_turn.json` today), and the test's
+  exception list is derived from that declaration so the manifest and the guard cannot drift apart.
+- **The selector's wall-clock budget now follows the selection (#156).** `--timeout` had a
+  single `900` default applied to whatever it ran, while a full-suite fallback measured 686 s
+  on a CI Python 3.13 runner: under four minutes of margin, so a slower runner turned a green
+  change into `exit 124` instead of a test failure. The default is now
+  `FULL_SUITE_TIMEOUT_SECONDS` (1800 s) when the selection *is* the full suite and
+  `DEFAULT_TIMEOUT_SECONDS` (900 s) for a mapped selection, printed as a `time budget:` line
+  before any command runs; an explicit `--timeout` still wins and is never widened for the
+  caller, and `--timeout 0` is still rejected.
 
 ## [0.1.195] - 2026-12-31
 

@@ -15,7 +15,10 @@ from scripts import test_changed
 from scripts.test_changed import (
     FONE_CONTRACT_MODULES,
     FONE_RULES,
+    GOLDEN_READERS,
     RULES,
+    SNAPSHOT_RULES,
+    UNREFERENCED_SNAPSHOTS,
     fone_commands,
     fone_image_trigger_paths,
     select_tests,
@@ -105,7 +108,10 @@ AVAILABLE = {
     "tests/test_steering_mode_queue.py",
     "tests/test_system_prompt.py",
     "tests/test_tui_commands.py",
+    "tests/test_tui_rendering.py",
     "tests/test_tui_snapshots.py",
+    "tests/test_tui_streaming.py",
+    "tests/test_tui_transcript.py",
     "tests/test_tui_runtime_boundary.py",
     "tests/test_interactive_mode.py",
     "tests/test_rpc_mode.py",
@@ -246,6 +252,213 @@ def test_shared_infrastructure_changes_fall_back_to_full(path: str) -> None:
     assert selection.full
     assert selection.tests == ()
     assert selection.fallback_reason
+
+
+# ── golden snapshots (#156) ──────────────────────────────────────────────
+
+
+def test_snapshot_paths_are_no_longer_full_suite_triggers() -> None:
+    """`tests/snapshots/**` must not be a full trigger: a golden artifact belongs to a test
+    module, and the three TUI goldens render the version string, so keeping it there made
+    every user-visible release pay a complete root suite in CI."""
+    assert not [pattern for pattern in test_changed.FULL_TRIGGERS if "snapshots" in pattern]
+    assert any(
+        pattern.startswith("tests/snapshots/") for rule in SNAPSHOT_RULES for pattern in rule.path_patterns
+    )
+
+
+def test_tui_golden_change_selects_the_render_contract_not_the_full_suite() -> None:
+    selection = _select(["tests/snapshots/tui/base.txt"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert "tests/test_tui_snapshots.py" in selection.tests
+    assert {"tests/test_tui_streaming.py", "tests/test_tui_transcript.py", "tests/test_tui_rendering.py"} <= set(
+        selection.tests
+    )
+    assert any(rule.startswith("tui-golden-snapshots") for rule in selection.rules)
+
+
+def test_rpc_golden_change_selects_the_rpc_tests() -> None:
+    selection = _select(["tests/snapshots/rpc/protocol_info.jsonl"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert selection.tests == ("tests/test_rpc_mode.py", "tests/test_rpc_snapshots.py")
+    assert any(rule.startswith("rpc-golden-snapshots") for rule in selection.rules)
+
+
+def test_snapshot_and_version_changes_merge_without_escalating() -> None:
+    """The documented case: a release bump touches `one/config.py` and the goldens that
+    render its version. Both map, so the union of their rules is the selection."""
+    selection = _select(["one/config.py", "tests/snapshots/tui/overlay.txt", "tests/snapshots/tui/base.txt"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert "tests/test_packaging.py" in selection.tests
+    assert "tests/test_tui_snapshots.py" in selection.tests
+
+
+def test_unmapped_snapshot_artifact_still_falls_back_to_full() -> None:
+    """Mapping must not become a licence to select *nothing*: a snapshot file no rule covers
+    keeps the conservative fallback, with a reason that names the real cause."""
+    selection = _select(["tests/snapshots/unknown.jsonl"])
+    assert selection.full
+    assert selection.tests == ()
+    reason = selection.fallback_reason or ""
+    assert "unmapped snapshot artifact with no reader entry" in reason
+    assert "test, CI, packaging" not in reason
+
+
+#: Committed goldens no test module reads today, taken from the selector so the reader
+#: manifest and the list of exceptions cannot drift apart. `tests/test_tui_snapshots.py`
+#: stopped reading `tui_full_turn.json` when its full-turn test was removed (7a56182), so
+#: naming a reader for it would claim coverage that does not exist. It stays a deliberate
+#: full-suite fallback: adding a family here is a decision, not an oversight.
+KNOWN_UNMAPPED_SNAPSHOTS = set(UNREFERENCED_SNAPSHOTS)
+
+
+def test_committed_snapshots_are_mapped_or_deliberately_unmapped() -> None:
+    """Every committed golden is either covered by a snapshot rule or listed above.
+
+    Without this, a new snapshot family could land next to the mapped ones and select no
+    test at all while the selector prints a clean, non-fallback selection.
+    """
+    unmapped: list[str] = []
+    for path in sorted((REPO_ROOT / "tests" / "snapshots").rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if select_tests([relative]).full:
+            unmapped.append(relative)
+    assert unmapped == sorted(KNOWN_UNMAPPED_SNAPSHOTS), unmapped
+
+
+def _fake_golden_repo(tmp_path: Path) -> Path:
+    """Repo whose goldens and reader module are small enough to reason about exactly.
+
+    Asserting against the real manifest here would only restate it. A fake root is the only
+    way to prove the guard *rejects* an orphan golden without committing one.
+    """
+    root = tmp_path / "repo"
+    (root / "tests" / "snapshots" / "tui").mkdir(parents=True)
+    for name in ("base.txt", "new.txt"):
+        (root / "tests" / "snapshots" / "tui" / name).write_text("golden\n", encoding="utf-8")
+    # The reader references one golden and not the other, exactly like a new file added to a
+    # mapped directory without a test that compares it.
+    (root / "tests" / "test_tui_snapshots.py").write_text(
+        '_check_snapshot("base", content, update=UPDATE)\n', encoding="utf-8"
+    )
+    return root
+
+
+def test_every_committed_golden_has_a_reader_that_references_it() -> None:
+    """The per-file half of the mapping the #156 review asked for.
+
+    `SNAPSHOT_RULES` can only say which family of tests a snapshot *directory* belongs to.
+    `tests/snapshots/tui/new.txt` satisfies a rule, selects the right TUI modules, and is
+    still compared by nobody: CI runs the correct tests and validates nothing. `GOLDEN_READERS`
+    names the module that asserts each committed golden and `golden_reader_gaps` reads that
+    module's own source to confirm it references the file.
+    """
+    assert test_changed.golden_reader_gaps() == []
+
+
+def test_golden_with_no_reader_entry_is_rejected(tmp_path: Path) -> None:
+    root = _fake_golden_repo(tmp_path)
+    gaps = test_changed.golden_reader_gaps(
+        repo_root=root,
+        readers={"tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py",)},
+        unreferenced=(),
+    )
+    assert gaps == ['tests/snapshots/tui/new.txt: committed golden with no reader entry']
+
+
+def test_golden_whose_declared_reader_never_references_it_is_rejected(tmp_path: Path) -> None:
+    """The exact case from the review: the file maps to existing modules, none of them reads it."""
+    root = _fake_golden_repo(tmp_path)
+    gaps = test_changed.golden_reader_gaps(
+        repo_root=root,
+        readers={
+            "tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py",),
+            "tests/snapshots/tui/new.txt": ("tests/test_tui_snapshots.py",),
+        },
+        unreferenced=(),
+    )
+    assert gaps == [
+        'tests/snapshots/tui/new.txt: reader tests/test_tui_snapshots.py never references "new"'
+    ]
+
+
+def test_empty_or_missing_reader_declaration_is_rejected(tmp_path: Path) -> None:
+    root = _fake_golden_repo(tmp_path)
+    gaps = test_changed.golden_reader_gaps(
+        repo_root=root,
+        readers={
+            "tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py",),
+            "tests/snapshots/tui/new.txt": ("tests/test_missing_module.py",),
+        },
+        unreferenced=("tests/snapshots/tui/absent.txt",),
+    )
+    assert gaps == [
+        "tests/snapshots/tui/new.txt: declared reader tests/test_missing_module.py does not exist",
+        "tests/snapshots/tui/absent.txt: declared unreferenced but not committed",
+    ]
+
+
+def test_reader_manifest_for_a_removed_golden_is_rejected(tmp_path: Path) -> None:
+    """A manifest that outlives its golden hides a lost assertion behind a clean selection."""
+    root = _fake_golden_repo(tmp_path)
+    (root / "tests" / "snapshots" / "tui" / "base.txt").unlink()
+    gaps = test_changed.golden_reader_gaps(
+        repo_root=root,
+        readers={"tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py",)},
+        unreferenced=(),
+    )
+    assert gaps == [
+        'tests/snapshots/tui/new.txt: committed golden with no reader entry',
+        "tests/snapshots/tui/base.txt: reader entry for a golden that is not committed",
+    ]
+
+
+def test_manifest_is_the_per_file_half_of_the_committed_inventory() -> None:
+    """Every committed golden appears in exactly one of the two declarations."""
+    committed = {
+        path.relative_to(REPO_ROOT).as_posix()
+        for path in (REPO_ROOT / "tests" / "snapshots").rglob("*")
+        if path.is_file()
+    }
+    declared = set(GOLDEN_READERS) | set(UNREFERENCED_SNAPSHOTS)
+    assert committed == declared, committed ^ declared
+
+
+def test_manifest_reader_outside_the_family_rule_is_still_selected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The selector unions the family rule with the manifest, so a narrower mapping is impossible."""
+    monkeypatch.setattr(
+        test_changed,
+        "GOLDEN_READERS",
+        {
+            **GOLDEN_READERS,
+            "tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py", "tests/test_event_snapshots.py"),
+        },
+    )
+    selection = _select(["tests/snapshots/tui/base.txt"])
+    assert not selection.full
+    assert "tests/test_tui_snapshots.py" in selection.tests
+    assert "tests/test_event_snapshots.py" in selection.tests
+    assert any(rule.startswith("golden-reader-manifest") for rule in selection.rules)
+
+
+def test_golden_outside_the_mapped_families_falls_back_even_with_a_reader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A manifest entry never replaces the conservative fallback for an unmapped location."""
+    monkeypatch.setattr(
+        test_changed,
+        "GOLDEN_READERS",
+        {**GOLDEN_READERS, "tests/snapshots/extra/new.jsonl": ("tests/test_rpc_snapshots.py",)},
+    )
+    selection = _select(["tests/snapshots/extra/new.jsonl"])
+    assert selection.full
+    assert selection.tests == ()
+    assert "readers are covered by no snapshot rule" in (selection.fallback_reason or "")
 
 
 def test_unknown_python_module_falls_back_to_full() -> None:
@@ -624,6 +837,68 @@ def test_dry_run_reports_explicit_full_suite(monkeypatch, capsys) -> None:
     assert "command: python -m pytest -q" in out
     assert "stage 1 (while editing" in out
     assert "Stage 2" in out
+
+
+def _run_with_selection(monkeypatch, capsys, selection, argv):
+    """Run `main()` with a fixed selection and a stubbed command execution."""
+    monkeypatch.setattr(test_changed, "detect_changed_files", lambda base: (["one/config.py"], "deadbeef"))
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    monkeypatch.setattr(test_changed, "select_tests", lambda files: selection)
+    monkeypatch.setattr(test_changed, "fone_commands", lambda sel: [])
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        test_changed.subprocess,
+        "run",
+        lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(command, 0),
+    )
+    return test_changed.main(argv), capsys.readouterr().out, calls
+
+
+def test_full_suite_selection_gets_the_full_suite_time_budget(monkeypatch, capsys) -> None:
+    """A full-suite fallback needs headroom, not the old single 900 s ceiling (#156).
+
+    The CI full suite measured 686 s on a Python 3.13 runner, so 900 s left under four
+    minutes of margin and a slower runner reported exit 124 instead of a test result.
+    """
+    selection = test_changed.Selection(
+        full=True,
+        tests=(),
+        rules=(),
+        fallback_reason="pyproject.toml: test, CI, packaging, or project configuration",
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main"])
+    assert code == 0
+    assert f"time budget: {test_changed.FULL_SUITE_TIMEOUT_SECONDS:g}s (full suite)" in out
+    assert len(calls) == 1
+
+
+def test_narrow_selection_keeps_the_tighter_time_budget(monkeypatch, capsys) -> None:
+    """A mapped selection is small on purpose: a timeout there is a signal, not load."""
+    selection = test_changed.Selection(
+        full=False,
+        tests=("tests/test_tui_snapshots.py",),
+        rules=("tui-golden-snapshots (tests/snapshots/tui/base.txt)",),
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main"])
+    assert code == 0
+    assert f"time budget: {test_changed.DEFAULT_TIMEOUT_SECONDS:g}s (narrow selection)" in out
+    assert len(calls) == 1
+
+
+def test_explicit_timeout_overrides_the_selection_dependent_budget(monkeypatch, capsys) -> None:
+    """An explicit `--timeout` is a caller's decision and is never widened for them."""
+    selection = test_changed.Selection(
+        full=True, tests=(), rules=(), fallback_reason="requested explicitly with --full"
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main", "--timeout", "42"])
+    assert code == 0
+    assert "time budget:" not in out
+    assert len(calls) == 1
+
+
+def test_rejects_non_positive_timeout() -> None:
+    with pytest.raises(SystemExit):
+        test_changed.main(["--timeout", "0"])
 
 
 def test_cli_timeout_reports_unreached_fone_command_with_shared_deadline(monkeypatch, capsys) -> None:

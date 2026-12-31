@@ -191,6 +191,15 @@ ONE_UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q tests/test_tui_snapshots.py
 
 Review the snapshot diff before committing. It should contain only the intended rendering changes.
 
+A snapshot-only change no longer forces the full suite through the selector: `tests/snapshots/tui/**` maps to the TUI
+golden/stream/transcript/rendering modules and `tests/snapshots/rpc/**` to the RPC snapshot and RPC-mode modules, while
+`test-base` still runs the complete suite. A committed snapshot file that no rule covers falls back to the full suite on
+purpose, and `tests/test_test_changed.py` fails when a golden is neither mapped nor deliberately listed as unmapped.
+
+Mapping a directory is not enough for a new golden: add it to `GOLDEN_READERS` in `scripts/test_changed.py` with the test
+module that asserts it, and make that module reference the file. The guard reads the reader's source, so a golden nobody
+compares fails the suite; a golden that intentionally has no reader must be declared in `UNREFERENCED_SNAPSHOTS`.
+
 ### Packaging and Docker
 
 Run these when a change touches packaging, dependencies, entry points, the image, or installed behavior:
