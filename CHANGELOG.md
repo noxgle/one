@@ -8,6 +8,29 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Every CI job now declares a `timeout-minutes` ceiling (#121).** No job in
+  `.github/workflows/ci.yml`, `docs.yml` or `fone.yml` set one, so a hung run ran to
+  GitHub's 6 h default and was reported as `cancelled`: no test summary, no per-step
+  diagnostics, `gh api … --jq '.steps[]'` returned nothing, and the pull request still
+  showed `MERGEABLE` with `mergeStateStatus: UNSTABLE`, inviting a merge decided by the
+  jobs that happened to pass. On the commit the issue was filed from, `test-base`, three
+  `test-changed` matrix entries and the FONE jobs were still green-or-cancelled while two
+  real test failures stayed invisible until they were found by hand. Ceilings: `lint` 10,
+  `test-base` and `test-changed` 45, `test-full-matrix` 60, `build` 25, `docker` 30,
+  `docs.yml` 30, FONE `changes` 10 / `fone-unit` 30 / `fone-rpc-contract` 30 /
+  `fone-image` 45; the previously ungarded `release.yml` `verify-build-publish` (which runs
+  the complete suite before publishing) gets 60 and `fone-release.yml` `publish` gets 30,
+  so no job is left without a ceiling after a tag exists. The values sit far above the
+  measured runtimes (full suite 686–717 s, FONE unit suite 29–38 s), so they fire on a hung
+  job, not on a slow-but-correct one. `test-changed` also exports
+  `PYTEST_ADDOPTS: --durations=30`, so the selected set reports its slowest tests instead of
+  leaving duration evidence to the nightly matrix. A hung single test still consumes its
+  whole job budget: `pytest-timeout` is a separate dependency decision and is not added
+  here. Guarded by `tests/test_test_changed.py`, which asserts that every job of every
+  workflow declares a ceiling, that the `test-base`/`test-changed` ceilings exceed the
+  selector's own `--timeout` budget (so the selector, not GitHub, reports the timeout), and
+  that `test-changed` carries the duration flag.
+
 ## [0.1.195] - 2026-12-31
 
 - **Settings writes validate the setting, not the typed key (#137).**

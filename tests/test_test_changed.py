@@ -758,3 +758,93 @@ def test_workflow_job_outputs_are_actually_exported() -> None:
         "every job output read from `steps.<id>.outputs` must be written by that step "
         f"into $GITHUB_OUTPUT: {offenders}"
     )
+
+
+def _workflow_jobs() -> list[tuple[str, str, dict]]:
+    """(workflow file name, job name, job mapping) for every job of every workflow."""
+    import yaml
+
+    entries: list[tuple[str, str, dict]] = []
+    for workflow in sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml")):
+        tree = yaml.safe_load(workflow.read_text(encoding="utf-8"))
+        jobs = tree.get("jobs") if isinstance(tree, dict) else None
+        if not isinstance(jobs, dict):
+            continue
+        for job_name, job in jobs.items():
+            if isinstance(job, dict):
+                entries.append((workflow.name, job_name, job))
+    return entries
+
+
+def test_every_workflow_job_declares_a_timeout_ceiling() -> None:
+    """A job without `timeout-minutes` runs to GitHub's 6 h default (issue #121).
+
+    That failure mode is worse than a red run: the job is reported `cancelled`, prints no
+    test summary and no step diagnostics, and the pull request still shows `MERGEABLE`
+    with the green jobs, so a change can land with tests nobody ever saw execute. On the
+    commit #121 was filed from, four `test-base`/`test-changed` jobs died at the 6 h limit
+    while two real test failures stayed invisible until they were found by hand.
+    """
+    missing = [
+        f"{workflow}:{job_name}"
+        for workflow, job_name, job in _workflow_jobs()
+        if job.get("timeout-minutes") is None
+    ]
+    assert missing == [], f"workflow jobs with no timeout-minutes ceiling: {missing}"
+
+
+def _selector_time_budgets() -> set[float]:
+    """Wall-clock budgets `scripts/test_changed.py` gives the commands it runs, in seconds.
+
+    Read from the module rather than hardcoded here, so this guard cannot pin an old
+    number: it resolves the module-level budget constants when they exist and falls back
+    to the literal argparse `default=` of `--timeout` otherwise.
+    """
+    budgets = {
+        value
+        for name in ("DEFAULT_TIMEOUT_SECONDS", "FULL_SUITE_TIMEOUT_SECONDS")
+        if (value := getattr(test_changed, name, None)) is not None
+    }
+    source = (REPO_ROOT / "scripts" / "test_changed.py").read_text(encoding="utf-8")
+    budgets.update(float(literal) for literal in re.findall(r"^\s+default=(\d+(?:\.\d+)?),$", source, re.MULTILINE))
+    assert budgets, "cannot resolve the selector's --timeout budget"
+    return budgets
+
+
+def test_test_changed_job_ceiling_exceeds_the_selector_time_budget() -> None:
+    """The job ceiling must be larger than the budget of the command it runs.
+
+    If `.github/workflows/ci.yml` cancelled `test-changed` before the selector's own
+    `--timeout` fired, the exit-124 report with its `completed:`/`not reached:` summary
+    would never appear and the job would be back in the diagnostic-free `cancelled`
+    state of #121.
+    """
+    import yaml
+
+    ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    ceilings = {name: job.get("timeout-minutes") for name, job in ci["jobs"].items()}
+    budget_minutes = max(_selector_time_budgets()) / 60
+    assert ceilings["test-changed"] > budget_minutes, (
+        f"test-changed ceiling {ceilings['test-changed']} min must exceed the selector's "
+        f"largest budget {budget_minutes:g} min so the selector is the layer that reports "
+        "the timeout"
+    )
+    # `test-base` runs the complete suite directly, with no selector budget to lean on.
+    assert ceilings["test-base"] > budget_minutes, ceilings
+
+
+def test_test_changed_reports_durations_for_the_selected_tests() -> None:
+    """A slow selection must be visible in the log before it becomes a cancellation.
+
+    `test-base` already prints `--durations=30`; the matrix jobs previously printed
+    nothing, so the only duration evidence came from the nightly full matrix. The option
+    is passed through `PYTEST_ADDOPTS`, which reaches the pytest processes the selector
+    spawns without changing the command the selector prints.
+    """
+    import yaml
+
+    ci = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
+    steps = ci["jobs"]["test-changed"]["steps"]
+    run_steps = [step for step in steps if "change-relevant tests" in str(step.get("name", ""))]
+    assert len(run_steps) == 1, run_steps
+    assert run_steps[0]["env"]["PYTEST_ADDOPTS"] == "--durations=30"
