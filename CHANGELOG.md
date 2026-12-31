@@ -8,6 +8,8 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+## [0.1.195] - 2026-12-31
+
 - **Settings writes validate the setting, not the typed key (#137).**
   `SettingsManager.set_config_value()` previously guarded only three exact dotted
   leaf keys (`context.policy`, `generation.maxOutputTokens`,
