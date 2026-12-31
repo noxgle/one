@@ -452,13 +452,13 @@ async def test_benign_preflight_skip_emits_no_compaction_skipped_warning(tmp_pat
     agent._estimate_request_tokens = lambda *a, **k: size["tokens"]
 
     # Sendable: the compaction_end line is enough, no second line.
-    agent._v2_request_sendable = lambda: True
+    agent._v2_request_sendable = lambda *_a, **_k: True
     await agent._preflight_compact()
     assert [e for e in events if e.get("warning") == "compaction_skipped"] == []
 
     # Genuinely unsendable: the warning with its actionable advice must still fire.
     size["tokens"] = 40000
-    agent._v2_request_sendable = lambda: False
+    agent._v2_request_sendable = lambda *_a, **_k: False
     with pytest.raises(RuntimeError, match="Request needs"):
         await agent._preflight_compact()
     warnings = [e for e in events if e.get("warning") == "compaction_skipped"]
@@ -549,3 +549,60 @@ def test_compact_reason_arguments_stay_machine_labels() -> None:
     for reason in sorted(reasons):
         assert len(reason) <= 40, f"compaction reason is prose, not a label: {reason!r}"
         assert "." not in reason and " " not in reason, f"compaction reason is a sentence: {reason!r}"
+
+
+@pytest.mark.asyncio
+async def test_preflight_skip_warning_follows_the_exact_count_when_it_diverges(tmp_path: Path) -> None:
+    """The `compaction_skipped` gate and the abort decision must agree (review finding).
+
+    The preflight path resolves `tokens` from the exact provider count when one is
+    available.  ``_v2_request_sendable()`` used to recompute the estimate, so near the
+    output-room boundary the two disagreed in both directions: an optimistic estimate
+    suppressed the warning for a request that then aborted, and an overestimate warned
+    about a request that was sendable.  Both directions are asserted here with the real
+    helper (it is deliberately *not* stubbed) against a fixture whose boundary is known:
+    a 16000 window with a 2048 minimum output leaves room up to 13952 tokens.
+    """
+    from one.core.types import ModelInfo
+    from tests.test_compaction import _mk_agent
+
+    def _agent() -> Any:
+        agent = _mk_agent(tmp_path, {"compaction": {"experimentalV2": True}},
+                          model=ModelInfo("openai", "small", context_window=16000))
+        agent.messages = [{"role": "user", "content": "x" * 1000}]
+        agent.session_manager.append_message(agent.messages[0])
+
+        async def stuck(**kwargs: Any) -> dict[str, Any]:
+            return {"skipped": True, "skipReason": "no_safe_reduction"}
+
+        agent.compact = stuck  # type: ignore[method-assign]
+        agent._v2_should_compact = lambda tokens: True
+        return agent
+
+    def _counts(agent: Any, exact: int, estimate: int) -> None:
+        async def _exact(*a: Any, **k: Any) -> int:
+            return exact
+
+        agent._exact_request_tokens = _exact
+        agent._estimate_request_tokens = lambda *a, **k: estimate
+
+    # Optimistic estimate (12000 <= boundary) while the exact count (14000) is past it:
+    # the request really aborts, so the warning must fire anyway.
+    agent = _agent()
+    _counts(agent, exact=14000, estimate=12000)
+    events: list[dict[str, Any]] = []
+    agent.subscribe(events.append)
+    with pytest.raises(RuntimeError, match="Request needs"):
+        await agent._preflight_compact()
+    warnings = [e for e in events if e.get("warning") == "compaction_skipped"]
+    assert len(warnings) == 1, "an unsendable request must warn even when the estimate is optimistic"
+    assert warnings[0]["tokens"] == 14000
+
+    # Overestimate (14000 past the boundary) while the exact count (12000) fits with
+    # output room: the request is sendable, so no warning line is added.
+    agent = _agent()
+    _counts(agent, exact=12000, estimate=14000)
+    events = []
+    agent.subscribe(events.append)
+    await agent._preflight_compact()
+    assert [e for e in events if e.get("warning") == "compaction_skipped"] == []

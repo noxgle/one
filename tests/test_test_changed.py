@@ -205,6 +205,18 @@ def test_cross_cutting_contract_change_includes_runtime_boundary() -> None:
     assert "tests/test_warning_events.py" in selection.tests
 
 
+def test_modes_change_selects_the_warning_contract() -> None:
+    """`tests/test_warning_events.py` covers the interactive warning branch too.
+
+    A change limited to `one/modes/interactive_mode.py` must select that regression
+    test, not only the agent-loop and TUI rules.
+    """
+    selection = _select(["one/modes/interactive_mode.py"])
+    assert not selection.full
+    assert "tests/test_interactive_mode.py" in selection.tests
+    assert "tests/test_warning_events.py" in selection.tests
+
+
 def test_changed_test_module_runs_itself() -> None:
     selection = _select(["tests/test_settings.py"])
     assert not selection.full

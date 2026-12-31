@@ -8141,7 +8141,7 @@ class AgentSession:
                     # top of that showed the user two lines for one skip, so it
                     # is only emitted when the skip left the request genuinely
                     # unsendable -- the case the advice below is about.
-                    if skip_reason is not None and not self._v2_request_sendable():
+                    if skip_reason is not None and not self._v2_request_sendable(tokens):
                         self._emit({
                             "type": "warning", "warning": "compaction_skipped",
                             "reason": "auto_preflight",
@@ -8168,7 +8168,7 @@ class AgentSession:
                         pass
                     elif (isinstance(result, dict) and result.get("skipped")
                           and skip_reason in {"no_safe_reduction", "oversized_exchange"}
-                          and self._v2_request_sendable()):
+                          and self._v2_request_sendable(tokens)):
                         # T015/T040: the history is still sendable with output
                         # room; this skip is a no-op, not a structural strike.
                         # Counting it would exhaust the guard now and make a
@@ -8242,18 +8242,25 @@ class AgentSession:
                               self.settings_manager.get_compaction_threshold_percent(),
                               buffer["percent"], buffer["minTokens"])
 
-    def _v2_request_sendable(self) -> bool:
+    def _v2_request_sendable(self, request_tokens: int | None = None) -> bool:
         """Return whether the *current* request still fits with minimum output.
 
         Used to distinguish a genuine "nothing to shrink yet, but the request is
         still sendable" no-op from a structural refusal that must count as a
         preflight strike.  The former must not exhaust the preflight guard, or a
         later, larger turn finds the guard already spent and aborts.
+
+        Callers in the preflight path must pass the token count they already
+        resolved -- the exact provider count when it is available, otherwise the
+        estimate.  Recomputing the estimate here disagreed with the exact count
+        used by the preflight abort decision near the output-room boundary: an
+        optimistic estimate reported a request as sendable that then aborted, and
+        an overestimate warned about a request that was sendable.
         """
         window, output_cap = effective_limits(self.model)
         budget = self._context_budget()
         send_window = budget.selected_context_window or window or budget.input_budget
-        tokens = self._estimate_request_tokens()
+        tokens = self._estimate_request_tokens() if request_tokens is None else request_tokens
         minimum = min_output_tokens(
             configured=self.settings_manager.get_compaction_min_output_tokens(),
             output_cap=output_cap, request_tokens=tokens, context_window=send_window,

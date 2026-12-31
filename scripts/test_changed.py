@@ -315,6 +315,9 @@ RULES: tuple[Rule, ...] = (
             "tests/test_intake.py",
             "tests/test_image_cli_rpc.py",
             "tests/test_interactive_mode.py",
+            # Issue #130: tests/test_warning_events.py also asserts the interactive
+            # warning branch, so a change limited to one/modes/ must select it.
+            "tests/test_warning_events.py",
             "tests/test_cross_platform_smoke.py",
             "tests/test_local_provider_setup.py",
             "tests/test_tui_local_provider_setup.py",
