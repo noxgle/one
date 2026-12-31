@@ -8,6 +8,70 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Settings writes validate the setting, not the typed key (#137).**
+  `SettingsManager.set_config_value()` previously guarded only three exact dotted
+  leaf keys (`context.policy`, `generation.maxOutputTokens`,
+  `webConnect.userAgent`), so a parent write bypassed every rule: `one config
+  webConnect '{"userAgent":"bad\r\ninject","maxRedirects":-5}'`, `one config
+  generation '{"maxOutputTokens":0}'` and `one config context '{"policy":"nonsense"}'`
+  all exited 0 and persisted a file that `get_web_connect_settings()` and the other
+  getters then rejected, leaving `web_connect` dead until `settings.json` was edited
+  by hand. Validation is now a property of the setting: dotted-path segments are
+  validated first (a malformed key never reaches validation or persistence), the leaf
+  value is normalized through its own validator (`webConnect.userAgent`
+  `"  MyAgent/1.0  "` → `"MyAgent/1.0"` is what gets persisted), and every validated
+  setting the write can affect is re-checked against the merged settings the runtime
+  getters read, so a parent write hits the same rules as its leaf keys. Rejected
+  writes restore the previous `_global`/`_initial` state and `_save_global()` never
+  runs, so nothing is persisted and nothing is mutated in memory (the rollback style
+  already used by `set_tool_approval`). Validated on write: `context.policy`,
+  `generation.maxOutputTokens`, `generation.defaultTopP`/`defaultTopK`
+  (`one/core/sampling.py:optional_top_p`/`optional_top_k`), the whole `webConnect`
+  group through the new module-level `validate_web_connect_settings()` (now the single
+  rule source shared by `get_web_connect_settings()`, the write guard and the Doctor;
+  `one/tools/web_connect.py:validate_web_connect_user_agent()` stays the User-Agent
+  rule), `askUser.timeoutSec` (>= 0), `providers.timeoutSec` (>= 10), `runBudget`
+  through `RunLimits.from_config` and `presets` through `validate_preset_overrides`.
+  Open-ended groups (`providerProfiles`, `mcpServers`, `thinkingBudgets`, `compaction`
+  sub-maps, `tools.*`, `tui.*`) stay unvalidated on write, because their getters
+  normalize them to defaults today. The rules live in one shared surface,
+  `SettingsManager.validate_config_value(key, value)`, which returns the normalized
+  value or raises `ValueError` naming the key, and one shared raw-text parser,
+  `settings_manager.parse_config_value_text()`, used by `one/cli/main.py`, the Textual
+  `/config` path, the legacy TUI `/config` path and `one/modes/interactive_mode.py`, so
+  no mode re-derives the rule or swallows a `json.loads` failure in a bare
+  `except: pass`. Every validator on this surface is ValueError-only: an arbitrarily
+  large int or `1e999` (which `math.isfinite()`/`float()` turn into `OverflowError`) is
+  reported as `webConnect.timeoutSec must be a positive finite number`, and the rollback
+  also catches `OverflowError`/`TypeError`, so a rejected value can never leave a
+  settings layer poisoned for the rest of the session. When the offending value lives in
+  the other layer the error names that scope and its file — `project settings:
+  webConnect.maxRedirects must be a non-negative integer; fix it in the project settings
+  file (/path/to/.one/settings.json)` — and the repair itself succeeds, because
+  validation runs against the settings as they would be after the write (`Updated
+  config: webConnect.maxRedirects (project settings)`). A write to a validated group key
+  persists the normalized subtree, so `one config webConnect '{"userAgent": "
+  MyAgent/1.0  ", "maxRedirects": 2}'` stores `"MyAgent/1.0"`, and a key with an empty
+  segment is rejected instead of silently collapsing (`Invalid config key segment:
+  'webConnect..maxRedirects' has an empty segment`). `one/cli/main.py` no longer
+  swallows a JSON parse failure: `one config webConnect.maxRedirects -- -5` now reaches
+  the validator as the number `-5` (the leading `--` is dropped before the value tokens
+  are joined) and is rejected with
+  `webConnect.maxRedirects must be a non-negative integer` and CLI exit 2 instead of
+  persisting the string `"-- -5"`; a non-JSON value for a key whose validated type is
+  numeric or boolean is a usage error (exit 2) ending with `requires a JSON value
+  (number, boolean, string or object)`, while bare text for an unvalidated open key
+  (`one config theme dark`) and every previously valid JSON value
+  (`one config theme '"dark"'`, `one config tools.maxSteps 9`, `one config
+  context.policy provider-default`) keep working unchanged. Interactive and legacy-TUI
+  `/config` now report the rejection and keep the session running instead of dying on an
+  unhandled traceback. `one doctor` reports a stored numeric `webConnect` limit out of
+  range — including a non-finite stored value — as `settings.invalid_value` (matching
+  the existing `webConnect.userAgent` precedent), keeps `settings.nested_type` quiet for
+  a value like `-5`, whose type is valid, and no longer collapses to a generic `A
+  diagnostic check failed safely.` with no settings findings. `subagents.timeoutSec`
+  alias behavior, RPC `set_config_value` framing, tool schemas and events are unchanged.
+
 - **Shared prompt aligned with native multi-call batching (#135).** The model-facing
   instructions used to tell every model to emit exactly ONE tool call per response
   and that execution order equals the order of its responses, contradicting the

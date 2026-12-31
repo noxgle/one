@@ -225,6 +225,17 @@ def test_extensible_maps_merge_like_consumers(tmp_path, monkeypatch):
     ({"webConnect": {"userAgent": "MyAgent/1.0\r\nX-Injected: 1"}}, True),
     ({"webConnect": {"userAgent": ""}}, True),
     ({"webConnect": {"userAgent": "a" * 600}}, True),
+    # The numeric webConnect limits are the same kind of problem: the stored
+    # type is valid, the range is not, so `settings.invalid_value` must fire and
+    # `settings.nested_type` must not claim a type error for e.g. `-5`.
+    ({"webConnect": {"maxRedirects": -5}}, True),
+    ({"webConnect": {"maxRedirects": 0}}, False),
+    ({"webConnect": {"maxRedirects": 5}}, False),
+    ({"webConnect": {"timeoutSec": 0}}, True),
+    ({"webConnect": {"timeoutSec": 1.5}}, False),
+    ({"webConnect": {"maxResponseBytes": 0}}, True),
+    ({"webConnect": {"maxOutputChars": 1}}, False),
+    ({"webConnect": {"extractMainContent": True}}, False),
 ])
 def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting, invalid):
     agent, project = tmp_path / "agent", tmp_path / "project"
@@ -238,6 +249,10 @@ def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting,
     assert (("settings.invalid_value", scope) in {(i["id"], i["scope"]) for i in issues}) is invalid
     assert "canary-secret" not in report
     assert "check.failed" not in report
+    if "webConnect" in setting and all(isinstance(v, int) for v in setting["webConnect"].values()):
+        # A range violation is not a type violation: the type inventory must stay
+        # quiet so the report does not misdescribe the problem.
+        assert ("settings.nested_type", scope) not in {(i["id"], i["scope"]) for i in issues}
 
 
 def test_invalid_shadowed_values_and_effective_getters(tmp_path, monkeypatch):
