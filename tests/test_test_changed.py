@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -55,6 +56,9 @@ def fake_repo_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 AVAILABLE = {
+    "tests/test_packaging.py",
+    "tests/test_test_changed.py",
+    "tests/test_test_suites.py",
     "tests/test_providers.py",
     "tests/test_provider_payloads.py",
     "tests/test_extra_providers.py",
@@ -338,10 +342,14 @@ def test_agent_core_change_requires_fone_contract() -> None:
 
 
 def test_one_version_change_pins_both_suites() -> None:
-    # one/config.py is a root full-suite trigger and a FONE packaging boundary.
+    # one/config.py maps to focused version/packaging guards plus FONE boundaries.
     selection = _select(["one/config.py"])
-    assert selection.full
-    assert selection.fallback_reason
+    assert not selection.full
+    assert {
+        "tests/test_packaging.py",
+        "tests/test_test_changed.py",
+        "tests/test_test_suites.py",
+    } <= set(selection.tests)
     assert selection.fone_suites == ("contract", "unit")
     assert any(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
 
@@ -575,7 +583,7 @@ def test_dry_run_labels_a_mapped_selection_as_stage_1_and_not_the_gate(monkeypat
     assert "Stage 2" in out
 
 
-def test_dry_run_reports_the_reason_a_full_suite_is_selected(monkeypatch, capsys) -> None:
+def test_dry_run_reports_explicit_full_suite(monkeypatch, capsys) -> None:
     from scripts import test_changed
 
     monkeypatch.setattr(
@@ -585,16 +593,46 @@ def test_dry_run_reports_the_reason_a_full_suite_is_selected(monkeypatch, capsys
     )
     monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
     monkeypatch.setattr(test_changed, "select_tests", lambda files: test_changed.Selection(
-        full=True,
-        tests=(),
-        rules=("full-suite trigger: packaging and configuration",),
-        fallback_reason="one/config.py changes can affect any behavior",
+        full=False,
+        tests=("tests/test_packaging.py",),
+        rules=("version-and-packaging (one/config.py)",),
     ))
-    assert test_changed.main(["--dry-run"]) == 0
+    assert test_changed.main(["--dry-run", "--full"]) == 0
     out = capsys.readouterr().out
-    assert "fallback: FULL SUITE (one/config.py changes can affect any behavior)" in out
+    assert "fallback: FULL SUITE (requested explicitly with --full)" in out
+    assert "command: python -m pytest -q" in out
     assert "stage 1 (while editing" in out
     assert "Stage 2" in out
+
+
+def test_cli_timeout_reports_incomplete_command_and_unreached_suites(monkeypatch, capsys) -> None:
+    monkeypatch.setattr(
+        test_changed,
+        "detect_changed_files",
+        lambda base: (["one/tools/bash.py"], "deadbeef"),
+    )
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    monkeypatch.setattr(
+        test_changed,
+        "select_tests",
+        lambda files: test_changed.Selection(
+            full=False,
+            tests=("tests/test_tools.py",),
+            rules=("tools (one/tools/bash.py)",),
+            fone_suites=("unit",),
+        ),
+    )
+    monkeypatch.setattr(test_changed, "fone_commands", lambda selection: [["fone-python", "-m", "pytest"]])
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+
+    monkeypatch.setattr(test_changed.subprocess, "run", timeout)
+    assert test_changed.main(["--no-fone", "--timeout", "0.01"]) == 124
+    output = capsys.readouterr().out
+    assert "TIMEOUT after 0.01s" in output
+    assert "completed: none" in output
+    assert "not reached: root (timed out/incomplete)" in output
 
 
 def _env_entries(node: object, path: str) -> list[tuple[str, str, str]]:
