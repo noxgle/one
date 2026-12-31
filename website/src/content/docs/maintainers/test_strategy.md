@@ -57,6 +57,15 @@ The wrapper runs `scripts/test_changed.py`, which:
   rule covers still falls back, with a reason that says so, and
   `tests/test_test_changed.py` fails if a committed golden is neither mapped nor
   deliberately listed as unmapped;
+- names the exact reader of every golden. A directory rule can only say which family
+  of tests a snapshot belongs to; `tests/snapshots/tui/new.txt` satisfies one, selects
+  the right modules, and is still compared by nobody. `GOLDEN_READERS` maps each
+  committed golden to the module that asserts it, the selector unions those readers
+  with the family rule, and `golden_reader_gaps()` reads the reader module's own
+  source to confirm it references the file. An orphan golden, an empty or missing
+  reader entry, a reader that never names the golden, and a manifest entry for a
+  golden that is no longer committed are all reported gaps; the one golden nothing
+  reads today is declared in `UNREFERENCED_SNAPSHOTS` on purpose;
 - treats documentation-only changes as needing no Python tests;
 - prints the detected files, applied rules, selected tests, and any fallback
   reason, so a reviewer can audit the choice.

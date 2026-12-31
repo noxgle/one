@@ -159,6 +159,14 @@ snapshot and RPC-mode modules. The full suite still runs in `test-base`, so the
 mapping narrows the change-selected matrix jobs only. A committed snapshot file no
 rule covers falls back to the full suite and says so in its `fallback:` line.
 
+When you add a golden, add its reader too. `GOLDEN_READERS` in
+`scripts/test_changed.py` names the test module that asserts each committed golden,
+and the selector unions those readers with the family rule, so a new file under a
+mapped directory cannot silently select modules that never compare it.
+`tests/test_test_changed.py::test_every_committed_golden_has_a_reader_that_references_it`
+reads the named module's source and fails if it does not reference the golden;
+goldens that intentionally have no reader must be declared in `UNREFERENCED_SNAPSHOTS`.
+
 ### Packaging, Docker, and the portal
 
 Run these when a change touches packaging, dependencies, entry points, the

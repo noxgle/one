@@ -605,6 +605,88 @@ SNAPSHOT_RULES: tuple[Rule, ...] = (
     ),
 )
 
+# The per-file half of that mapping. ``SNAPSHOT_RULES`` can only say which family of tests
+# a snapshot *directory* belongs to; it cannot prove that any test asserts a particular
+# golden. A file dropped into a mapped directory selects the right modules and is still
+# validated by nobody, which is the gap #156 left open after review. Each committed golden
+# therefore names the module that reads it, and ``golden_reader_gaps`` checks every entry
+# against that module's own source, so a new golden must either name a reader that
+# references it or be declared unreadable below.
+GOLDEN_READERS: dict[str, tuple[str, ...]] = {
+    "tests/snapshots/tui/agents.txt": ("tests/test_tui_snapshots.py",),
+    "tests/snapshots/tui/base.txt": ("tests/test_tui_snapshots.py",),
+    "tests/snapshots/tui/overlay.txt": ("tests/test_tui_snapshots.py",),
+    "tests/snapshots/tui/run_tree_narrow.txt": ("tests/test_tui_snapshots.py",),
+    "tests/snapshots/tui/widget_panel.txt": ("tests/test_tui_snapshots.py",),
+    "tests/snapshots/rpc/conversation_error.jsonl": ("tests/test_rpc_snapshots.py",),
+    "tests/snapshots/rpc/conversation_success.jsonl": ("tests/test_rpc_snapshots.py",),
+    "tests/snapshots/rpc/protocol_info.jsonl": ("tests/test_rpc_snapshots.py",),
+}
+
+# Committed goldens that no test module reads today. ``tests/test_tui_snapshots.py`` stopped
+# reading ``tui_full_turn.json`` when its full-turn test was removed (7a56182), so naming a
+# reader for it would claim coverage that does not exist. It stays a deliberate full-suite
+# fallback: adding a path here is a decision, not an oversight.
+UNREFERENCED_SNAPSHOTS: tuple[str, ...] = ("tests/snapshots/tui_full_turn.json",)
+
+
+def _golden_reference_forms(path: str) -> tuple[str, str]:
+    """The quoted names a reader module uses to reach this golden: file name and stem.
+
+    Both golden helpers resolve the path as ``SNAPSHOT_DIR / f"{name}{ext}"``, so a reader
+    quotes the stem; ``test_rpc_snapshots.py`` also pins one golden by full file name.
+    Requiring the *quoted* form keeps this a reference check instead of a match against an
+    incidental occurrence of a common word.
+    """
+    name = path.rsplit("/", 1)[-1]
+    stem = name.rsplit(".", 1)[0] if "." in name else name
+    return f'"{name}"', f'"{stem}"'
+
+
+def golden_reader_gaps(
+    repo_root: Path = REPO_ROOT,
+    readers: dict[str, tuple[str, ...]] | None = None,
+    unreferenced: tuple[str, ...] | None = None,
+) -> list[str]:
+    """Every committed golden nothing validates, and every manifest claim the source denies.
+
+    Four ways a golden can be uncovered, all of them silent without this check: committed
+    with no reader entry, listed with an empty reader list, listed with a reader that never
+    names it, or listed for a file that is no longer committed. ``readers`` and
+    ``unreferenced`` are injectable so a test can prove an orphan golden is rejected without
+    editing the real manifest.
+    """
+    declared_readers = GOLDEN_READERS if readers is None else readers
+    declared_unreferenced = UNREFERENCED_SNAPSHOTS if unreferenced is None else unreferenced
+    snapshot_dir = repo_root / "tests" / "snapshots"
+    committed = (
+        {p.relative_to(repo_root).as_posix() for p in snapshot_dir.rglob("*") if p.is_file()}
+        if snapshot_dir.is_dir()
+        else set()
+    )
+
+    gaps: list[str] = []
+    for path in sorted(committed):
+        readers_for_path = declared_readers.get(path) or ()
+        if not readers_for_path:
+            if path not in declared_unreferenced:
+                gaps.append(f"{path}: committed golden with no reader entry")
+            continue
+        forms = _golden_reference_forms(path)
+        for reader in readers_for_path:
+            source = repo_root / reader
+            if not source.is_file():
+                gaps.append(f"{path}: declared reader {reader} does not exist")
+                continue
+            text = source.read_text(encoding="utf-8")
+            if not any(form in text for form in forms):
+                gaps.append(f"{path}: reader {reader} never references {forms[1]}")
+    for path in sorted(set(declared_readers) - committed):
+        gaps.append(f"{path}: reader entry for a golden that is not committed")
+    for path in sorted(set(declared_unreferenced) - committed):
+        gaps.append(f"{path}: declared unreferenced but not committed")
+    return gaps
+
 
 def _normalize(path: str) -> str:
     """Normalize a git path without stripping legitimate leading dots.
@@ -808,8 +890,21 @@ def select_tests(
             if full_reason:
                 break
             if matched_snapshot:
+                # A family rule selects the modules that *can* render a golden; the manifest
+                # names the one that asserts this file. Both must run, or the mapping would
+                # narrow coverage down to a family that never compares this golden.
+                manifest_readers = _expand(GOLDEN_READERS.get(path, ()), available_tests)
+                if manifest_readers - selected:
+                    selected.update(manifest_readers)
+                    applied.append(f"golden-reader-manifest ({path})")
                 continue
-            full_reason = f"{path}: unmapped snapshot artifact; using the full suite"
+            if GOLDEN_READERS.get(path):
+                full_reason = (
+                    f"{path}: snapshot artifact whose readers are covered by no snapshot rule; "
+                    "using the full suite"
+                )
+            else:
+                full_reason = f"{path}: unmapped snapshot artifact with no reader entry; using the full suite"
             break
 
         if any(_matches(path, pattern) for pattern in FULL_TRIGGERS):
