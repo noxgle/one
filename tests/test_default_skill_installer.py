@@ -23,14 +23,20 @@ def test_installs_packaged_default_skills_exactly_once(tmp_path) -> None:
 
     assert install_default_skills(agent_dir, tmp_path, external_skill_roots=[]) == []
 
-    for name in ("explore", "one"):
+    for name in ("explore", "one", "onejob"):
         assert (agent_dir / "skills" / name / "SKILL.md").read_bytes() == default_skill_bytes(name)
 
-    # A subsequent startup leaves user edits untouched.
+    assert (agent_dir / "skills" / "onejob" / "scripts" / "submit.py").is_file()
+    assert (agent_dir / "skills" / "onejob" / "scripts" / "remote_runner.sh").is_file()
+
+    # A subsequent startup leaves user edits and helper scripts untouched.
     custom = agent_dir / "skills" / "explore" / "SKILL.md"
     custom.write_text("user customization", encoding="utf-8")
+    submit = agent_dir / "skills" / "onejob" / "scripts" / "submit.py"
+    submit.write_text("custom helper", encoding="utf-8")
     assert install_default_skills(agent_dir, tmp_path, external_skill_roots=[]) == []
     assert custom.read_text(encoding="utf-8") == "user customization"
+    assert submit.read_text(encoding="utf-8") == "custom helper"
 
 
 def test_packaged_default_skill_resources_have_expected_contents() -> None:
@@ -103,8 +109,8 @@ def test_installed_skills_are_discovered_as_user_files(tmp_path) -> None:
     asyncio.run(loader.reload())
     skills = {skill["name"]: skill for skill in loader.get_skills()["skills"]}
 
-    assert skills["explore"]["filePath"] == str(agent_dir / "skills" / "explore" / "SKILL.md")
-    assert skills["one"]["filePath"] == str(agent_dir / "skills" / "one" / "SKILL.md")
+    for name in ("explore", "one", "onejob"):
+        assert skills[name]["filePath"] == str(agent_dir / "skills" / name / "SKILL.md")
 
 
 @pytest.mark.asyncio
@@ -117,7 +123,8 @@ async def test_runtime_bootstrap_installs_defaults_with_injected_agent_dir(tmp_p
         {"cwd": str(tmp_path), "sessionManager": SessionManager.in_memory(str(tmp_path))},
     )
     try:
-        assert (agent_dir / "skills" / "explore" / "SKILL.md").exists()
-        assert (agent_dir / "skills" / "one" / "SKILL.md").exists()
+        for name in ("explore", "one", "onejob"):
+            assert (agent_dir / "skills" / name / "SKILL.md").exists()
+        assert (agent_dir / "skills" / "onejob" / "scripts" / "submit.py").exists()
     finally:
         await runtime.session.dispose()

@@ -79,7 +79,7 @@ where = ["."]
 include = ["one*"]
 
 [tool.setuptools.package-data]
-one = ["assets/*.txt", "assets/*.json", "resources/default_skills/*/SKILL.md", "resources/presets/*.md"]
+one = ["assets/*.txt", "assets/*.json", "resources/default_skills/*/SKILL.md", "resources/default_skills/*/scripts/*.py", "resources/default_skills/*/scripts/*.sh", "resources/default_skills/*/scripts/Dockerfile", "resources/presets/*.md"]
 
 # Dynamic version read from one/config.py at build time.
 [tool.setuptools.dynamic]
