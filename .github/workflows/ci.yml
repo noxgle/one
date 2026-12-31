@@ -15,6 +15,11 @@ permissions:
 jobs:
   lint:
     runs-on: ubuntu-latest
+    # Every job declares its own ceiling. Without `timeout-minutes` a hung job runs to
+    # GitHub's 6 h default and is reported as `cancelled`: no test summary, no step
+    # diagnostics, and `mergeStateStatus: UNSTABLE` still invites a merge on the green
+    # jobs alone (#121). A ceiling fails as `timed out` with partial logs instead.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -35,6 +40,9 @@ jobs:
   test-base:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
+    # Ceiling well above the measured full-suite run (686–717 s) plus install time, so a
+    # slow runner produces a real test result rather than a 6 h cancellation.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -86,6 +94,10 @@ jobs:
           - os: ubuntu-latest
             python: "3.12"
     runs-on: ${{ matrix.os }}
+    # Must stay larger than the selector's own `--timeout` budget (see
+    # scripts/test_changed.py; tests/test_test_changed.py asserts the ordering), so the
+    # selector is the layer that reports the timeout.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
         with:
@@ -114,6 +126,10 @@ jobs:
       - name: Run change-relevant tests
         env:
           ONE_CODING_AGENT_DIR: ${{ runner.temp }}/one-agent-dir
+          # Duration report for the selected set too, so a slow selection is visible in
+          # the log before it becomes a cancellation (#121). Applies to the pytest
+          # processes the selector spawns.
+          PYTEST_ADDOPTS: --durations=30
         run: |
           git fetch origin "${{ github.base_ref }}"
           . .venv/bin/activate
@@ -129,6 +145,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         python: ["3.12", "3.13"]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
@@ -152,6 +169,7 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
 
@@ -203,6 +221,7 @@ jobs:
 
   docker:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
       - name: Build and smoke test container

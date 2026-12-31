@@ -129,6 +129,9 @@ jobs:
   publish:
     needs: verify-build
     runs-on: ubuntu-latest
+    # Ceiling for symmetry with `verify-build` (#121): a hung publish reports `cancelled`
+    # after the FONE tag already exists, and that is the moment a log matters most.
+    timeout-minutes: 30
     environment:
       name: pypi-fone
       url: https://pypi.org/p/fone
