@@ -41,11 +41,13 @@ Two versions exist and they are independent:
 | Worker version gate | `FONE_ONE_VERSION` env (image default = the pin) | `fone_one_version_gate_state`, `/ready` |
 | RPC protocol handshake | `get_protocol_info` on the RPC pipe (`protocolVersion`, `capabilities`) | `fone_one_protocol_state`, `/status.protocol` |
 
-FONE verifies the application release additively before it spawns a worker:
-`<spawned executable> --version` in a short, time-limited subprocess. On a
-mismatch the worker does not spawn, the log carries one redacted line, and
-`/ready` reports `process_pool: false`. An empty `FONE_ONE_VERSION` disables the
-gate. This gate is the only start-blocking check.
+When `FONE_ONE_VERSION` is set, FONE verifies the exact application release
+before spawning a worker by running `<spawned executable> --version` in a short,
+time-limited subprocess. On a mismatch the worker does not spawn, the log carries
+one redacted line, and `/ready` reports `process_pool: false`. An empty
+`FONE_ONE_VERSION` disables this app-version gate for independently managed
+installations. The RPC protocol handshake is separate and diagnostic-only; the
+exact app-version gate is the only start-blocking compatibility check.
 
 The RPC framing itself is reported by the `get_protocol_info` command
 (`protocolVersion`, `minProtocolVersion`/`maxProtocolVersion`, `oneVersion`,
@@ -60,6 +62,24 @@ bounds the whole handshake, including writing the command.
 
 Changing only FONE tests, refactors, or comments does **not** bump the ONE version;
 changing ONE requires updating the pin together with `one/config.py:VERSION`.
+
+## Independent FONE releases
+
+The `fone` distribution is released independently from `one-agent`:
+
+- its only package-version source is `fone.__version__`; setuptools reads it
+  dynamically for wheel and sdist metadata;
+- release tags are `fone-vX.Y.Z` (ONE retains `vX.Y.Z`), and the dedicated
+  `.github/workflows/fone-release.yml` runs only for FONE tags;
+- release preparation archives that version's entries from
+  `services/fone/CHANGELOG.md`, checks the tag and built metadata, runs the FONE
+  unit and ONE–FONE RPC contract suites, then publishes `fone` through its own
+  PyPI Trusted Publishing environment;
+- FONE release automation never publishes `one-agent` and does not add it as a
+  Python dependency. A FONE-only change therefore does not require an ONE bump.
+
+The repository's root
+[release checklist](./release_checklist.md#fone-release) gives the operator steps.
 
 ## Building and running
 

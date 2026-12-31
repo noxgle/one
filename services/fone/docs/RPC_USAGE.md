@@ -160,6 +160,35 @@ werdykt (`/status.protocol`, `fone_one_protocol_state`) opisuje **ostatniego**
 ocenionego workera — niedopasowanie znika z gauge po udanym resecie, ale pozostaje
 w liczniku i w logu.
 
+## Wersje aplikacji a zgodność wire protocol
+
+Wersja `one-agent` (`one/config.py:VERSION`), wersja FONE (`fone.__version__`)
+i wersja JSON-lines RPC (`FONE_SUPPORTED_PROTOCOL_VERSION`) są trzema osobnymi
+wartościami. `get_protocol_info` porównuje zakresy protokołu, a nie numery wydań
+aplikacji. `mismatch` i `unsupported` są obecnie diagnostyczne: nie blokują
+startu workera ani standardowych endpointów. Brak capability z
+`FONE_REQUIRED_COMMANDS` oznacza, że handshake nie może potwierdzić pełnej zgodności;
+brak capability opcjonalnej wyłącza tylko zależną funkcję (kontrolowany
+`feature_unavailable`). Niezgodny numer protokołu powinien być traktowany jako
+sygnał do operatora; nie zmienia automatycznie stanu startu w aktualnej polityce.
+
+`FONE_ONE_VERSION` jest osobnym, opcjonalnym **dokładnym** pinem wersji aplikacji,
+nie negocjacją protokołu. Obraz FONE budowany z tego samego commitu zachowuje pin
+`ONE_AGENT_VERSION == one/config.py:VERSION` i przekazuje go jako
+`FONE_ONE_VERSION`, aby odrzucić niezamierzony mixed build. W niezależnych
+instalacjach i upgrade'ach administrator może pozostawić `FONE_ONE_VERSION`
+puste; wtedy handshake/capabilities raportują zgodność, a niezgodność wersji
+aplikacji sama w sobie nie blokuje startu. Przed takim upgrade'em operator musi
+uruchomić RPC contract suite i potwierdzić wymagane capabilities. Aktualny
+handshake nie egzekwuje minimalnej wersji aplikacji ani macierzy wspieranych
+wydań — nie należy przedstawiać go jako gwarancji kompatybilności wszystkich
+starszych/nowszych kombinacji.
+
+Wydania są niezależne: ONE taguje się jako `vX.Y.Z`, FONE jako `fone-vX.Y.Z`.
+Tag ONE uruchamia tylko root release workflow, tag FONE tylko workflow FONE;
+`one-agent` nie jest zależnością Pythonową FONE. Sama zmiana pakietu FONE nie
+wymaga bumpa/tagu ONE i odwrotnie.
+
 ## Weryfikacja spójności tego dokumentu
 
 - `tests/test_rpc_contract_commands.py::test_command_catalog_is_covered_by_this_module`

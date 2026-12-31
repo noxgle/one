@@ -127,10 +127,45 @@ pip-audit
 - Verify test image fixtures (PNG/JPEG/WebP) are self-generated (see `_make_png`,
   `_make_jpeg` in test files) or have permissive licenses
 
+## FONE release
+
+FONE has its own version, changelog, distribution, and tag. Run from the
+repository root; do not change or tag ONE unless it is also being released.
+
+1. Review `services/fone/CHANGELOG.md` Unreleased entries; move only the
+   release-ready entries to `## [X.Y.Z] — YYYY-MM-DD` and set
+   `services/fone/fone/__init__.py:__version__` to that version.
+2. Verify dynamic metadata and build checks:
+
+   ```bash
+   cd services/fone
+   python -m build
+   python -m twine check dist/*
+   python -m pytest -q
+   ruff check .
+   cd ../..
+   ```
+
+3. Install ONE and FONE in their separate environments and run
+   `scripts/test.sh fone-rpc` from the root; verify the same-commit Docker pin
+   still equals `one/config.py:VERSION`.
+4. Review the diff, then create and push `fone-vX.Y.Z`. The tag-triggered
+   `.github/workflows/fone-release.yml` revalidates the version/changelog,
+   tests, builds wheel + sdist, checks metadata and clean-install runtime version,
+   and publishes through the `pypi-fone` Trusted Publishing environment.
+5. Confirm the PyPI release and GitHub Release. If publication fails partway,
+   do not reuse an uploaded filename; investigate the workflow and publish only
+   missing artifacts through the authorized recovery path.
+
+The first tag under this convention must be for the next actual FONE release;
+do not retroactively tag an old release. Creating a tag publishes to PyPI, so it
+requires explicit release authorization.
+
 ## Notes
 
-- **Version rule:** user-visible changes bump `VERSION` per `AGENTS.md → Versioning`
-  (pinned tests, TUI goldens, and `CHANGELOG → Unreleased` move with it).
+- **Version rule:** ONE and FONE are independently versioned. Development changes
+  go into the relevant `Unreleased` changelog; only release preparation bumps that
+  package's version, as described in `AGENTS.md → Releases and user-visible changes`.
 - **Secret/history scanning and GitHub security controls remain manual
   maintainer steps.** These are not automated in CI and must be run by an
   authorized maintainer with the necessary permissions.

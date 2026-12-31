@@ -203,11 +203,15 @@ Title every issue and pull request with its area in square brackets, for example
   run start and shared with descendants.
 - **CLI exit codes** — `0` success, `1` failure or not found, `2` usage or
   validation error. See [CLI reference](../reference/cli.md).
-- **Versioning** — `one/config.py:VERSION` is the single version source.
-  User-visible changes need a version bump, an `Unreleased` entry in
-  `CHANGELOG.md`, and regenerated TUI snapshots because the sidebar shows the
-  version. Tests-only, refactor-only, and comment-only changes do not bump it.
-  Never create release tags or publish artifacts without an explicit request.
+- **Versioning and releases** — `one-agent` and `fone` have independent
+  SemVer versions and changelogs. ONE uses `one/config.py:VERSION` and `vX.Y.Z`;
+  FONE uses `fone.__version__` and `fone-vX.Y.Z`. Record shipped changes under
+  the relevant `Unreleased` section during development and bump only when
+  preparing that package's release. Tests, internal refactors, comments, and
+  docs-only changes do not automatically bump a package. Release workflows verify
+  tag, source/runtime version, changelog, and distribution metadata separately.
+  See the [release checklist](../library/release_checklist.md). Never publish or
+  create release tags without explicit authorization.
 
 ## Adding a tool
 

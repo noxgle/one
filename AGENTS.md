@@ -169,9 +169,11 @@
 - `.github/workflows/fone.yml` runs FONE jobs only for boundary paths
   (`one/core/**`, `one/modes/rpc_mode.py`, `one/config.py`, packaging/image files,
   `services/fone/**`). Integration-marked FONE tests stay opt-in.
-- Versioning is separate: FONE version is `services/fone/fone/__init__.py:__version__`
-  (`/health`, OpenAPI), ONE version is `one/config.py:VERSION`. A tests-only,
-  refactor-only, or comment-only FONE change does not bump the ONE version.
+- ONE and FONE releases are independent: FONE version is sourced from
+  `services/fone/fone/__init__.py:__version__` via setuptools dynamic metadata;
+  ONE version is `one/config.py:VERSION`. FONE tags use `fone-vX.Y.Z`; ONE tags
+  retain `vX.Y.Z`. A FONE-only change never bumps ONE. Release policy and the
+  optional exact `FONE_ONE_VERSION` gate are documented in root `AGENTS.md`.
 - Docs for the service stay in `services/fone/`; the ONE-side portal entry is
   `website/src/content/docs/library/fone-service.md`.
 
@@ -283,10 +285,24 @@
 
 ## Releases and user-visible changes
 
-- `one/config.py:VERSION` is the single version source and must match any tag.
-- User-visible changes require a version bump, an `Unreleased` `CHANGELOG.md`
-  entry, and regenerated TUI snapshots because the sidebar displays the version.
-- Tests-only, refactor-only, and comment-only changes do not bump the version.
-- Never create release tags or publish artifacts unless explicitly requested;
-  `.github/workflows/release.yml` publishes to PyPI and creates a GitHub
-  Release on `v*` tag pushes after verification.
+- ONE (`one-agent`) and FONE (`fone`) are separate SemVer distributions with
+  independent versions, changelogs, release tags, and release cadence. ONE keeps
+  `one/config.py:VERSION` and `vX.Y.Z`; FONE keeps `fone.__version__` and uses
+  `fone-vX.Y.Z`. Never bump the other package for a package-local change.
+- Record shipped behavior changes under that package's `Unreleased` changelog
+  section during development. Advance that package's version only when preparing
+  its release; tests-only, internal refactors, comments, and docs-only changes do
+  not require a bump unless shipped artifacts/docs change or the release explicitly
+  includes them. At release, move the entries into a versioned section and verify
+  source version, tag, distribution metadata, runtime version, and notes agree.
+- ONE release tags run `.github/workflows/release.yml`; FONE tags run
+  `.github/workflows/fone-release.yml`. Neither workflow is triggered by the
+  other's tag convention. PyPI publishing uses separate Trusted Publishing
+  environments. Never create release tags or publish artifacts unless explicitly
+  requested.
+- The JSON-lines RPC protocol version is independent from both package versions.
+  The handshake reports protocol range and capabilities; mismatch/unsupported
+  results are diagnostic-only today and do not block workers. `FONE_ONE_VERSION`
+  is an optional strict application-version gate (set it for same-commit Docker
+  deployments; leave it empty for independently upgraded compatible installations).
+  Missing required capabilities still make affected FONE features unavailable.

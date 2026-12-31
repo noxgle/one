@@ -6,6 +6,14 @@ zgodne z [Semantic Versioning](https://semver.org/lang/pl/).
 
 ## [Unreleased]
 
+### Changed
+
+- **Niezależne wydania FONE (#134).** Wersja dystrybucji `fone` jest teraz
+  dynamicznie pobierana przez setuptools z `fone.__version__`, a workflow
+  `.github/workflows/fone-release.yml` obsługuje osobne tagi `fone-vX.Y.Z`,
+  weryfikację testów/artefaktów i publikację Trusted Publishing bez wyzwalania
+  wydania `one-agent`.
+
 > Wersja serwisu podniesiona do **1.0.3** (`fone/__init__.py`, `pyproject.toml`,
 > `/health`, OpenAPI) — poniższy blok jest treścią tego wydania; nagłówek
 > `## [Unreleased]` jest celowo zachowany (pilnuje go `tests/test_protocol_handshake.py`).

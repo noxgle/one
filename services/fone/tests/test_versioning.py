@@ -45,14 +45,30 @@ def test_health_reports_the_fone_version() -> None:
     assert schema.version == fone.__version__
 
 
-def test_fone_version_is_single_sourced_in_pyproject_and_package() -> None:
-    pyproject = _PYPROJECT.read_text(encoding="utf-8")
-    match = re.search(r'^version\s*=\s*"([0-9.]+)"', pyproject, flags=re.MULTILINE)
-    assert match, "pyproject.toml nie deklaruje version"
-    assert match.group(1) == fone.__version__, (
-        f"pyproject version {match.group(1)} != fone.__version__ {fone.__version__}"
-    )
+def test_fone_version_is_dynamically_sourced_from_package() -> None:
+    config = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
+    project = config["project"]
+    assert "version" not in project, "pyproject.toml must not duplicate fone.__version__"
+    assert "version" in project["dynamic"]
+    setuptools_dynamic = config["tool"]["setuptools"]["dynamic"]
+    assert setuptools_dynamic["version"] == {"attr": "fone.__version__"}
     assert re.match(r"^\d+\.\d+\.\d+$", fone.__version__), fone.__version__
+
+
+def test_release_workflows_have_disjoint_package_tag_triggers() -> None:
+    root = _monorepo_root()
+    if root is None:
+        pytest.skip("release workflows are not present in the FONE-only image")
+    one_workflow = (root / ".github/workflows/release.yml").read_text(encoding="utf-8")
+    fone_workflow = (root / ".github/workflows/fone-release.yml").read_text(encoding="utf-8")
+    assert '- "v*"' in one_workflow
+    assert '- "fone-v*"' not in one_workflow
+    assert '- "fone-v*"' in fone_workflow
+    assert '- "v*"' not in fone_workflow
+    assert "pypa/gh-action-pypi-publish@release/v1" in one_workflow
+    assert "pypa/gh-action-pypi-publish@release/v1" in fone_workflow
+    assert "environment:\n      name: pypi-fone" in fone_workflow
+    assert "one-agent==" not in fone_workflow
 
 
 def test_metrics_report_fone_and_one_versions_separately(
@@ -103,8 +119,8 @@ def test_one_agent_is_not_a_fone_dependency() -> None:
     )
 
 
-def test_one_version_can_differ_from_fone_version() -> None:
-    """Osobne wersjonowanie: podbicie wersji ONE nie podbija wersji FONE i odwrotnie."""
+def test_one_and_fone_versions_have_independent_sources() -> None:
+    """Independent release trains may share a version; source wiring must remain separate."""
     root = _monorepo_root()
     if root is None:
         pytest.skip("brak źródła ONE w tym środowisku (obraz Docker)")
@@ -114,9 +130,17 @@ def test_one_version_can_differ_from_fone_version() -> None:
         flags=re.MULTILINE,
     )
     assert one_version
-    assert one_version.group(1) != fone.__version__, (
-        "wersja ONE i wersja FONE nie mogą być zapisywane jako jedna wartość"
-    )
+    one_config = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+    assert "version" in one_config["project"]["dynamic"]
+    assert one_config["tool"]["setuptools"]["dynamic"]["version"] == {
+        "attr": "one.config.VERSION"
+    }
+    fone_config = tomllib.loads(_PYPROJECT.read_text(encoding="utf-8"))
+    assert "version" not in fone_config["project"]
+    assert "version" in fone_config["project"]["dynamic"]
+    assert fone_config["tool"]["setuptools"]["dynamic"]["version"] == {
+        "attr": "fone.__version__"
+    }
     pinned = re.findall(
         r"^ARG\s+ONE_AGENT_VERSION=(\S+)\s*$",
         _DOCKERFILE.read_text(encoding="utf-8"),

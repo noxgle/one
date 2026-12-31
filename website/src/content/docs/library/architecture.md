@@ -701,14 +701,25 @@ See [Task DAG orchestration](task-graph.md).
 | `tests/test_run_*.py` | Run budgets, admission, pricing, usage, and history with fake providers |
 | `tests/test_tui_runtime_boundary.py`, `tests/test_agent_runtime_facade.py` | TUI worker runtime boundary and facade contract |
 
-## 18. Versioning
+## 18. Versioning and releases
 
-- Single source of truth: `one/config.py:VERSION` (currently `0.1.195`).
-- Drives `pyproject.toml` dynamic version and `one --version` output.
-- Bump before tags; tags must equal the VERSION string.
-- User-visible changes require a version bump, `CHANGELOG.md` Unreleased entry,
-  and regenerated TUI snapshots.
-- Tests-only, refactor-only, and comment-only changes do not bump version.
+- `one-agent` and `fone` are independent SemVer distributions with separate
+  versions, changelogs, and release tags. ONE uses `one/config.py:VERSION`,
+  dynamic root metadata, and `vX.Y.Z`; FONE uses `fone.__version__`, dynamic
+  setuptools metadata, and `fone-vX.Y.Z`.
+- Record shipped changes under the relevant package's `Unreleased` changelog
+  during development. Bump that package only when preparing its release; tests,
+  internal refactors, comments, and docs-only changes do not automatically bump
+  either package. At release, archive changelog notes and verify source version,
+  tag, built metadata, and runtime version.
+- `.github/workflows/release.yml` handles ONE tags only;
+  `.github/workflows/fone-release.yml` handles FONE tags only. Never publish or
+  create a release tag without explicit authorization.
+- JSON-lines RPC protocol version/capabilities are independent from application
+  versions. Handshake mismatch is diagnostic-only under current policy;
+  `FONE_ONE_VERSION` is an optional strict app-version pin, retained by default
+  for same-commit Docker deployments and unsettable for independently compatible
+  installs. See the [FONE service boundary](./fone-service.md).
 
 ## 19. Known limitations
 

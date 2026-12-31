@@ -1,0 +1,156 @@
+name: FONE release
+
+on:
+  push:
+    tags:
+      - "fone-v*"
+
+permissions:
+  contents: read
+
+jobs:
+  verify-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Verify tag, source version, and release notes
+        working-directory: services/fone
+        shell: bash
+        run: |
+          version="$(python -c 'import fone; print(fone.__version__)')"
+          expected="fone-v${version}"
+          if [[ "${GITHUB_REF_NAME}" != "${expected}" ]]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match FONE version ${expected}." >&2
+            exit 1
+          fi
+          if ! grep -Eq "^## \\[${version}\\]" CHANGELOG.md; then
+            echo "services/fone/CHANGELOG.md has no versioned section for ${version}." >&2
+            exit 1
+          fi
+
+      - name: Set up isolated FONE environment
+        working-directory: services/fone
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install --upgrade pip
+          .venv/bin/python -m pip install -e '.[dev]' build twine
+
+      - name: Run FONE unit suite
+        working-directory: services/fone
+        env:
+          ONE_CODING_AGENT_DIR: ${{ runner.temp }}/fone-release-agent-dir
+        run: .venv/bin/python -m pytest -q
+
+      - name: Run FONE lint
+        working-directory: services/fone
+        run: .venv/bin/ruff check .
+
+      - name: Run ONE–FONE RPC contract and version checks
+        shell: bash
+        env:
+          ONE_CODING_AGENT_DIR: ${{ runner.temp }}/fone-release-agent-dir
+        run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install -e .
+          python -m venv services/fone/.venv
+          services/fone/.venv/bin/python -m pip install -e 'services/fone[dev]'
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          scripts/test.sh fone-rpc
+
+      - name: Build FONE distributions
+        working-directory: services/fone
+        run: .venv/bin/python -m build
+
+      - name: Validate distributions and embedded version
+        working-directory: services/fone
+        run: |
+          .venv/bin/python -m twine check dist/*
+          .venv/bin/python - <<'PY'
+          import email
+          import glob
+          import tarfile
+          import zipfile
+          import fone
+
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"expected one wheel and sdist, found {wheels} and {sdists}")
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              metadata_paths = [p for p in wheel.namelist() if p.endswith(".dist-info/METADATA")]
+              if len(metadata_paths) != 1:
+                  raise SystemExit(f"expected one wheel METADATA, found {metadata_paths}")
+              wheel_metadata = email.message_from_bytes(wheel.read(metadata_paths[0]))
+          with tarfile.open(sdists[0], "r:gz") as sdist:
+              metadata_paths = [p for p in sdist.getnames() if p.endswith("/PKG-INFO")]
+              if len(metadata_paths) != 1:
+                  raise SystemExit(f"expected one sdist PKG-INFO, found {metadata_paths}")
+              sdist_metadata = email.message_from_bytes(sdist.extractfile(metadata_paths[0]).read())
+          for artifact, metadata in (("wheel", wheel_metadata), ("sdist", sdist_metadata)):
+              if metadata["Name"].lower() != "fone" or metadata["Version"] != fone.__version__:
+                  raise SystemExit(
+                      f"{artifact} metadata {metadata['Name']}=={metadata['Version']} "
+                      f"does not match fone=={fone.__version__}"
+                  )
+          PY
+
+      - name: Smoke-test wheel in a clean environment
+        working-directory: services/fone
+        shell: bash
+        run: |
+          smoke_dir="$(mktemp -d)"
+          python -m venv "${smoke_dir}/venv"
+          "${smoke_dir}/venv/bin/python" -m pip install --no-cache-dir dist/*.whl
+          FONE_DATA_DIR="${smoke_dir}/data" env -u PYTHONPATH "${smoke_dir}/venv/bin/python" - <<'PY'
+          import importlib.metadata
+          import fone
+
+          assert importlib.metadata.version("fone") == fone.__version__
+          from fone.main import app
+          assert app.openapi()["info"]["version"] == fone.__version__
+          print(f"fone {fone.__version__} wheel smoke test passed")
+          PY
+          rm -rf "${smoke_dir}"
+
+      - name: Upload distributions
+        uses: actions/upload-artifact@v7
+        with:
+          name: fone-${{ github.ref_name }}
+          path: services/fone/dist/*
+
+  publish:
+    needs: verify-build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi-fone
+      url: https://pypi.org/p/fone
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - name: Check out tagged source
+        uses: actions/checkout@v7
+
+      - name: Download verified distributions
+        uses: actions/download-artifact@v7
+        with:
+          name: fone-${{ github.ref_name }}
+          path: dist
+
+      - name: Publish FONE to PyPI (Trusted Publishing)
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${GITHUB_REF_NAME}" dist/* --verify-tag --generate-notes --title "${GITHUB_REF_NAME}"

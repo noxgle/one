@@ -50,6 +50,10 @@ jobs:
             echo "Tag ${GITHUB_REF_NAME} does not match package version ${expected}." >&2
             exit 1
           fi
+          if ! grep -Eq "^## \\[${version}\\]" CHANGELOG.md; then
+            echo "CHANGELOG.md has no versioned section for ${version}." >&2
+            exit 1
+          fi
 
       - name: Install release dependencies
         run: python -m pip install --upgrade pip && python -m pip install -e ".[dev,release]"
@@ -64,7 +68,36 @@ jobs:
         run: python -m build
 
       - name: Validate distributions
-        run: twine check dist/*
+        run: |
+          twine check dist/*
+          python - <<'PY'
+          import email
+          import glob
+          import tarfile
+          import zipfile
+          from one.config import VERSION
+
+          wheels = glob.glob("dist/*.whl")
+          sdists = glob.glob("dist/*.tar.gz")
+          if len(wheels) != 1 or len(sdists) != 1:
+              raise SystemExit(f"expected one wheel and sdist, found {wheels} and {sdists}")
+          with zipfile.ZipFile(wheels[0]) as wheel:
+              metadata_paths = [p for p in wheel.namelist() if p.endswith(".dist-info/METADATA")]
+              if len(metadata_paths) != 1:
+                  raise SystemExit(f"expected one wheel METADATA, found {metadata_paths}")
+              wheel_metadata = email.message_from_bytes(wheel.read(metadata_paths[0]))
+          with tarfile.open(sdists[0], "r:gz") as sdist:
+              metadata_paths = [p for p in sdist.getnames() if p.endswith("/PKG-INFO")]
+              if len(metadata_paths) != 1:
+                  raise SystemExit(f"expected one sdist PKG-INFO, found {metadata_paths}")
+              sdist_metadata = email.message_from_bytes(sdist.extractfile(metadata_paths[0]).read())
+          for artifact, metadata in (("wheel", wheel_metadata), ("sdist", sdist_metadata)):
+              if metadata["Name"].lower() != "one-agent" or metadata["Version"] != VERSION:
+                  raise SystemExit(
+                      f"{artifact} metadata {metadata['Name']}=={metadata['Version']} "
+                      f"does not match one-agent=={VERSION}"
+                  )
+          PY
 
       - name: Smoke-test wheel in a clean environment
         shell: bash
@@ -72,7 +105,12 @@ jobs:
           smoke_dir="$(mktemp -d)"
           python -m venv "${smoke_dir}/venv"
           "${smoke_dir}/venv/bin/python" -m pip install --no-cache-dir dist/*.whl
-          env -u PYTHONPATH "${smoke_dir}/venv/bin/one" --version
+          actual="$(env -u PYTHONPATH "${smoke_dir}/venv/bin/one" --version)"
+          expected="${GITHUB_REF_NAME#v}"
+          if [[ "${actual}" != "${expected}" ]]; then
+            echo "Installed CLI reports '${actual}', expected '${expected}'." >&2
+            exit 1
+          fi
           env -u PYTHONPATH "${smoke_dir}/venv/bin/one" --help >/dev/null
           rm -rf "${smoke_dir}"
 
