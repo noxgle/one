@@ -6,8 +6,7 @@ import json
 import os
 import re
 import subprocess
-import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -63,7 +62,7 @@ def main() -> int:
                 os.environ.update({str(key): str(value) for key, value in values.items() if isinstance(value, str)})
         except (OSError, json.JSONDecodeError):
             pass
-    started = datetime.now(timezone.utc).isoformat()
+    started = datetime.now(UTC).isoformat()
     job_id = os.environ.get("ONEJOB_ID", "unknown")
     try:
         prompt = TASK_FILE.read_text(encoding="utf-8").strip()
@@ -98,7 +97,7 @@ def main() -> int:
             "Job ID": job_id,
             "Status": state,
             "Started (UTC)": started,
-            "Finished (UTC)": datetime.now(timezone.utc).isoformat(),
+            "Finished (UTC)": datetime.now(UTC).isoformat(),
             "Goal success": str(bool(payload.get("goalSuccess"))).lower(),
             "ONE finished": str(finished).lower(),
             "Exit code": str(completed.returncode),
@@ -113,7 +112,7 @@ def main() -> int:
             "Job ID": job_id,
             "Status": "failed",
             "Started (UTC)": started,
-            "Finished (UTC)": datetime.now(timezone.utc).isoformat(),
+            "Finished (UTC)": datetime.now(UTC).isoformat(),
             "Error": _redact(f"ONE invocation failed: {type(exc).__name__}: {exc}"),
         }
         if completed is not None and completed.stderr.strip():

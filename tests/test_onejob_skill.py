@@ -3,8 +3,8 @@ from __future__ import annotations
 import importlib.util
 import io
 import json
-import tarfile
 from pathlib import Path
+import tarfile
 
 
 ROOT = Path(__file__).resolve().parents[1]
