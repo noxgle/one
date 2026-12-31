@@ -183,6 +183,8 @@ RULES: tuple[Rule, ...] = (
             "tests/test_packaging.py",
             "tests/test_test_changed.py",
             "tests/test_test_suites.py",
+            "tests/test_config_paths.py",
+            "tests/test_settings.py",
         ),
     ),
     Rule(

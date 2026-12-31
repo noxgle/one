@@ -59,6 +59,8 @@ AVAILABLE = {
     "tests/test_packaging.py",
     "tests/test_test_changed.py",
     "tests/test_test_suites.py",
+    "tests/test_config_paths.py",
+    "tests/test_settings.py",
     "tests/test_providers.py",
     "tests/test_provider_payloads.py",
     "tests/test_extra_providers.py",
@@ -349,6 +351,8 @@ def test_one_version_change_pins_both_suites() -> None:
         "tests/test_packaging.py",
         "tests/test_test_changed.py",
         "tests/test_test_suites.py",
+        "tests/test_config_paths.py",
+        "tests/test_settings.py",
     } <= set(selection.tests)
     assert selection.fone_suites == ("contract", "unit")
     assert any(rule.startswith("fone-packaging-boundary") for rule in selection.fone_rules)
@@ -605,7 +609,7 @@ def test_dry_run_reports_explicit_full_suite(monkeypatch, capsys) -> None:
     assert "Stage 2" in out
 
 
-def test_cli_timeout_reports_incomplete_command_and_unreached_suites(monkeypatch, capsys) -> None:
+def test_cli_timeout_reports_unreached_fone_command_with_shared_deadline(monkeypatch, capsys) -> None:
     monkeypatch.setattr(
         test_changed,
         "detect_changed_files",
@@ -623,16 +627,25 @@ def test_cli_timeout_reports_incomplete_command_and_unreached_suites(monkeypatch
         ),
     )
     monkeypatch.setattr(test_changed, "fone_commands", lambda selection: [["fone-python", "-m", "pytest"]])
+    run_calls: list[tuple[list[str], float]] = []
 
-    def timeout(*args, **kwargs):
-        raise subprocess.TimeoutExpired(args[0], kwargs["timeout"])
+    def consume_root_budget(command, **kwargs):
+        run_calls.append((command, kwargs["timeout"]))
+        if command[0] == "fone-python":
+            pytest.fail("FONE command must not start after the root command exhausts the shared deadline")
+        return subprocess.CompletedProcess(command, 0)
 
-    monkeypatch.setattr(test_changed.subprocess, "run", timeout)
-    assert test_changed.main(["--no-fone", "--timeout", "0.01"]) == 124
+    monkeypatch.setattr(test_changed.subprocess, "run", consume_root_budget)
+    clock_values = iter((10.0, 10.0, 10.02))
+    monkeypatch.setattr(test_changed, "time", type("Clock", (), {"monotonic": staticmethod(lambda: next(clock_values))})())
+    assert test_changed.main(["--timeout", "0.01"]) == 124
     output = capsys.readouterr().out
-    assert "TIMEOUT after 0.01s" in output
-    assert "completed: none" in output
-    assert "not reached: root (timed out/incomplete)" in output
+    assert "timeout before FONE command" in output
+    assert "completed: root" in output
+    assert "not reached: FONE (timed out/incomplete)" in output
+    assert len(run_calls) == 1
+    assert run_calls[0][0][0] == test_changed.sys.executable
+    assert run_calls[0][1] == pytest.approx(0.01)
 
 
 def _env_entries(node: object, path: str) -> list[tuple[str, str, str]]:
