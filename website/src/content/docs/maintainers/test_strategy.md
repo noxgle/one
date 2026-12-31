@@ -145,11 +145,24 @@ follow-up, not a licence to mark anything fast as smoke.
   `--durations=30`. This is the required pre-merge gate.
 - `test-changed` — pull requests only: the remaining OS/Python combinations
   (macOS 3.12/3.13, Ubuntu 3.13) run the change-selected tests. A selector
-  fallback means the full suite runs there too.
+  fallback means the full suite runs there too. The step exports
+  `PYTEST_ADDOPTS: --durations=30`, so a slow selection is visible in the log.
 - `test-full-matrix` — nightly schedule: the complete suite on Ubuntu/macOS and
   Python 3.12/3.13 with per-environment `--durations=30` reports.
 - `build` and `docker` — packaging and container smoke checks, which cover
   different risks and are not replaced by unit tests.
+
+Every job of every workflow — `ci.yml`, `docs.yml`, `fone.yml`, `release.yml`
+and `fone-release.yml` — declares `timeout-minutes`. A job with no ceiling runs
+to GitHub's 6 h default and is then reported as `cancelled`: no test summary,
+no per-step diagnostics, and `gh api … --jq '.steps[]'` returns nothing, while
+the pull request still offers a merge based on the jobs that did pass. The
+ceilings (lint 10, `test-base`/`test-changed` 45, `test-full-matrix` 60, build
+25, docker 30, FONE 10/30/30/45) sit far above the measured runtimes, so they
+only ever fire on a hung job. `test-changed`'s ceiling must stay larger than the
+selector's own `--timeout` budget, otherwise GitHub cancels the job before the
+selector can print its `completed:`/`not reached:` summary;
+`tests/test_test_changed.py` asserts both rules from the workflow files.
 
 ### FONE path-based CI (`.github/workflows/fone.yml`)
 

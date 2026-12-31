@@ -51,6 +51,10 @@ jobs:
   # the FONE image is built only when the image/packaging boundary moved.
   changes:
     runs-on: ubuntu-latest
+    # Ceiling on every job in this workflow (#121): a job that hits GitHub's 6 h default
+    # is reported `cancelled` and its `image` output is then empty, which silently skips
+    # `fone-image` instead of failing loudly.
+    timeout-minutes: 10
     outputs:
       image: ${{ steps.detect.outputs.image }}
     steps:
@@ -100,6 +104,9 @@ jobs:
   fone-unit:
     needs: changes
     runs-on: ubuntu-latest
+    # The whole FONE unit suite measures 29–38 s locally (test_strategy.md); the ceiling
+    # is for a hung job, not for the measured runtime.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -123,6 +130,7 @@ jobs:
   fone-rpc-contract:
     needs: changes
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
 
@@ -156,6 +164,9 @@ jobs:
     needs: changes
     if: needs.changes.outputs.image == 'true'
     runs-on: ubuntu-latest
+    # Image build + `docker run` smoke of 20 jobs is the expensive FONE job; it stays
+    # under this ceiling or it fails as `timed out` with partial logs.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
 

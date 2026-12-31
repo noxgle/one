@@ -11,6 +11,10 @@ permissions:
 jobs:
   verify-build-publish:
     runs-on: ubuntu-latest
+    # This job runs the complete test suite plus a real build, so it needs a ceiling too
+    # (#121): at GitHub's 6 h default a hung run reports `cancelled` after the release
+    # tag already exists, which is the worst possible moment to have no diagnostics.
+    timeout-minutes: 60
     environment:
       name: pypi
       url: https://pypi.org/p/one-agent

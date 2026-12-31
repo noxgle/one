@@ -10,6 +10,10 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # No ceiling here meant a hung npm build ran to GitHub's 6 h default and was
+    # reported as `cancelled` with no diagnostics (#121). The measured local path
+    # (generate + npm ci + two builds + two link checks) is a few minutes.
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
