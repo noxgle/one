@@ -3,7 +3,7 @@ title: Automation and RPC
 ---
 
 For a single autonomous task, use `one run "summarize README.md" --json`.
-Its JSON result has `summary`, `goalSuccess`, and `finished`; exit status 0
+Its JSON result has `summary`, `goalSuccess`, and `finished`, plus a `finish` object containing the normalized finish-tool result (including `report` when supplied); exit status 0
 requires goal success, 1 indicates failure or unfinished work, and 2 indicates
 usage or validation failure. `@task.txt` reads task text from a file and
 `--param name=value` substitutes `{{name}}` in that file. See

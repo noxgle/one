@@ -161,7 +161,7 @@ async def test_run_mode_no_finish_returns_one(tmp_path: Path, capsys):
 
 @pytest.mark.asyncio
 async def test_run_mode_json_output(tmp_path: Path, capsys):
-    host = _mk_host(tmp_path, ['{"tool":"finish","args":{"summary":"done","goal_success":true}}', "DONE"])
+    host = _mk_host(tmp_path, ['{"tool":"finish","args":{"summary":"done","goal_success":true,"report":{"findings":[],"findingsCount":0}}}', "DONE"])
     code = await run_run_mode(host, {"task": "go", "json": True})
     assert code == 0
     captured = capsys.readouterr()
@@ -171,6 +171,12 @@ async def test_run_mode_json_output(tmp_path: Path, capsys):
     assert data["goalSuccess"] is True
     assert data["finished"] is True
     assert data["summary"] == "done"
+    assert data["finish"] == {
+        "finished": True,
+        "goalSuccess": True,
+        "summary": "done",
+        "report": {"findings": [], "findingsCount": 0},
+    }
     assert data["run"]["runId"]
     assert data["run"]["nodes"][0]["state"] == "completed"
     assert "unknownCost" in data["run"]["nodes"][0]["subtreeUsage"]
@@ -316,6 +322,7 @@ async def test_run_mode_report_written(tmp_path: Path, capsys):
     assert entry["goalSuccess"] is True
     assert entry["finished"] is True
     assert entry["summary"] == "done"
+    assert entry["finish"]["summary"] == "done"
     assert entry["task"] == "go"
     assert entry["exitCode"] == 0
     out = capsys.readouterr().out
@@ -331,6 +338,7 @@ async def test_run_mode_json_report_no_extra_output(tmp_path: Path, capsys):
     out = capsys.readouterr().out.strip()
     data = json.loads(out)
     assert data["goalSuccess"] is True
+    assert data["finish"]["finished"] is True
 
 
 @pytest.mark.asyncio

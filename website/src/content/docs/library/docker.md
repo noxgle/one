@@ -79,6 +79,49 @@ of assuming Linux ownership behavior. If access fails, create the directories as
 the intended host user and adjust their ownership or ACLs; never use `chmod 777`.
 Rootless Docker or user namespace remapping can require different mappings.
 
+
+## Automated jobs with onejob
+
+Install ONE from this checkout, then build the image (or let onejob build it with `--build`):
+
+```bash
+.venv/bin/pip install -e .
+onejob tasks/refactor.md --build --provider openai --model gpt-4.1
+onejob https://github.com/owner/repo/pull/123 --provider openai --model gpt-4.1
+```
+
+A local input file is a UTF-8 task prompt; its contents are sent to ONE, not
+executed as a shell script. A GitHub pull-request URL checks out the PR head
+and its base branch inside the container, then performs a focused code review
+by default. Use `--instruction "..."` to replace the default review instruction.
+The PR checkout uses a temporary host directory unless `--workspace DIR` is
+provided; with an explicit workspace it is created under `DIR/repo`.
+
+The result is printed as JSON and saved to `onejob-result.json` by default.
+Use `--output PATH` to choose another file. The output contains `finished`,
+`goalSuccess`, `summary`, and the optional structured `report` from `finish`.
+The output file is written atomically with owner-only permissions.
+
+For local task files, the runner mounts the configured ONE directory at
+`/config` by default so provider/model settings and credentials remain
+available. For pull-request jobs, `/config` is ephemeral by default so the
+agent does not inherit your normal local credentials or session data; pass both
+`--provider` and `--model`, or explicitly select a dedicated `--config-dir DIR`.
+`--no-config` also forces an ephemeral configuration. Provider API-key
+environment variables are forwarded when present. For private GitHub
+repositories, set `GH_TOKEN` or `GITHUB_TOKEN` with read access; it is used only
+for the checkout and removed before the agent starts. The PR checkout directory
+alone is mounted as the workspace; sibling files in the host workspace are not
+exposed to the container.
+
+ONE extensions, MCP servers and skills are disabled for these jobs. Pull-request
+jobs use the `readonly` preset by default, which withholds shell and write tools;
+pass `--preset` explicitly to choose a different capability policy. This is an
+application-level restriction, not an OS sandbox. Network access is enabled for
+model providers and GitHub. Docker with a non-root UID is not a complete
+OS/network sandbox: do not mount the Docker socket or credentials the job does
+not need. Use a dedicated workspace and configuration directory for untrusted
+PRs.
 ## Direct Docker and updates
 
 On Linux, after creating both directories, a direct invocation is:

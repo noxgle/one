@@ -150,7 +150,7 @@ case "$suite" in
             tests/test_default_skill_installer.py tests/test_logo_asset.py "$@"
         ;;
     cli)
-        set -- tests/test_run_mode.py tests/test_headless_e2e.py tests/test_intake.py \
+        set -- tests/test_run_mode.py tests/test_onejob.py tests/test_headless_e2e.py tests/test_intake.py \
             tests/test_image_cli_rpc.py tests/test_cross_platform_smoke.py \
             tests/test_diagnostic_runner.py tests/test_diagnostic_workload.py \
             tests/test_diagnostic_findings.py tests/test_cli_presets.py \

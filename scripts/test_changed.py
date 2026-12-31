@@ -489,9 +489,10 @@ RULES: tuple[Rule, ...] = (
     ),
     Rule(
         "cli",
-        ("one/cli/**",),
+        ("one/cli/**", "one/job.py"),
         (
             "tests/test_run_mode.py",
+            "tests/test_onejob.py",
             "tests/test_headless_e2e.py",
             "tests/test_intake.py",
             "tests/test_image_cli_rpc.py",

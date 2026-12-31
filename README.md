@@ -23,7 +23,7 @@ Use Ollama or llama.cpp locally, hosted providers, or a hybrid setup.
 
 ## Install and start
 
-For container installation, see **[Running ONE with Docker](website/src/content/docs/library/docker.md)**.
+For container installation, see **[Running ONE with Docker](website/src/content/docs/library/docker.md)**. The `onejob` command runs a task file or GitHub pull-request review in a disposable Docker container and saves the `finish` result as JSON; see the same guide for usage and isolation options.
 
 Requires Python **3.12+**. A virtual environment avoids system-package conflicts:
 

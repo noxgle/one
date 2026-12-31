@@ -8,6 +8,8 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Docker job runner.** Added the `onejob` command for UTF-8 task files and GitHub pull-request URLs. Jobs run in Docker, PR inputs are checked out in a temporary workspace by default, and the normalized `finish` result (including a structured report) is printed and atomically saved as JSON. `one run --json` now includes the additive `finish` field.
+
 ## [0.1.195] - 2026-12-31
 
 - **Settings writes validate the setting, not the typed key (#137).**

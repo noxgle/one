@@ -12,7 +12,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && python -m venv /opt/one \
     && useradd --create-home --uid 1000 one \
-    && mkdir -p /workspace /config \
+    && mkdir -p /workspace /config /run/onejob \
     && chown one:one /workspace /config
 
 ARG VERSION=dev

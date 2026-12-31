@@ -63,6 +63,7 @@ release = [
 
 [project.scripts]
 one = "one.cli.main:run"
+onejob = "one.job:main"
 
 [project.urls]
 Homepage = "https://github.com/noxgle/one"
