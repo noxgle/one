@@ -109,7 +109,7 @@ def export_patches() -> int:
     _run_git([
         "format-patch", "--binary", "--full-index", "--no-signature",
         "--output-directory", str(PATCHES), f"{base_ref}..HEAD",
-    ], cwd=WORKPACE)
+    ], cwd=WORKSPACE)
     if not any(PATCHES.glob("*.patch")):
         raise RuntimeError("git created no patch files for the committed job changes")
     return 0
@@ -182,7 +182,7 @@ def publish() -> int:
 
         _run_git([
             "-c", "core.hooksPath=/dev/null", "-c", "credential.helper=",
-            "push", "--set-upstream", clone_url, f"HEAT:refs/heads/{branch}",
+            "push", "--set-upstream", clone_url, f"HEAD:refs/heads/{branch}",
         ], token, cwd=publish_workspace)
         head = _run_git(["rev-parse", "HEAD"], cwd=publish_workspace)
 
@@ -201,7 +201,7 @@ def publish() -> int:
             body = (
                 f"Automated by ONE job `{meta['job_id']}`.\n\n"
                 f"## Summary\n\n{summary_line}\n\n"
-                f["Remote report: `~/.onejob/reports/{meta['job_id']}.txt`\n"
+                f"Remote report: `~/.onejob/reports/{meta['job_id']}.txt`\n"
             )
             pr = _api(token, "POST", f"{repo_path}/pulls", {
                 "title": title, "head": branch, "base": base, "body": body, "maintainer_can_modify": True,
