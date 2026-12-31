@@ -172,6 +172,7 @@ case "$suite" in
             tests/test_parallel_tool_execution.py \
             tests/test_settings_prompt_cache.py tests/test_steering_mode_queue.py \
             tests/test_stream_suppression.py tests/test_system_prompt.py \
+            tests/test_warning_events.py \
             tests/test_self_modify_imports.py tests/test_unlimited_steps.py "$@"
         ;;
     sessions)

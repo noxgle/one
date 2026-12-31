@@ -151,7 +151,7 @@ See [configuration and security](../guides/configuration-security.md).
     "extractMainContent": true,
     "preserveLinks": true,
     "preserveCodeBlocks": true,
-    "userAgent": "ONE/0.1.193 (+https://one.noxgle.com)"
+    "userAgent": "ONE/0.1.194 (+https://one.noxgle.com)"
   },
   "subagents": {
     "enabled": true,

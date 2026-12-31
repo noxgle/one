@@ -273,6 +273,8 @@ RULES: tuple[Rule, ...] = (
             "tests/test_progress_summary.py",
             "tests/test_unlimited_steps.py",
             "tests/test_background_processes.py",
+            # Issue #130: the warning payload contract lives in the agent loop.
+            "tests/test_warning_events.py",
         ),
     ),
     Rule(
@@ -294,6 +296,8 @@ RULES: tuple[Rule, ...] = (
             "tests/test_interactive_mode.py",
             "tests/test_event_snapshots.py",
             "tests/test_elapsed_timing.py",
+            # Issue #130: the projected warning must stay renderable by the UI.
+            "tests/test_warning_events.py",
         ),
     ),
     Rule(
@@ -322,6 +326,9 @@ RULES: tuple[Rule, ...] = (
             "tests/test_intake.py",
             "tests/test_image_cli_rpc.py",
             "tests/test_interactive_mode.py",
+            # Issue #130: tests/test_warning_events.py also asserts the interactive
+            # warning branch, so a change limited to one/modes/ must select it.
+            "tests/test_warning_events.py",
             "tests/test_cross_platform_smoke.py",
             "tests/test_local_provider_setup.py",
             "tests/test_tui_local_provider_setup.py",

@@ -77,6 +77,13 @@ def _fields(event: Mapping[str, Any], names: tuple[str, ...]) -> dict[str, Any]:
         if value is None or isinstance(value, (bool, int, float, str)):
             if isinstance(value, str):
                 value = _display_text(value) if name in _DISPLAY_TEXT_FIELDS else _bounded_text(value)
+            elif isinstance(value, float) and not math.isfinite(value):
+                # A non-finite float survives this copy but is rejected by
+                # ``_encoded_size``'s ``allow_nan=False`` (ValueError inside the
+                # worker-event path).  Project the same literal the generic
+                # ``_safe`` fallback uses, so one bad telemetry number cannot
+                # break event delivery for the rest of the session.
+                value = "<non-finite>"
             if value is not None:
                 result[name] = value
     return result
@@ -281,6 +288,17 @@ def _event_projection(event: Mapping[str, Any]) -> dict[str, Any]:
     }
     if event_type in known_lifecycle:
         result.update(_fields(event, _IDENTITY_FIELDS + lifecycle_fields))
+        if event_type == "warning":
+            # Issue #130 contract: ``warning`` is the machine code and ``message``
+            # is the bounded human sentence the UI renders.  Scoped to this event
+            # type on purpose: on the other lifecycle events ``message`` is either
+            # a structured payload (``message_start``/``agent_end``) or has no
+            # human-sentence contract, so a global ``lifecycle_fields`` entry would
+            # silently change their DTOs.  Sanitized and byte-bounded like the
+            # other display prose.
+            message = event.get("message")
+            if isinstance(message, str) and message:
+                result["message"] = _display_text(message)
         if event_type == "ask_user":
             # The structured form is the only nested payload the detached UI
             # needs.  Project it explicitly and bound every field; never forward

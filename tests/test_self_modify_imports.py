@@ -364,13 +364,20 @@ def test_stale_module_warning_crosses_the_runtime_boundary_allowlisted() -> None
         "type": "warning",
         "warning": smi.SELF_EDIT_STALE_MODULE_WARNING,
         "tool": "edit",
-        "reason": "1 edited Python file(s) are modules this process already imported",
+        "reason": "already_imported",
         "count": 1,
+        "message": (
+            "1 edited Python file(s) are modules this process already imported; "
+            "restart the session to run the edited code"
+        ),
     })
     assert projected["type"] == "warning"
     assert projected["warning"] == smi.SELF_EDIT_STALE_MODULE_WARNING
     assert projected["tool"] == "edit"
     assert projected["count"] == 1
+    # Issue #130: the human sentence crosses too; `reason` is only a label.
+    assert projected["message"].startswith("1 edited Python file(s)")
+    assert projected["reason"] == "already_imported"
 
 
 # ── apply_patch path extraction used by detection ────────────────────────────

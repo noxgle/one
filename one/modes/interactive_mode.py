@@ -509,6 +509,20 @@ class InteractiveMode:
             if et == "turn_end" and event.get("ok") is False:
                 err = (event.get("error") or "Unknown error").strip()
                 print(f"[Error] {err}", flush=True)
+            if et == "warning":
+                # Issue #130: one short line per warning; the human sentence is
+                # ``message``, with the machine code as the last resort.  Never a
+                # traceback and never a raw object, so only a non-empty string
+                # counts as prose.
+                raw_code = event.get("warning")
+                code = raw_code if isinstance(raw_code, str) else ""
+                text = next(
+                    (v for v in (event.get("message"), event.get("reason")) if isinstance(v, str) and v.strip()),
+                    "",
+                )
+                # One line per warning: collapse embedded newlines so a multi-line
+                # sentence cannot spill extra lines into the plain transcript.
+                print(f"[Warning] {' '.join(sanitize_display_text(text or code or 'Warning').split())}", flush=True)
             if et == "tool_call_start":
                 timeout = event.get("effectiveTimeout")
                 suffix = f" (timeout {int(timeout)}s)" if isinstance(timeout, (int, float)) and timeout > 0 else ""

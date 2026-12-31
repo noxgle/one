@@ -347,7 +347,7 @@ async def test_soak_liveness_no_infinite_tier_retry(tmp_path: Path, monkeypatch)
 
     agent._exact_request_tokens = _exact
     agent._estimate_request_tokens = lambda *a, **k: 20000
-    agent._v2_request_sendable = lambda: False
+    agent._v2_request_sendable = lambda *_a, **_k: False
     for _ in range(6):
         with pytest.raises(RuntimeError, match="Request needs"):
             await agent._preflight_compact()
