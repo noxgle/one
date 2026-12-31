@@ -68,7 +68,6 @@ def test_remote_runner_mounts_github_token_only_for_trusted_helpers():
     publisher_section = runner.split("PUBLISH_MOUNTS=(", 1)[1].split("if ! docker run", 1)[0]
     assert "src=$PATCH_DIR,dst=/tmp/onejob-patches,readonly" in publisher_section
     assert "src=$JOB_DIR/workspace" not in publisher_section
-i
 
 
 def test_publisher_replays_patches_into_a_fresh_clone_without_worker_git_config():
