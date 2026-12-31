@@ -1514,3 +1514,288 @@ def test_parse_config_value_text_is_the_one_raw_value_rule() -> None:
         pass
 
     assert parse_config_value_text(_Legacy(), "anything", "plain text") == "plain text"
+
+
+def test_invalid_global_run_budget_shadowed_by_project_blocks_an_unrelated_write(tmp_path: Path) -> None:
+    """A layer the merged view hides is still checked, because `get_run_limits` checks it (#137 review P2).
+
+    `get_run_limits()` validates every raw layer before merging, so a global
+    `runBudget.maxTokens = -1` hidden behind a valid project `runBudget` merges
+    cleanly and the old merged-only check accepted the write, while the getter the
+    write was supposed to fix kept raising.  Accepting such a write leaves the
+    setting unusable for the rest of the session.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"runBudget": {"maxTokens": -1}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"runBudget": {"maxTokens": 100}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    # The merged view is valid-looking: the project layer shadows the bad global one.
+    assert settings.merged()["runBudget"]["maxTokens"] == 100
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("runBudget.maxTimeSec", 60)
+    message = str(excinfo.value)
+    assert "global settings: runBudget.maxTokens must be a non-negative integer" in message
+    assert str(global_path) in message
+    # Nothing was written, in either file.
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": -1}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": 100}}
+    # The preview validator agrees with the setter, so no mode diverges.
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTokens"):
+        settings.validate_config_value("runBudget.maxTimeSec", 60)
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTokens"):
+        settings.get_run_limits()
+    # Repairable: the write of the offending key lands in the layer that holds it.
+    assert settings.set_config_value("runBudget.maxTokens", 1000) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": 1000}}
+    # The getter is usable again.  The effective value is the project one, which
+    # shadows the repaired global value exactly as the settings merge always did.
+    assert settings.get_run_limits().max_tokens == 100
+
+
+def test_invalid_global_presets_shadowed_by_project_blocks_a_presets_write(tmp_path: Path) -> None:
+    """The same per-layer rule covers `presets`, whose getter validates each scope (#137 review P2)."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"presets": {"overrides": {"Bad ID": {}}}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"presets": {"overrides": {"explore": {"model": None}}}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("presets.overrides.readonly", {"model": None})
+    message = str(excinfo.value)
+    assert "global settings: Invalid preset ID" in message
+    assert str(global_path) in message
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"presets": {"overrides": {"Bad ID": {}}}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {
+        "presets": {"overrides": {"explore": {"model": None}}}
+    }
+    assert settings.set_config_value("presets", {"overrides": {}}) == "global"
+    assert settings.get_preset_overrides() == {"explore": {"model": None}}
+
+
+def test_unrelated_write_is_blocked_only_for_settings_validated_per_layer(tmp_path: Path) -> None:
+    """`webConnect` stays merged-validated, so a shadowed value there does not block writes (#137 review P2).
+
+    `get_web_connect_settings()` validates the merged settings, not each layer, so a
+    global value shadowed by a valid project value is a Doctor finding
+    (`test_invalid_shadowed_values_and_effective_getters` in `tests/test_doctor_checks.py`)
+    and not a reason to reject every write in the group.  The per-layer rule is
+    limited to the settings whose getters validate layers.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"webConnect": {"maxRedirects": -5}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"webConnect": {"maxRedirects": 5}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert settings.set_config_value("webConnect.maxResponseBytes", 100) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {
+        "webConnect": {"maxRedirects": -5, "maxResponseBytes": 100}
+    }
+    assert settings.get_web_connect_settings()["maxResponseBytes"] == 100
+    # The pre-existing bad global value is still repairable in its own layer.
+    assert settings.set_config_value("webConnect.maxRedirects", 3) == "global"
+    # The project value still wins the merge; what matters is that the global layer
+    # no longer holds an unusable value a fresh manager would have to normalize.
+    assert settings.get_web_connect_settings()["maxRedirects"] == 5
+    assert SettingsManager(str(project), str(agent)).get_web_connect_settings()["maxRedirects"] == 5
+    assert json.loads(global_path.read_text(encoding="utf-8"))["webConnect"]["maxRedirects"] == 3
+
+
+def test_valid_layers_do_not_gain_new_write_restrictions(tmp_path: Path) -> None:
+    """The per-layer rule adds no friction when no layer holds an invalid value (#137 review P2)."""
+    agent = tmp_path / "agent"
+    (agent / ".one").mkdir(parents=True)
+    (agent / ".one" / "settings.json").write_text(
+        json.dumps({"runBudget": {"maxTokens": 100}, "presets": {"overrides": {}}}), encoding="utf-8"
+    )
+    settings = SettingsManager(str(agent), str(agent))
+    assert settings.set_config_value("runBudget.maxTimeSec", 30) == "global"
+    assert settings.set_config_value("presets.overrides.explore", {"model": None}) == "global"
+    assert settings.set_config_value("theme", "dark") == "global"
+    assert settings.get_run_limits().max_tokens == 100
+    assert settings.get_preset_overrides() == {"explore": {"model": None}}
+    assert SettingsManager.in_memory({"runBudget": {"maxTokens": 500}}).set_config_value(
+        "runBudget.maxTimeSec", 30
+    ) == "global"
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "message"),
+    [
+        ("budget.maxTimeSec", 1e999, "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTimeSec", float("nan"), "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTokens", float("-inf"), "budget.maxTokens must be a finite number"),
+        ("budget.maxTimeSec", "120", "budget.maxTimeSec must be a finite number"),
+        ("budget.maxTokens", True, "budget.maxTokens must be a finite number"),
+        ("budget", "nope", "budget must be an object"),
+    ],
+)
+def test_set_config_value_rejects_an_unusable_legacy_budget(
+    tmp_path: Path, key: str, value: object, message: str
+) -> None:
+    """`budget` had no write rule at all, so `1e999` persisted as `inf` (#137 review P3).
+
+    ``get_budget_max_time_sec()`` converts with ``int()``, and ``int(inf)`` raises
+    ``OverflowError`` — inside ``AgentSession._budget_exceeded()``, i.e. inside the model
+    loop.  The setting now has a rule of its own, so the unusable value is refused before
+    anything is persisted, and the shared preview validator agrees with the setter.
+    """
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.set_config_value(key, value)
+    assert not path.exists()
+    assert settings.get_budget_max_tokens() == 0
+    assert settings.get_budget_max_time_sec() == 0
+    with pytest.raises(ValueError, match=re.escape(message)):
+        settings.validate_config_value(key, value)
+    assert not path.exists()
+    # The live manager stays usable for the rest of the session.
+    assert settings.set_config_value("budget.maxTimeSec", 60) == "global"
+    assert settings.get_budget_max_time_sec() == 60
+    assert SettingsManager(str(agent), str(agent)).get_budget_max_time_sec() == 60
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "expected"),
+    [
+        ("budget.maxTimeSec", 120, 120),
+        ("budget.maxTimeSec", 12.5, 12),
+        ("budget.maxTimeSec", None, 0),
+        ("budget.maxTokens", 10 ** 400, 10 ** 400),
+    ],
+)
+def test_legacy_budget_values_the_getter_could_already_use_stay_accepted(
+    tmp_path: Path, key: str, value: object, expected: int
+) -> None:
+    """The new rule is the getter's own usability rule, not a stricter one (#137 review P3).
+
+    ``budget`` was never a validated group, so floats, ``null`` and arbitrarily large
+    integers were always accepted and ``int()`` handled them (a huge limit simply means
+    "effectively no limit").  Refusing them would break existing configs; only a value
+    ``int()`` could never convert is now rejected.
+    """
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    name = key.split(".")[1]
+    assert settings.set_config_value(key, value) == "global"
+    assert json.loads(path.read_text(encoding="utf-8"))["budget"] == {name: value}
+    getter = f"get_budget_max_{'time_sec' if name == 'maxTimeSec' else 'tokens'}"
+    fresh = SettingsManager(str(agent), str(agent))
+    assert getattr(fresh, getter)() == expected
+    assert getattr(settings, getter)() == expected
+
+
+def test_legacy_budget_unknown_key_stays_a_doctor_finding_not_a_write_rejection(tmp_path: Path) -> None:
+    """Unknown keys in `budget` keep the same treatment as unknown keys in `webConnect` (#137 review P3)."""
+    agent = tmp_path / "agent"
+    agent.mkdir()
+    path = agent / "settings.json"
+    settings = SettingsManager(str(agent), str(agent))
+    assert settings.set_config_value("budget", {"maxTokens": 1, "canary": 1}) == "global"
+    assert json.loads(path.read_text(encoding="utf-8"))["budget"] == {"maxTokens": 1, "canary": 1}
+    assert settings.get_budget_max_tokens() == 1
+    assert SettingsManager(str(agent), str(agent)).get_default_top_p() is None
+
+
+def test_invalid_global_legacy_budget_shadowed_by_project_does_not_block_a_write(tmp_path: Path) -> None:
+    """`budget` is validated against the merged settings only, exactly like `webConnect` (#137 review P2).
+
+    ``get_budget_settings()`` reads the merged settings and never validates a raw layer, so
+    a global value the project layer shadows is a Doctor concern, not a reason to reject
+    every other write in the group.  The group stays out of ``_PER_LAYER_VALIDATED_SETTINGS``.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"budget": {"maxTimeSec": 1e999}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"budget": {"maxTimeSec": 60}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    assert settings.get_budget_max_time_sec() == 60
+    assert settings.set_config_value("budget.maxTokens", 1000) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8"))["budget"]["maxTokens"] == 1000
+    # The pre-existing bad global value is still repairable in its own layer.
+    assert settings.set_config_value("budget.maxTimeSec", 30) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8"))["budget"]["maxTimeSec"] == 30
+    # The project value still wins the merge, exactly as the settings merge always did;
+    # what matters is that the global layer no longer holds a value no getter can use.
+    assert settings.get_budget_max_time_sec() == 60
+    assert SettingsManager(str(project), str(agent)).get_budget_max_time_sec() == 60
+
+
+def test_each_offending_layer_is_reported_as_its_own_defect(tmp_path: Path) -> None:
+    """Two layers that break the same group differently are not one defect (#137 review P2 follow-up).
+
+    The message used to repeat the single blamed rule for every offending layer, so a
+    project ``runBudget.maxCostUsd = "oops"`` was reported as a ``maxTokens`` problem in
+    both scopes.  Each layer now carries the failure message it actually produced.
+    """
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    project_path = project / ".one" / "settings.json"
+    global_path.write_text(json.dumps({"runBudget": {"maxTokens": -1}}), encoding="utf-8")
+    project_path.write_text(json.dumps({"runBudget": {"maxCostUsd": "oops"}}), encoding="utf-8")
+
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("runBudget.maxTimeSec", 60)
+    message = str(excinfo.value)
+    assert "global settings: runBudget.maxTokens must be a non-negative integer" in message
+    assert "project settings: runBudget.maxCostUsd must be a non-negative finite number" in message
+    assert "global settings: runBudget.maxCostUsd" not in message
+    assert "project settings: runBudget.maxTokens" not in message
+    assert str(global_path) in message and str(project_path) in message
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTokens": -1}}
+    assert json.loads(project_path.read_text(encoding="utf-8")) == {"runBudget": {"maxCostUsd": "oops"}}
+    with pytest.raises(ValueError) as preview:
+        settings.validate_config_value("runBudget.maxTimeSec", 60)
+    assert str(preview.value) == message
+
+
+def test_a_layer_that_does_not_name_the_setting_is_not_an_offender(tmp_path: Path) -> None:
+    """An empty layer holds no value, so it cannot be blamed for a rejected write (#137 review P2 follow-up).
+
+    ``get_run_limits``/``get_preset_overrides`` validate a scope only when it names the
+    setting.  Offender detection has to use the same presence rule: validating a layer that
+    merely lacks the key invents a failure ("generation must be an object") and then offers
+    a repair write into a layer that holds nothing.
+    """
+    agent = tmp_path / "agent"
+    (agent / ".one").mkdir(parents=True)
+    settings = SettingsManager(str(agent), str(agent))
+    with pytest.raises(ValueError) as excinfo:
+        settings.set_config_value("generation", {"maxOutputTokens": 0})
+    message = str(excinfo.value)
+    assert "generation.maxOutputTokens must be a positive integer" in message
+    assert "the write to generation replaced generation.maxOutputTokens" in message
+    assert "fix it in" not in message
+    assert "settings:" not in message
+    assert not (agent / ".one" / "settings.json").exists()
+    assert settings.get_generation_max_output_tokens() == 16_384

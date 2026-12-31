@@ -10,7 +10,7 @@ from pathlib import Path
 from one.config import VERSION, get_agent_dir_candidates
 from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
-from one.core.presets import PresetError, validate_preset_overrides
+from one.core.presets import validate_preset_overrides
 from one.core.run_context import RunLimits
 from one.core.settings_manager import (
     ASK_USER_TIMEOUT_MIN_SEC,
@@ -208,7 +208,11 @@ class SettingsCheck(DoctorCheck):
                     if name in generation:
                         try:
                             validator(generation[name])
-                        except ValueError:
+                        except (TypeError, ValueError, OverflowError):
+                            # ``optional_top_p()`` calls ``float()``, which raises
+                            # ``OverflowError`` for an arbitrarily large stored int
+                            # (#137 review P3).  A stored value the runtime validator
+                            # cannot use is a settings finding, not a crashed check.
                             invalid = True
             tui = data.get("tui")
             if isinstance(tui, dict):
@@ -225,12 +229,18 @@ class SettingsCheck(DoctorCheck):
                     invalid = True
                 if scope == "project" and "manualBashMode" in tui:
                     issues.append(DoctorIssue("settings.manual_bash_ignored", "info", scope, ""))
-            for name, validator, error in (("runBudget", RunLimits.from_config, ValueError),
-                                           ("presets", validate_preset_overrides, PresetError)):
+            # ``RunLimits.from_config`` and ``validate_preset_overrides`` raise on a
+            # stored value the runtime getters would reject.  The catch is the same
+            # tuple used above for ``webConnect`` and ``subagents`` (#137 review P3):
+            # a stored value that raises ``OverflowError``/``TypeError`` must still be
+            # reported as a settings finding, never as a generic ``check.failed`` with
+            # no settings issues at all.
+            for name, validator in (("runBudget", RunLimits.from_config),
+                                    ("presets", validate_preset_overrides)):
                 if name in data:
                     try:
                         validator(data[name])
-                    except error:
+                    except (TypeError, ValueError, OverflowError):
                         issue_id = "settings.run_budget_invalid" if name == "runBudget" else "settings.presets_invalid"
                         issues.append(DoctorIssue(issue_id, "warning", scope, ""))
             if invalid:

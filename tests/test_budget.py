@@ -185,3 +185,60 @@ async def test_time_budget_stops_turn(tmp_path: Path) -> None:
     budget_events = [e for e in events if e.get("type") == "budget_exceeded"]
     assert len(budget_events) >= 1
     assert budget_events[-1]["kind"] == "time_budget"
+
+
+def test_legacy_budget_limits_default_to_zero_when_the_group_is_unusable() -> None:
+    """A `budget` group the getter cannot read still leaves the defaults in place."""
+    assert SettingsManager.in_memory({"budget": None}).get_budget_max_tokens() == 0
+    assert SettingsManager.in_memory({"budget": None}).get_budget_max_time_sec() == 0
+
+
+@pytest.mark.parametrize(
+    ("name", "getter"),
+    [("maxTokens", "get_budget_max_tokens"), ("maxTimeSec", "get_budget_max_time_sec")],
+)
+def test_stored_non_finite_legacy_budget_names_the_setting(name: str, getter: str) -> None:
+    """A `budget` value already in a settings file raises ValueError, not OverflowError (#137 review P3).
+
+    JSON parses ``1e999`` as ``inf`` and a hand-edited file can still hold one, so the
+    getter keeps its own guard: ``int(inf)`` raising ``OverflowError`` from
+    ``AgentSession._budget_exceeded()`` crashed the model loop with an exception class no
+    caller expected.  A value that cannot be converted now names the setting on the
+    ValueError-only settings contract.
+    """
+    settings = SettingsManager.in_memory({"budget": {name: float("inf")}})
+    with pytest.raises(ValueError, match=f"budget.{name} must be a finite number"):
+        getattr(settings, getter)()
+    # Not an OverflowError leaking past the settings surface.
+    with pytest.raises(ValueError):
+        getattr(settings, getter)()
+
+
+def test_budget_limit_conversion_keeps_values_it_could_already_use() -> None:
+    """No config that used to work becomes unusable (#137 review P3).
+
+    ``budget`` was never validated on write, so floats and arbitrarily large integers are
+    in existing files and ``int()`` handles both.  A huge limit means "effectively no
+    limit" in ``_budget_exceeded()``, which is what it always meant.
+    """
+    settings = SettingsManager.in_memory({"budget": {"maxTokens": 10 ** 400, "maxTimeSec": 12.9}})
+    assert settings.get_budget_max_tokens() == 10 ** 400
+    assert settings.get_budget_max_time_sec() == 12
+
+
+@pytest.mark.asyncio
+async def test_non_finite_stored_budget_raises_value_error_not_overflow_in_the_loop(
+    tmp_path: Path,
+) -> None:
+    """The model loop reports the broken setting instead of dying on OverflowError (#137 review P3).
+
+    ``_budget_exceeded()`` runs on every step, so an uncaught conversion failure was a
+    crash in the middle of a turn.  The settings surface cannot persist such a value any
+    more; this is the guard for a ``settings.json`` the user edited by hand.
+    """
+    agent = _mk_agent(tmp_path, settings_override={"tools": {"maxSteps": 4, "timeoutSec": 5}})
+    agent.settings_manager = SettingsManager.in_memory(
+        {"tools": {"maxSteps": 4, "timeoutSec": 5}, "budget": {"maxTimeSec": float("inf")}}
+    )
+    with pytest.raises(ValueError, match="budget.maxTimeSec must be a finite number"):
+        agent._budget_exceeded()

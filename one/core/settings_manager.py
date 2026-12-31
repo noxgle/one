@@ -418,6 +418,41 @@ def _validate_presets(value: Any) -> Any:
         raise ValueError(str(exc)) from exc
 
 
+def _validate_budget_number(name: str, value: Any) -> Any:
+    """One legacy ``budget`` limit: a number ``int()`` can actually convert.
+
+    ``budget`` is the pre-runBudget setting, and its getter converts with ``int()``.
+    A stored ``1e999`` (JSON parses it to ``inf``) made that conversion raise
+    ``OverflowError`` inside ``AgentSession._budget_exceeded()``, i.e. inside the model
+    loop (#137 review P3).  The rule is exactly the getter's usability rule, so no
+    config that used to work is refused: a float, ``null`` and an arbitrarily large
+    integer stay accepted (Python converts them and a huge limit just means "no
+    limit"), while a non-number, a bool and ``inf``/``-inf``/``nan`` are refused before
+    anything is persisted.  Unknown ``budget`` keys stay unvalidated for the Doctor to
+    report, exactly like unknown ``webConnect`` keys.
+    """
+    if value is None:
+        return value
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"budget.{name} must be a finite number")
+    try:
+        int(value)
+    except (OverflowError, ValueError) as exc:
+        # ``int(inf)``/``int(nan)`` are the conversions the getter could never finish.
+        raise ValueError(f"budget.{name} must be a finite number") from exc
+    return value
+
+
+def _validate_budget_settings(value: Any) -> Any:
+    """budget rule: the object its getters read, kept ValueError-only."""
+    if not isinstance(value, dict):
+        raise ValueError("budget must be an object")
+    for name in ("maxTokens", "maxTimeSec"):
+        if name in value:
+            _validate_budget_number(name, value[name])
+    return value
+
+
 # Leaf settings: one validator per dotted key.  The same function normalizes the
 # value before it is persisted and re-checks the effective value after a write,
 # so what ONE persists is exactly what ONE accepts.
@@ -438,6 +473,7 @@ _CONFIG_GROUP_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "webConnect": validate_web_connect_settings,
     "runBudget": _validate_run_budget,
     "presets": _validate_presets,
+    "budget": _validate_budget_settings,
 }
 
 
@@ -466,6 +502,16 @@ def _normalize_web_connect_group(value: Any) -> Any:
 _CONFIG_GROUP_NORMALIZERS: dict[str, Callable[[Any], Any]] = {
     "webConnect": _normalize_web_connect_group,
 }
+
+#: Settings whose runtime getters validate every raw layer before merging:
+#: ``get_run_limits`` and ``get_preset_overrides``.  A write is accepted only when
+#: those same layers hold valid values, because otherwise the write leaves its own
+#: getter unusable (#137 review P2).  ``webConnect`` is deliberately absent:
+#: ``get_web_connect_settings`` validates the merged view, so a value there that is
+#: shadowed by another layer is a Doctor concern, not a reason to block every
+#: unrelated write in the group.  ``budget`` is absent for the same reason:
+#: ``get_budget_settings`` reads the merged settings only.
+_PER_LAYER_VALIDATED_SETTINGS: frozenset[str] = frozenset({"runBudget", "presets"})
 
 
 def _validate_effective_setting(settings: dict[str, Any], dotted: str) -> Any:
@@ -1483,10 +1529,29 @@ class SettingsManager:
         return RunLimits.from_config(self.merged().get("runBudget", {}))
 
     def get_budget_max_tokens(self) -> int:
-        return int(self.get_budget_settings().get("maxTokens") or 0)
+        return self._budget_limit("maxTokens")
 
     def get_budget_max_time_sec(self) -> int:
-        return int(self.get_budget_settings().get("maxTimeSec") or 0)
+        return self._budget_limit("maxTimeSec")
+
+    def _budget_limit(self, name: str) -> int:
+        """One legacy ``budget`` limit as an int, on the ValueError-only contract.
+
+        ``budget`` is validated on write now (see ``_validate_budget_number``), so the
+        config surface cannot persist a value this conversion cannot finish.  The guard
+        stays for a value that is already in a settings file: a stored ``1e999`` (JSON
+        parses it to ``inf``) made ``int()`` raise ``OverflowError`` inside
+        ``AgentSession._budget_exceeded()``, i.e. inside the model loop (#137 review P3).
+        A value ``int()`` could already handle keeps its exact previous behavior,
+        including an arbitrarily large integer, which Python converts and which simply
+        means "effectively no limit".  Only a value that could not be converted raises,
+        and it names the setting instead of surfacing an unchecked exception class.
+        """
+        value = self.get_budget_settings().get(name) or 0
+        try:
+            return int(value)
+        except (OverflowError, TypeError, ValueError) as exc:
+            raise ValueError(f"budget.{name} must be a finite number") from exc
 
     def get_packages(self) -> list[str]:
         return list(self.merged().get("packages", []))
@@ -1674,6 +1739,11 @@ class SettingsManager:
             self._apply_config_write(self._global, parts, normalized, alias_parts)
             failure = self._first_config_failure(self.merged(), validated)
             if failure is None:
+                # The merged view can hide an invalid value in one raw layer for a
+                # setting whose getter validates the layers; accepting the write would
+                # leave that getter unusable (#137 review P2).
+                failure = self._first_layer_config_failure(self._config_write_layers(), validated)
+            if failure is None:
                 self._save_global()
                 return "global"
             blamed, message = failure
@@ -1687,6 +1757,8 @@ class SettingsManager:
             previous_project = deepcopy(self._project)
             self._apply_config_write(self._project, parts, normalized, alias_parts)
             failure = self._first_config_failure(self.merged(), validated)
+            if failure is None:
+                failure = self._first_layer_config_failure(self._config_write_layers(), validated)
             if failure is not None:
                 self._project = previous_project
                 raise self._config_error(failure[0], failure[1], parts, stored.get(failure[0], []))
@@ -1722,14 +1794,24 @@ class SettingsManager:
             return normalized
         stored = self._stored_config_offenders(validated)
         candidate = deepcopy(self.merged())
+        # The same two views the setter checks: the merged settings and the raw
+        # layers the per-layer getters validate (#137 review P2).
+        preview = self._preview_config_layers()
         self._write_into(candidate, parts, normalized, alias_parts)
+        self._write_into(preview[0][1], parts, normalized, alias_parts)
         failure = self._first_config_failure(candidate, validated)
+        if failure is None:
+            failure = self._first_layer_config_failure(preview, validated)
         if failure is not None and self._config_repair_possible(stored, failure[0]):
             # Mirror the repair rule so a preview never rejects a value the setter
             # would accept.
             candidate = deepcopy(self.merged())
+            preview = self._preview_config_layers()
             self._write_into(candidate, parts, normalized, alias_parts)
+            self._write_into(preview[1][1], parts, normalized, alias_parts)
             failure = self._first_config_failure(candidate, validated)
+            if failure is None:
+                failure = self._first_layer_config_failure(preview, validated)
         if failure is not None:
             raise self._config_error(failure[0], failure[1], parts, stored.get(failure[0], []))
         return normalized
@@ -1799,16 +1881,21 @@ class SettingsManager:
 
     def _stored_config_offenders(
         self, validated: list[str]
-    ) -> dict[str, list[tuple[str, Path | None]]]:
+    ) -> dict[str, list[tuple[str, Path | None, str]]]:
         """Stored layers that already hold an invalid value, per validated setting.
 
         Computed before the write so the rejection message can name the scope and
         file of a value the user did not just write (``project settings: ...``),
-        mirroring ``get_run_limits`` and ``get_preset_overrides``.
+        mirroring ``get_run_limits`` and ``get_preset_overrides``.  Each entry also
+        carries that layer's own failure message: two layers can fail the same setting
+        for different reasons, and each must be reported as its own defect (#137 review
+        P2 follow-up).
         """
         layers = self._config_layers()
         return {
-            dotted: [(scope, path) for scope, layer, path in layers if self._layer_failure(layer, dotted)]
+            dotted: [offender
+                      for scope, layer, path in layers
+                      if (offender := self._layer_offender(scope, layer, path, dotted)) is not None]
             for dotted in validated
         }
 
@@ -1823,15 +1910,91 @@ class SettingsManager:
         return None
 
     @staticmethod
-    def _layer_failure(layer: dict[str, Any], dotted: str) -> bool:
-        """True when one raw layer holds its own invalid value for ``dotted``."""
+    def _layer_failure(layer: dict[str, Any], dotted: str) -> str | None:
+        """The message one raw layer fails with for ``dotted``, or None when it is valid.
+
+        ``None`` is the valid answer, so a caller tests ``is not None``: a validator may
+        report an empty message.
+        """
         try:
             _validate_effective_setting(layer, dotted)
-        except (ValueError, OverflowError, TypeError):
-            return True
-        return False
+        except (ValueError, OverflowError, TypeError) as exc:
+            return str(exc)
+        return None
 
-    def _config_repair_possible(self, stored: dict[str, list[tuple[str, Path | None]]], blamed: str) -> bool:
+    @staticmethod
+    def _layer_names_setting(layer: dict[str, Any], dotted: str) -> bool:
+        """Whether one raw layer actually holds a value for ``dotted``.
+
+        The getters only validate a scope that names the setting (``get_run_limits``
+        checks ``if "runBudget" in settings``), so an absent key contributes no value
+        and cannot be the layer holding an invalid one.  A layer whose ancestor is not
+        an object does name the setting badly, so it stays an offender and reports its
+        own message (``generation must be an object``).
+        """
+        current: Any = layer
+        for part in dotted.split("."):
+            if not isinstance(current, dict):
+                return True
+            if part not in current:
+                return False
+            current = current[part]
+        return True
+
+    @classmethod
+    def _layer_offender(
+        cls, scope: str, layer: dict[str, Any], path: Path | None, dotted: str
+    ) -> tuple[str, Path | None, str] | None:
+        """``(scope, file, that layer's own message)`` when the layer holds an invalid value."""
+        if not cls._layer_names_setting(layer, dotted):
+            return None
+        message = cls._layer_failure(layer, dotted)
+        if message is None:
+            return None
+        return scope, path, message
+
+    def _config_write_layers(self) -> tuple[tuple[str, dict[str, Any]], ...]:
+        """The two raw mappings the per-layer getters validate.
+
+        ``get_run_limits`` and ``get_preset_overrides`` validate ``_global`` and
+        ``_project``, so the write-time rule reads those two rather than
+        ``_config_layers()``, which reports ``_initial`` as the global source of an
+        in-memory manager.
+        """
+        return (("global", self._global), ("project", self._project))
+
+    def _preview_config_layers(self) -> tuple[tuple[str, dict[str, Any]], ...]:
+        """Detached copies of the write layers, for a mutation-free preview."""
+        scope, layer = self._config_write_layers()[0]
+        return ((scope, deepcopy(layer)), ("project", deepcopy(self._project)))
+
+    @staticmethod
+    def _first_layer_config_failure(
+        layers: tuple[tuple[str, dict[str, Any]], ...], validated: list[str]
+    ) -> tuple[str, str] | None:
+        """First per-layer setting for which a raw layer still holds an invalid value.
+
+        Mirrors ``get_run_limits``/``get_preset_overrides``, which validate each scope
+        before merging and therefore raise on a value the merged view hides: a global
+        ``runBudget.maxTokens = -1`` shadowed by a valid project ``runBudget`` merges
+        clean, yet the getter still fails (#137 review P2).  Only
+        ``_PER_LAYER_VALIDATED_SETTINGS`` are examined, with the getters' own presence
+        guard -- a layer that does not name the setting contributes no value, so an
+        absent key never invents a failure.
+        """
+        for dotted in validated:
+            if dotted not in _PER_LAYER_VALIDATED_SETTINGS:
+                continue
+            for _scope, layer in layers:
+                if dotted not in layer:
+                    continue
+                try:
+                    _validate_effective_setting(layer, dotted)
+                except (ValueError, OverflowError, TypeError) as exc:
+                    return dotted, str(exc)
+        return None
+
+    def _config_repair_possible(self, stored: dict[str, list[tuple[str, Path | None, str]]], blamed: str) -> bool:
         """True when the invalid value lives in a writable project layer.
 
         Chosen semantics for #137 (review M1): the settings the runtime getters
@@ -1849,10 +2012,10 @@ class SettingsManager:
         """
         if self._project_is_locked:
             return False
-        return any(scope == "project" for scope, _path in stored.get(blamed, []))
+        return any(scope == "project" for scope, _path, _message in stored.get(blamed, []))
 
     def _config_error(self, blamed: str, message: str, parts: list[str],
-                      offenders: list[tuple[str, Path | None]]) -> ValueError:
+                      offenders: list[tuple[str, Path | None, str]]) -> ValueError:
         """Build a rejection message that names the scope, the key and the file.
 
         Mirrors ``get_run_limits``/``get_preset_overrides``, which prefix the
@@ -1873,9 +2036,9 @@ class SettingsManager:
             # A parent write: the rule names the leaf the typed key replaced.
             return ValueError(f"{message} (the write to {typed} replaced {blamed})")
         segments = []
-        for scope, path in offenders:
+        for scope, path, offender_message in offenders:
             location = f"the {scope} settings file ({path})" if path is not None else f"the {scope} settings layer"
-            segments.append(f"{scope} settings: {message}; fix it in {location}")
+            segments.append(f"{scope} settings: {offender_message}; fix it in {location}")
         return ValueError("; ".join(segments))
 
     def _apply_config_write(

@@ -71,6 +71,46 @@ pre-1.0 (breaking changes may occur in 0.x releases).
   a value like `-5`, whose type is valid, and no longer collapses to a generic `A
   diagnostic check failed safely.` with no settings findings. `subagents.timeoutSec`
   alias behavior, RPC `set_config_value` framing, tool schemas and events are unchanged.
+  Review follow-up (P2): `get_run_limits()` and `get_preset_overrides()` validate every
+  settings layer before merging, so a write guarded only against the merged view could be
+  accepted while the getter it was meant to fix kept raising — a global
+  `runBudget.maxTokens = -1` shadowed by a valid project `runBudget` merges cleanly and
+  `one config runBudget.maxTimeSec 60` exited 0. Such a write is now also checked against
+  the raw layers, for exactly the settings whose getters validate layers (`runBudget`,
+  `presets`), and is rejected with the offending scope, key and file named while both
+  files stay untouched; `validate_config_value()` applies the same two views so no mode
+  diverges, and the repair write of the offending key still lands in the layer that holds
+  it. `webConnect` deliberately keeps its merged-view rule, because
+  `get_web_connect_settings()` validates the merged settings, so a value shadowed there
+  stays a Doctor finding rather than a reason to block unrelated writes in the group.
+  Review follow-up (P3): a stored number too large for a float (`runBudget.maxTimeSec:
+  10**400`, a 400-digit `generation.defaultTopP`) raised `OverflowError` inside
+  `RunLimits.__post_init__` and inside `optional_top_p()`, which neither
+  `SettingsManager.get_run_limits()` nor the Doctor caught, so one bad value produced an
+  unhandled traceback (CLI exit 1) or a generic `check.failed` with no settings findings
+  at all. `RunLimits` is now ValueError-only through a non-raising finiteness check that
+  reports `runBudget.maxTimeSec must be a non-negative finite number`, and the Doctor's
+  `generation`, `runBudget` and `presets` validators catch the same
+  `TypeError`/`ValueError`/`OverflowError` set already used for `webConnect` and
+  `subagents`, reporting `settings.invalid_value`, `settings.run_budget_invalid` or
+  `settings.presets_invalid` instead.
+  Review follow-up (P2, second pass): the rejection message now names each offending
+  layer's own defect instead of repeating one blamed rule for every layer, so a global
+  `runBudget.maxTokens = -1` and a project `runBudget.maxCostUsd = "oops"` are reported as
+  the two different problems they are; offender detection uses the getters' own presence
+  rule, so a layer that does not name the setting holds no value, cannot be blamed for a
+  rejected write and is never offered as a repair target. Review follow-up (P3, second
+  pass): the legacy `budget` group had no write rule at all, so `one config
+  budget.maxTimeSec 1e999` exited 0 and persisted `inf`, which
+  `get_budget_max_time_sec()` then turned into an uncaught `OverflowError` inside
+  `AgentSession._budget_exceeded()` — a crash in the middle of a turn. `budget` is
+  validated on write now, against the merged settings only (its getter reads the merged
+  settings), and the rule is exactly the getter's usability rule: a float, `null` and an
+  arbitrarily large integer stay accepted as they always were, while a non-number, a
+  boolean and `inf`/`-inf`/`nan` are rejected with `budget.maxTimeSec must be a finite
+  number` and nothing persisted. A `settings.json` edited by hand can still hold such a
+  value, so the getter keeps its own guard and raises the same naming `ValueError` on the
+  settings contract instead of `OverflowError`.
 
 - **Shared prompt aligned with native multi-call batching (#135).** The model-facing
   instructions used to tell every model to emit exactly ONE tool call per response
