@@ -152,6 +152,13 @@ content changes are expected, and review the diff before committing:
 ONE_UPDATE_SNAPSHOTS=1 .venv/bin/python -m pytest -q tests/test_tui_snapshots.py
 ```
 
+A snapshot-only diff is validated by the selector as the tests that render it, not
+as a full-suite trigger: `tests/snapshots/tui/**` selects the TUI golden, stream,
+transcript and rendering modules, and `tests/snapshots/rpc/**` selects the RPC
+snapshot and RPC-mode modules. The full suite still runs in `test-base`, so the
+mapping narrows the change-selected matrix jobs only. A committed snapshot file no
+rule covers falls back to the full suite and says so in its `fallback:` line.
+
 ### Packaging, Docker, and the portal
 
 Run these when a change touches packaging, dependencies, entry points, the

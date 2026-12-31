@@ -16,6 +16,7 @@ from scripts.test_changed import (
     FONE_CONTRACT_MODULES,
     FONE_RULES,
     RULES,
+    SNAPSHOT_RULES,
     fone_commands,
     fone_image_trigger_paths,
     select_tests,
@@ -105,7 +106,10 @@ AVAILABLE = {
     "tests/test_steering_mode_queue.py",
     "tests/test_system_prompt.py",
     "tests/test_tui_commands.py",
+    "tests/test_tui_rendering.py",
     "tests/test_tui_snapshots.py",
+    "tests/test_tui_streaming.py",
+    "tests/test_tui_transcript.py",
     "tests/test_tui_runtime_boundary.py",
     "tests/test_interactive_mode.py",
     "tests/test_rpc_mode.py",
@@ -246,6 +250,82 @@ def test_shared_infrastructure_changes_fall_back_to_full(path: str) -> None:
     assert selection.full
     assert selection.tests == ()
     assert selection.fallback_reason
+
+
+# ── golden snapshots (#156) ──────────────────────────────────────────────
+
+
+def test_snapshot_paths_are_no_longer_full_suite_triggers() -> None:
+    """`tests/snapshots/**` must not be a full trigger: a golden artifact belongs to a test
+    module, and the three TUI goldens render the version string, so keeping it there made
+    every user-visible release pay a complete root suite in CI."""
+    assert not [pattern for pattern in test_changed.FULL_TRIGGERS if "snapshots" in pattern]
+    assert any(
+        pattern.startswith("tests/snapshots/") for rule in SNAPSHOT_RULES for pattern in rule.path_patterns
+    )
+
+
+def test_tui_golden_change_selects_the_render_contract_not_the_full_suite() -> None:
+    selection = _select(["tests/snapshots/tui/base.txt"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert "tests/test_tui_snapshots.py" in selection.tests
+    assert {"tests/test_tui_streaming.py", "tests/test_tui_transcript.py", "tests/test_tui_rendering.py"} <= set(
+        selection.tests
+    )
+    assert any(rule.startswith("tui-golden-snapshots") for rule in selection.rules)
+
+
+def test_rpc_golden_change_selects_the_rpc_tests() -> None:
+    selection = _select(["tests/snapshots/rpc/protocol_info.jsonl"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert selection.tests == ("tests/test_rpc_mode.py", "tests/test_rpc_snapshots.py")
+    assert any(rule.startswith("rpc-golden-snapshots") for rule in selection.rules)
+
+
+def test_snapshot_and_version_changes_merge_without_escalating() -> None:
+    """The documented case: a release bump touches `one/config.py` and the goldens that
+    render its version. Both map, so the union of their rules is the selection."""
+    selection = _select(["one/config.py", "tests/snapshots/tui/overlay.txt", "tests/snapshots/tui/base.txt"])
+    assert not selection.full
+    assert selection.fallback_reason is None
+    assert "tests/test_packaging.py" in selection.tests
+    assert "tests/test_tui_snapshots.py" in selection.tests
+
+
+def test_unmapped_snapshot_artifact_still_falls_back_to_full() -> None:
+    """Mapping must not become a licence to select *nothing*: a snapshot file no rule covers
+    keeps the conservative fallback, with a reason that names the real cause."""
+    selection = _select(["tests/snapshots/unknown.jsonl"])
+    assert selection.full
+    assert selection.tests == ()
+    reason = selection.fallback_reason or ""
+    assert "unmapped snapshot artifact" in reason
+    assert "test, CI, packaging" not in reason
+
+
+#: Committed snapshot files that no test module reads today. `tests/test_tui_snapshots.py`
+#: stopped reading `tui_full_turn.json` when its full-turn test was removed (7a56182), so
+#: mapping that file would claim coverage that does not exist. It stays a deliberate
+#: full-suite fallback: adding a family here is a decision, not an oversight.
+KNOWN_UNMAPPED_SNAPSHOTS = {"tests/snapshots/tui_full_turn.json"}
+
+
+def test_committed_snapshots_are_mapped_or_deliberately_unmapped() -> None:
+    """Every committed golden is either covered by a snapshot rule or listed above.
+
+    Without this, a new snapshot family could land next to the mapped ones and select no
+    test at all while the selector prints a clean, non-fallback selection.
+    """
+    unmapped: list[str] = []
+    for path in sorted((REPO_ROOT / "tests" / "snapshots").rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(REPO_ROOT).as_posix()
+        if select_tests([relative]).full:
+            unmapped.append(relative)
+    assert unmapped == sorted(KNOWN_UNMAPPED_SNAPSHOTS), unmapped
 
 
 def test_unknown_python_module_falls_back_to_full() -> None:
@@ -624,6 +704,68 @@ def test_dry_run_reports_explicit_full_suite(monkeypatch, capsys) -> None:
     assert "command: python -m pytest -q" in out
     assert "stage 1 (while editing" in out
     assert "Stage 2" in out
+
+
+def _run_with_selection(monkeypatch, capsys, selection, argv):
+    """Run `main()` with a fixed selection and a stubbed command execution."""
+    monkeypatch.setattr(test_changed, "detect_changed_files", lambda base: (["one/config.py"], "deadbeef"))
+    monkeypatch.setattr(test_changed, "REPO_ROOT", REPO_ROOT)
+    monkeypatch.setattr(test_changed, "select_tests", lambda files: selection)
+    monkeypatch.setattr(test_changed, "fone_commands", lambda sel: [])
+    calls: list[list[str]] = []
+    monkeypatch.setattr(
+        test_changed.subprocess,
+        "run",
+        lambda command, **kwargs: calls.append(command) or subprocess.CompletedProcess(command, 0),
+    )
+    return test_changed.main(argv), capsys.readouterr().out, calls
+
+
+def test_full_suite_selection_gets_the_full_suite_time_budget(monkeypatch, capsys) -> None:
+    """A full-suite fallback needs headroom, not the old single 900 s ceiling (#156).
+
+    The CI full suite measured 686 s on a Python 3.13 runner, so 900 s left under four
+    minutes of margin and a slower runner reported exit 124 instead of a test result.
+    """
+    selection = test_changed.Selection(
+        full=True,
+        tests=(),
+        rules=(),
+        fallback_reason="pyproject.toml: test, CI, packaging, or project configuration",
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main"])
+    assert code == 0
+    assert f"time budget: {test_changed.FULL_SUITE_TIMEOUT_SECONDS:g}s (full suite)" in out
+    assert len(calls) == 1
+
+
+def test_narrow_selection_keeps_the_tighter_time_budget(monkeypatch, capsys) -> None:
+    """A mapped selection is small on purpose: a timeout there is a signal, not load."""
+    selection = test_changed.Selection(
+        full=False,
+        tests=("tests/test_tui_snapshots.py",),
+        rules=("tui-golden-snapshots (tests/snapshots/tui/base.txt)",),
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main"])
+    assert code == 0
+    assert f"time budget: {test_changed.DEFAULT_TIMEOUT_SECONDS:g}s (narrow selection)" in out
+    assert len(calls) == 1
+
+
+def test_explicit_timeout_overrides_the_selection_dependent_budget(monkeypatch, capsys) -> None:
+    """An explicit `--timeout` is a caller's decision and is never widened for them."""
+    selection = test_changed.Selection(
+        full=True, tests=(), rules=(), fallback_reason="requested explicitly with --full"
+    )
+    code, out, calls = _run_with_selection(monkeypatch, capsys, selection, ["--base", "main", "--timeout", "42"])
+    assert code == 0
+    assert "time budget:" not in out
+    assert len(calls) == 1
+
+
+def test_rejects_non_positive_timeout() -> None:
+    with pytest.raises(SystemExit):
+        test_changed.main(["--timeout", "0"])
 
 
 def test_cli_timeout_reports_unreached_fone_command_with_shared_deadline(monkeypatch, capsys) -> None:

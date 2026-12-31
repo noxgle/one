@@ -8,6 +8,35 @@ pre-1.0 (breaking changes may occur in 0.x releases).
 
 ## Unreleased
 
+- **Golden snapshots no longer drag the full suite with them (#156).**
+  `tests/snapshots/**` stayed in `scripts/test_changed.py:FULL_TRIGGERS` after #151 removed
+  the `one/config.py` half of #140, so every regenerated snapshot ran the complete root
+  suite in the change-selected CI jobs — and because the three TUI goldens render the
+  version string, that meant **every user-visible release** paid it. Documented case: job
+  `164025751259` on PR #147, whose whole diff was three snapshot files plus version pins,
+  printed `fallback: FULL SUITE (tests/snapshots/tui/base.txt: test, CI, packaging, or
+  project configuration)` and then `5021 passed … in 686.24s`. Snapshots are outputs of
+  specific test modules, not shared infrastructure, so they now map onto them:
+  `tests/snapshots/tui/**` → `tests/test_tui_snapshots.py`, `tests/test_tui_streaming.py`,
+  `tests/test_tui_transcript.py`, `tests/test_tui_rendering.py`; `tests/snapshots/rpc/**` →
+  `tests/test_rpc_snapshots.py`, `tests/test_rpc_mode.py`. A snapshot file no rule covers
+  still falls back, now with an honest reason (`unmapped snapshot artifact; using the full
+  suite`) instead of the generic configuration one: `tests/snapshots/tui_full_turn.json` is
+  deliberately left unmapped because no test module reads it any more (its full-turn test
+  was removed in `7a56182`), and `tests/test_test_changed.py::test_committed_snapshots_are_mapped_or_deliberately_unmapped`
+  fails if a committed golden is neither mapped nor listed there. The full suite is still the
+  pre-merge gate in `test-base`; only the change-selected matrix jobs stop paying for
+  unchanged areas. `tests/test_test_changed.py` is the fixed focused list here, so it is run
+  explicitly rather than relying on a suite mapping.
+- **The selector's wall-clock budget now follows the selection (#156).** `--timeout` had a
+  single `900` default applied to whatever it ran, while a full-suite fallback measured 686 s
+  on a CI Python 3.13 runner: under four minutes of margin, so a slower runner turned a green
+  change into `exit 124` instead of a test failure. The default is now
+  `FULL_SUITE_TIMEOUT_SECONDS` (1800 s) when the selection *is* the full suite and
+  `DEFAULT_TIMEOUT_SECONDS` (900 s) for a mapped selection, printed as a `time budget:` line
+  before any command runs; an explicit `--timeout` still wins and is never widened for the
+  caller, and `--timeout 0` is still rejected.
+
 ## [0.1.195] - 2026-12-31
 
 - **Settings writes validate the setting, not the typed key (#137).**

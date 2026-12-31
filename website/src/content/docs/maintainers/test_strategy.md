@@ -48,9 +48,29 @@ The wrapper runs `scripts/test_changed.py`, which:
 - falls back to the **full suite** when a path is not mapped, when test
   infrastructure/CI/packaging/project configuration changed, or when a rule
   resolves to no existing test;
+- maps golden artifacts under `tests/snapshots/` onto the test modules that render
+  or read them (`tests/snapshots/tui/**` → the TUI golden, stream, transcript and
+  rendering modules; `tests/snapshots/rpc/**` → the RPC snapshot and RPC-mode
+  modules). They are outputs of specific tests, not shared infrastructure, so they
+  no longer trigger the full suite — which every version bump used to pay, because
+  the three TUI goldens render the version string. A committed snapshot file that no
+  rule covers still falls back, with a reason that says so, and
+  `tests/test_test_changed.py` fails if a committed golden is neither mapped nor
+  deliberately listed as unmapped;
 - treats documentation-only changes as needing no Python tests;
 - prints the detected files, applied rules, selected tests, and any fallback
   reason, so a reviewer can audit the choice.
+
+The wall-clock budget follows the selection: `--timeout` defaults to
+`DEFAULT_TIMEOUT_SECONDS` (900 s) for a mapped selection and
+`FULL_SUITE_TIMEOUT_SECONDS` (1800 s) when the selection *is* the full suite,
+because a full-suite fallback measured 686 s on a CI Python 3.13 runner and the
+previous single 900 s default left under four minutes of margin — a slower runner
+turned a green change into exit 124 instead of a test result. An explicit
+`--timeout` always wins and is never widened for the caller; the effective budget
+is printed as a `time budget:` line before anything runs. The `test-changed` job
+ceiling in `.github/workflows/ci.yml` must stay above the larger budget so the
+selector is the layer that reports the timeout.
 
 `--dry-run` (alias `--list`) prints the selection and the pytest command without
 executing it.

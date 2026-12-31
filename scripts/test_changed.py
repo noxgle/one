@@ -44,7 +44,6 @@ FULL_TRIGGERS: tuple[str, ...] = (
     "tests/__init__.py",
     "tests/support/**",
     "tests/fixtures/**",
-    "tests/snapshots/**",
     "one/__init__.py",
 )
 
@@ -144,6 +143,18 @@ STAGE_1_NOTE = (
     "opened or marked ready) is the full suite plus lint and git diff --check; CI stays "
     "the pre-merge gate."
 )
+
+#: Wall-clock budgets for the commands this script runs, in seconds (#156).
+#: A full-suite fallback measured 686 s on a CI Python 3.13 runner, so the old single
+#: 900 s default left under four minutes of margin: a slower runner turned a green change
+#: into exit 124 instead of a test failure. The full-suite budget is what the default
+#: becomes when the selection *is* the full suite; the narrow-selection budget stays
+#: tighter on purpose, because a timeout there is a real signal, not a scheduling issue.
+#: The CI `test-changed` job ceiling (`.github/workflows/ci.yml`) must stay above the
+#: larger of the two so the selector is the layer that reports the timeout —
+#: `tests/test_test_changed.py` asserts that ordering.
+DEFAULT_TIMEOUT_SECONDS = 900.0
+FULL_SUITE_TIMEOUT_SECONDS = 1800.0
 
 
 @dataclass(frozen=True)
@@ -566,6 +577,34 @@ RULES: tuple[Rule, ...] = (
     ),
 )
 
+# Golden-file artifacts under `tests/snapshots/` are outputs of specific test modules, not
+# shared test infrastructure (#156). They used to sit in `FULL_TRIGGERS`, which made every
+# regenerated snapshot a full root suite in CI — and because the TUI goldens render the
+# version string, that meant every user-visible release paid ~11–13 minutes of tests that
+# the change could not break. Each snapshot family is now mapped onto the modules that
+# render or read it, so the full-suite fallback stays reserved for paths that genuinely
+# invalidate per-component reasoning: `tests/support/**`, `tests/fixtures/**`,
+# `tests/conftest.py`, CI, packaging and project configuration.
+SNAPSHOT_RULES: tuple[Rule, ...] = (
+    Rule(
+        "tui-golden-snapshots",
+        ("tests/snapshots/tui/**",),
+        # The goldens pin the TUI render contract: the golden test plus the stream,
+        # transcript and rendering modules those fixtures were captured from.
+        (
+            "tests/test_tui_snapshots.py",
+            "tests/test_tui_streaming.py",
+            "tests/test_tui_transcript.py",
+            "tests/test_tui_rendering.py",
+        ),
+    ),
+    Rule(
+        "rpc-golden-snapshots",
+        ("tests/snapshots/rpc/**",),
+        ("tests/test_rpc_snapshots.py", "tests/test_rpc_mode.py"),
+    ),
+)
+
 
 def _normalize(path: str) -> str:
     """Normalize a git path without stripping legitimate leading dots.
@@ -747,6 +786,30 @@ def select_tests(
             "/fixtures/" in path or "/support/" in path or path.endswith("conftest.py")
         ):
             full_reason = f"{path}: shared test infrastructure"
+            break
+
+        if path.startswith("tests/snapshots/"):
+            # Golden artifacts are outputs of specific test modules (#156), so they are
+            # mapped onto those modules instead of escalating. A snapshot file no rule
+            # covers still falls back: an unknown fixture must not end up selecting
+            # nothing, because the selector's rule is to prefer the wider set.
+            matched_snapshot = False
+            for rule in SNAPSHOT_RULES:
+                if not any(_matches(path, pattern) for pattern in rule.path_patterns):
+                    continue
+                expanded = _expand(rule.test_patterns, available_tests)
+                if not expanded:
+                    full_reason = f"{path}: snapshot rule {rule.name!r} resolved to no existing tests"
+                    break
+                selected.update(expanded)
+                matched_snapshot = True
+                if rule.name not in applied:
+                    applied.append(f"{rule.name} ({path})")
+            if full_reason:
+                break
+            if matched_snapshot:
+                continue
+            full_reason = f"{path}: unmapped snapshot artifact; using the full suite"
             break
 
         if any(_matches(path, pattern) for pattern in FULL_TRIGGERS):
@@ -941,12 +1004,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--timeout",
         type=float,
-        default=900,
+        default=None,
         metavar="SECONDS",
-        help="wall-clock limit across all selected commands (default: 900)",
+        help=(
+            "wall-clock limit across all selected commands "
+            f"(default: {DEFAULT_TIMEOUT_SECONDS:g} for a narrow selection, "
+            f"{FULL_SUITE_TIMEOUT_SECONDS:g} when the selection is the full suite)"
+        ),
     )
     args = parser.parse_args(argv)
-    if args.timeout <= 0:
+    if args.timeout is not None and args.timeout <= 0:
         parser.error("--timeout must be greater than zero")
 
     try:
@@ -969,6 +1036,16 @@ def main(argv: list[str] | None = None) -> int:
             fone_ignored=selection.fone_ignored,
         )
     _report(selection, changed, f"merge-base {merge_base}")
+
+    # The budget follows the selection, not a single constant (#156): a full-suite run
+    # measured 686 s on a CI 3.13 runner, so 900 s left under four minutes of margin and a
+    # slower runner reported exit 124 instead of a test result. An explicit --timeout always
+    # wins, so a caller can still narrow or widen the budget deliberately.
+    if args.timeout is None:
+        timeout = FULL_SUITE_TIMEOUT_SECONDS if selection.full else DEFAULT_TIMEOUT_SECONDS
+        print(f"time budget: {timeout:g}s ({'full suite' if selection.full else 'narrow selection'})")
+    else:
+        timeout = args.timeout
 
     fone_cmds: list[list[str]] = [] if args.no_fone else fone_commands(selection)
     if selection.fone_suites and not args.no_fone and not fone_cmds:
@@ -1011,7 +1088,7 @@ def main(argv: list[str] | None = None) -> int:
 
     commands = [(command, REPO_ROOT, "root") for command in root_cmds]
     commands.extend((command, REPO_ROOT / FONE_DIR, "FONE") for command in fone_cmds)
-    deadline = time.monotonic() + args.timeout
+    deadline = time.monotonic() + timeout
     completed: list[str] = []
     exit_code = 0
     timed_out = False
@@ -1032,7 +1109,7 @@ def main(argv: list[str] | None = None) -> int:
         except subprocess.TimeoutExpired:
             timed_out = True
             exit_code = 124
-            print(f"test-changed: TIMEOUT after {args.timeout:g}s; {label} command was terminated")
+            print(f"test-changed: TIMEOUT after {timeout:g}s; {label} command was terminated")
             break
         completed.append(label)
         if result.returncode:
