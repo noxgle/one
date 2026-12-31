@@ -144,6 +144,7 @@ AVAILABLE = {
     "tests/test_doctor_checks.py",
     "tests/test_sdk_smoke.py",
     "tests/test_cross_platform_smoke.py",
+    "tests/test_warning_events.py",
 }
 
 
@@ -180,6 +181,8 @@ def test_agent_session_change_includes_event_and_timeout_contracts() -> None:
     assert "tests/test_agent_retry_abort.py" in selection.tests
     assert "tests/test_agent_timeouts_limits.py" in selection.tests
     assert "tests/test_event_snapshots.py" in selection.tests
+    # Issue #130: the warning payload contract must be selected with its producer.
+    assert "tests/test_warning_events.py" in selection.tests
 
 
 def test_multiple_areas_are_merged_without_duplicates() -> None:
@@ -198,6 +201,8 @@ def test_cross_cutting_contract_change_includes_runtime_boundary() -> None:
     selection = _select(["one/core/agent_runtime_facade.py"])
     assert "tests/test_agent_runtime_facade.py" in selection.tests
     assert "tests/test_tui_runtime_boundary.py" in selection.tests
+    # Issue #130: the projected warning must stay renderable by the UI.
+    assert "tests/test_warning_events.py" in selection.tests
 
 
 def test_changed_test_module_runs_itself() -> None:

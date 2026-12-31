@@ -1033,6 +1033,11 @@ class AgentSession:
         self._constraint_ledger_tokens_cache: int = 0
         self._retrying = False
         self._prompt_cache_disabled = False
+        # Issue #130: the pruning/cache conflict warning is emitted from the
+        # per-request provider view, which is rebuilt several times per turn.
+        # The warning is a standing configuration notice, so one session emits
+        # it once instead of once per request.
+        self._warned_pruning_cache_conflict = False
         self._prewarm_done = False
         self._pending_bash_messages: list[dict[str, Any]] = []
         self._steering: list[str] = []
@@ -7948,9 +7953,11 @@ class AgentSession:
         # toolOutputPruning rewrites earlier tool results, which silently breaks
         # the provider-side cache prefix. Warn once when both are active.
         if pruning_enabled and self.settings_manager.get_prompt_cache_enabled(self.model.provider):
-            self._emit({"type": "warning", "warning": "tool_output_pruning_cache_conflict",
-                        "provider": self.model.provider, "model": self.model.id,
-                        "message": "toolOutputPruning rewrites earlier tool results and breaks the prompt cache prefix; consider disabling it when prompt caching is enabled."})
+            if not self._warned_pruning_cache_conflict:
+                self._warned_pruning_cache_conflict = True
+                self._emit({"type": "warning", "warning": "tool_output_pruning_cache_conflict",
+                            "provider": self.model.provider, "model": self.model.id,
+                            "message": "toolOutputPruning rewrites earlier tool results and breaks the prompt cache prefix; consider disabling it when prompt caching is enabled."})
         return prune_stale_tool_outputs(
             messages,
             enabled=pruning_enabled,
@@ -8125,16 +8132,25 @@ class AgentSession:
                     result = await self.compact(reason="auto_preflight", allow_during_prompt=True)
                     exact_tokens = await self._exact_request_tokens()
                     tokens = exact_tokens if exact_tokens is not None else self._estimate_request_tokens()
+                    skip_reason = None
                     if isinstance(result, dict) and result.get("skipped"):
+                        skip_reason = result.get("skipReason")
+                    # Issue #130: this preflight skip is reported again by the
+                    # ``compaction_end`` that always follows (the TUI and the
+                    # journal render its outcome as a human line).  A warning on
+                    # top of that showed the user two lines for one skip, so it
+                    # is only emitted when the skip left the request genuinely
+                    # unsendable -- the case the advice below is about.
+                    if skip_reason is not None and not self._v2_request_sendable():
                         self._emit({
                             "type": "warning", "warning": "compaction_skipped",
                             "reason": "auto_preflight",
-                            "skipReason": result.get("skipReason") or "unknown",
+                            "skipReason": skip_reason or "unknown",
                             "tokens": tokens,
                             "inputBudget": self._context_budget().input_budget,
                             "message": (
                                 "Automatic compaction could not reduce the context "
-                                f"({result.get('skipReason') or 'unknown reason'}). "
+                                f"({skip_reason or 'unknown reason'}). "
                                 "Shorten the latest exchange, enable toolOutputPruning, "
                                 "or raise the server context window."
                             ),
@@ -8145,9 +8161,6 @@ class AgentSession:
                     # and still made no progress counts as a strike.  Busy skips,
                     # failure_latch, structural refusals and proper no-ops must
                     # not inflate the guard and block a later real compaction.
-                    skip_reason = None
-                    if isinstance(result, dict) and result.get("skipped"):
-                        skip_reason = result.get("skipReason")
                     if result and not result.get("skipped") and tokens < tokens_before_compaction:
                         self._v2_preflight_compactions = 0
                     elif skip_reason in {"busy", "failure_latch", "already_sendable"}:
@@ -9845,8 +9858,11 @@ class AgentSession:
                         self._emit({"type": "warning", "warning": "compaction_truncated",
                                     "tier": "L5", "strategy": "truncate",
                                     "dropped": l5["tail_pos"], "tokensAfter": l5["tokens_after"],
-                                    "message": "Compaction could not fit the summary plus tail; "
-                                               "the oldest retained messages were dropped (history preserved)."})
+                                    # The ``compaction_end`` that follows renders the outcome and
+                                    # says the history was preserved; this line adds what the end
+                                    # line cannot: how many retained messages were dropped.
+                                    "message": f"Compaction could not fit the summary plus the newest tail; "
+                                               f"the oldest {l5['tail_pos']} retained messages were dropped."})
                     else:
                         result = {"aborted": False, "summary": "", "tokensBefore": 0, "kept": total,
                                   "skipped": True,
@@ -10403,11 +10419,12 @@ class AgentSession:
             "type": "warning",
             "warning": SELF_EDIT_STALE_MODULE_WARNING,
             "tool": tool_name,
-            "reason": (
+            "reason": "already_imported",
+            "count": len(reports),
+            "message": (
                 f"{len(reports)} edited Python file(s) are modules this process already "
                 "imported; restart the session to run the edited code"
             ),
-            "count": len(reports),
         })
 
     def _note_read_snapshot(self, snapshot: dict[str, Any] | None) -> None:
