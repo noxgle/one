@@ -19,6 +19,7 @@ import fnmatch
 import os
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -45,7 +46,6 @@ FULL_TRIGGERS: tuple[str, ...] = (
     "tests/fixtures/**",
     "tests/snapshots/**",
     "one/__init__.py",
-    "one/config.py",
 )
 
 # Documentation-only changes do not exercise Python behavior. They still run
@@ -176,6 +176,17 @@ class Selection:
 # tests that actually exist, so renamed/new test modules are included and
 # removed modules never break the selector.
 RULES: tuple[Rule, ...] = (
+    Rule(
+        "version-and-packaging",
+        ("one/config.py",),
+        (
+            "tests/test_packaging.py",
+            "tests/test_test_changed.py",
+            "tests/test_test_suites.py",
+            "tests/test_config_paths.py",
+            "tests/test_settings.py",
+        ),
+    ),
     Rule(
         "providers",
         ("one/providers/**",),
@@ -896,7 +907,7 @@ def _report(selection: Selection, changed: list[str], base_desc: str) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Run tests related to changed files, or the full suite as a safe fallback."
+        description="Run tests related to changed files, or explicitly request the full suite."
     )
     parser.add_argument(
         "--base",
@@ -922,7 +933,21 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="skip the selected FONE suites (root tests only)",
     )
+    parser.add_argument(
+        "--full",
+        action="store_true",
+        help="explicitly run the complete root pytest suite",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=900,
+        metavar="SECONDS",
+        help="wall-clock limit across all selected commands (default: 900)",
+    )
     args = parser.parse_args(argv)
+    if args.timeout <= 0:
+        parser.error("--timeout must be greater than zero")
 
     try:
         changed, merge_base = detect_changed_files(args.base)
@@ -932,6 +957,17 @@ def main(argv: list[str] | None = None) -> int:
         changed, merge_base = [], "unresolved base (full fallback)"
 
     selection = select_tests(changed)
+    if args.full:
+        selection = Selection(
+            full=True,
+            tests=(),
+            rules=selection.rules,
+            fallback_reason="requested explicitly with --full",
+            fone_suites=selection.fone_suites,
+            fone_rules=selection.fone_rules,
+            fone_full=selection.fone_full,
+            fone_ignored=selection.fone_ignored,
+        )
     _report(selection, changed, f"merge-base {merge_base}")
 
     fone_cmds: list[list[str]] = [] if args.no_fone else fone_commands(selection)
@@ -973,13 +1009,44 @@ def main(argv: list[str] | None = None) -> int:
         print("test-changed: nothing to run")
         return 0
 
+    commands = [(command, REPO_ROOT, "root") for command in root_cmds]
+    commands.extend((command, REPO_ROOT / FONE_DIR, "FONE") for command in fone_cmds)
+    deadline = time.monotonic() + args.timeout
+    completed: list[str] = []
     exit_code = 0
-    for command in root_cmds:
-        print("test-changed: " + " ".join(command))
-        exit_code = subprocess.run(command, cwd=REPO_ROOT).returncode or exit_code
-    for command in fone_cmds:
-        print(f"test-changed (cwd {FONE_DIR}): " + " ".join(command))
-        exit_code = subprocess.run(command, cwd=REPO_ROOT / FONE_DIR).returncode or exit_code
+    timed_out = False
+    attempted_index: int | None = None
+    for index, (command, cwd, label) in enumerate(commands):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            timed_out = True
+            exit_code = 124
+            attempted_index = index
+            print(f"test-changed: timeout before {label} command")
+            break
+        attempted_index = index
+        prefix = "test-changed: " if label == "root" else f"test-changed (cwd {FONE_DIR}): "
+        print(prefix + " ".join(command), flush=True)
+        try:
+            result = subprocess.run(command, cwd=cwd, timeout=remaining)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            exit_code = 124
+            print(f"test-changed: TIMEOUT after {args.timeout:g}s; {label} command was terminated")
+            break
+        completed.append(label)
+        if result.returncode:
+            exit_code = result.returncode
+            break
+    print("test-changed: execution summary")
+    print("  completed: " + (", ".join(completed) if completed else "none"))
+    next_index = attempted_index if attempted_index is not None else len(commands)
+    not_reached = [label for _, _, label in commands[next_index:]]
+    if timed_out and attempted_index is not None:
+        not_reached[0] = f"{not_reached[0]} (timed out/incomplete)"
+    elif exit_code and attempted_index is not None and completed:
+        not_reached = not_reached[1:]
+    print("  not reached: " + (", ".join(not_reached) if not_reached else "none"))
     return exit_code
 
 

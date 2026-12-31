@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run tests related to the current change, with a conservative full-suite fallback.
+# Run tests related to the current change; use --full for an explicit full suite.
 set -eu
 
 ROOT_DIR=$(CDPATH= cd "$(dirname "$0")/.." && pwd)
