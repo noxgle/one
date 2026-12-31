@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
@@ -34,6 +36,41 @@ def test_settings_snapshot() -> None:
     settings = SettingsManager(".", "/tmp", in_memory=True, initial={"runBudget": {"maxCostUsd": 0.1}})
     assert settings.get_run_limits().max_cost_usd == Decimal("0.1")
     assert RunLimits.from_config({}) == RunLimits()
+
+
+def test_oversized_numbers_are_value_errors_not_overflow_errors() -> None:
+    """A stored number too large for a float is an invalid setting, not a crash (#137 review P3).
+
+    ``math.isfinite(10**400)`` and ``float(10**400)`` raise ``OverflowError``.  That
+    escaped ``SettingsManager.get_run_limits()`` and the Doctor's ``except ValueError``
+    and turned one bad settings value into an unhandled traceback (CLI exit 1) or a
+    generic ``check.failed`` with no settings findings at all.
+    """
+    for config in ({"maxTimeSec": 10 ** 400}, {"maxTimeSec": int("9" * 400)}):
+        with pytest.raises(ValueError, match="runBudget.maxTimeSec must be a non-negative finite number"):
+            RunLimits.from_config(config)
+    with pytest.raises(ValueError, match="max_time_sec must be a non-negative finite number"):
+        RunLimits(max_time_sec=10 ** 400)
+    # The plain-int limits are never float-converted, so they keep accepting a large
+    # int; only the float-backed limit has a finiteness ceiling.
+    assert RunLimits.from_config({"maxTokens": 10 ** 400}).max_tokens == 10 ** 400
+    assert RunLimits.from_config({"maxActiveSubagents": 10 ** 400}).max_active_subagents == 10 ** 400
+    # A ``maxTimeSec`` the budget can actually hold is still valid, including the
+    # largest int a float represents exactly.
+    assert RunLimits.from_config({"maxTimeSec": 2 ** 53}).max_time_sec == 2 ** 53
+    assert RunLimits.from_config({"maxTimeSec": 60}).max_time_sec == 60.0
+
+
+def test_oversized_stored_run_budget_getter_raises_value_error(tmp_path: Path) -> None:
+    """The getter names the scope and the setting instead of raising OverflowError (#137 review P3)."""
+    agent = tmp_path / "agent"
+    project = tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    (agent / "settings.json").write_text(json.dumps({"runBudget": {"maxTimeSec": 10 ** 400}}), encoding="utf-8")
+    settings = SettingsManager(str(project), str(agent))
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTimeSec must be a non-negative finite number"):
+        settings.get_run_limits()
 
 
 @pytest.mark.asyncio

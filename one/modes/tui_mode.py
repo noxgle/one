@@ -38,7 +38,7 @@ from one.core.oauth import OAuthError
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
 from one.core.session_manager import SessionInfo, SessionManager, normalize_session_name
-from one.core.settings_manager import model_identity, split_model_identity
+from one.core.settings_manager import model_identity, parse_config_value_text, split_model_identity
 from one.core.subagent_monitor import SubagentMonitor
 from one.core.types import ModelInfo
 from one.diagnostics.tui_responsiveness import StreamingDiagnostics
@@ -9506,12 +9506,16 @@ if TEXTUAL_AVAILABLE:
                     self._write(json.dumps({"key": key, "value": cur}, ensure_ascii=False), "info")
                     return
                 key, raw = parts
-                val: Any = raw
                 try:
-                    val = json.loads(raw)
-                except Exception:
-                    pass
-                session.settings_manager.set_config_value(key, val)
+                    # Same raw-value rule as the CLI (#137 review C2): one shared
+                    # helper instead of a local ``json.loads`` with a bare
+                    # ``except: pass``, and a rejected value reported instead of
+                    # ending the TUI session.
+                    val = parse_config_value_text(session.settings_manager, key, raw)
+                    session.settings_manager.set_config_value(key, val)
+                except ValueError as exc:
+                    self._write(sanitize_display_text(str(exc)), "error")
+                    return
                 self._write(f"Updated {key}.", "info")
                 return
             if cmd.strip() in {"/extui", "/ext-ui"} or cmd.startswith("/extui ") or cmd.startswith("/ext-ui "):
@@ -9866,9 +9870,12 @@ if TEXTUAL_AVAILABLE:
                     result = await call("config_get", key=key)
                 else:
                     try:
-                        value = json.loads(raw[0])
-                    except json.JSONDecodeError:
-                        value = raw[0]
+                        # Same shared raw-value rule as the CLI and the legacy TUI
+                        # path; the host call itself stays the enforcement point.
+                        value = parse_config_value_text(session.settings_manager, key, raw[0])
+                    except ValueError as exc:
+                        self._write(sanitize_display_text(str(exc)), "error")
+                        return True
                     result = await call("config_set", key=key, value=value)
                 if result is not None:
                     self._write(json.dumps(result, ensure_ascii=False), "info")
@@ -11589,8 +11596,23 @@ if TEXTUAL_AVAILABLE:
                 # apply a snapshot against the current session view.
                 if isinstance(self.session, TuiSessionView) and event.get("epoch") == self.session.epoch:
                     self._request_status_refresh()
-            elif et == "warning" and event.get("warning") == "output_truncated":
-                self._write(sanitize_display_text(str(event.get("message", "Output token limit reached."))), "warn")
+            elif et == "warning":
+                # Issue #130: ``warning`` is the machine code and ``message`` is the
+                # bounded human sentence the facade projects.  Render it for every
+                # warning code instead of only ``output_truncated``; the journal
+                # allowlist above only schedules a transcript tail refresh and never
+                # writes text, so this single branch is the only warning line.
+                # A warning is one status line: collapse embedded newlines so a
+                # multi-line sentence cannot evict rows of the capped stream, and
+                # never stringify a non-scalar code into a raw Python object.
+                raw_code = event.get("warning")
+                code = raw_code if isinstance(raw_code, str) else ""
+                fallback = "Output token limit reached." if code == "output_truncated" else (code or "Warning")
+                prose = next(
+                    (v for v in (event.get("message"), event.get("reason")) if isinstance(v, str) and v.strip()),
+                    "",
+                )
+                self._write(" ".join(sanitize_display_text(prose or fallback).split()), "warn")
             elif et == "tui_command_error":
                 self._write(f"[{event.get('operation', 'command')}] {event.get('error', 'command failed')}", "error")
             elif et == "mcp_availability":

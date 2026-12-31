@@ -603,7 +603,13 @@ class TuiRuntimeHost:
                 self._transcript_open_block = None
                 self._transcript_thinking_block = None
             elif event_type == "compaction_end":
-                text = str(event.get("message") or event.get("warning") or event.get("error") or event.get("reason") or "")
+                # Issue #130: no producer puts a human sentence in a
+                # ``compaction_end`` ``message``; the outcome is carried by the
+                # projected ``result``, which the UI renders as its own human
+                # status line.  Falling back to ``reason`` here journaled a bare
+                # machine label (``auto_preflight``) next to that line.  Journal
+                # human prose only.
+                text = str(event.get("message") or event.get("warning") or event.get("error") or "")
                 if text:
                     journal.append_block("status", text)
             elif event_type == "subagent_start":

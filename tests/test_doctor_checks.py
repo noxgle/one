@@ -225,6 +225,17 @@ def test_extensible_maps_merge_like_consumers(tmp_path, monkeypatch):
     ({"webConnect": {"userAgent": "MyAgent/1.0\r\nX-Injected: 1"}}, True),
     ({"webConnect": {"userAgent": ""}}, True),
     ({"webConnect": {"userAgent": "a" * 600}}, True),
+    # The numeric webConnect limits are the same kind of problem: the stored
+    # type is valid, the range is not, so `settings.invalid_value` must fire and
+    # `settings.nested_type` must not claim a type error for e.g. `-5`.
+    ({"webConnect": {"maxRedirects": -5}}, True),
+    ({"webConnect": {"maxRedirects": 0}}, False),
+    ({"webConnect": {"maxRedirects": 5}}, False),
+    ({"webConnect": {"timeoutSec": 0}}, True),
+    ({"webConnect": {"timeoutSec": 1.5}}, False),
+    ({"webConnect": {"maxResponseBytes": 0}}, True),
+    ({"webConnect": {"maxOutputChars": 1}}, False),
+    ({"webConnect": {"extractMainContent": True}}, False),
 ])
 def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting, invalid):
     agent, project = tmp_path / "agent", tmp_path / "project"
@@ -238,6 +249,10 @@ def test_getter_normalization_diagnostics(tmp_path, monkeypatch, scope, setting,
     assert (("settings.invalid_value", scope) in {(i["id"], i["scope"]) for i in issues}) is invalid
     assert "canary-secret" not in report
     assert "check.failed" not in report
+    if "webConnect" in setting and all(isinstance(v, int) for v in setting["webConnect"].values()):
+        # A range violation is not a type violation: the type inventory must stay
+        # quiet so the report does not misdescribe the problem.
+        assert ("settings.nested_type", scope) not in {(i["id"], i["scope"]) for i in issues}
 
 
 def test_invalid_shadowed_values_and_effective_getters(tmp_path, monkeypatch):
@@ -285,3 +300,58 @@ def test_provider_profiles_are_known_settings(
     assert "settings.unknown" not in ids
     assert "settings.nested_unknown" not in ids
     assert "settings.type.providerProfiles" not in ids
+
+
+@pytest.mark.parametrize("scope", ["global", "project"])
+@pytest.mark.parametrize(
+    ("setting", "issue"),
+    [
+        # A stored number too large for a float used to raise OverflowError inside
+        # the check itself, so the whole settings check collapsed to a generic
+        # `check.failed` with no settings finding at all (#137 review P3).
+        ({"generation": {"defaultTopP": int("9" * 400)}}, "settings.invalid_value"),
+        ({"generation": {"defaultTopP": 1e999}}, "settings.invalid_value"),
+        ({"generation": {"defaultTopK": int("9" * 400)}}, "settings.invalid_value"),
+        ({"defaultTemperature": 10 ** 400}, "settings.invalid_value"),
+        ({"runBudget": {"maxTimeSec": 10 ** 400}}, "settings.run_budget_invalid"),
+        ({"presets": {"overrides": {"x": {"model": 10 ** 400}}}}, "settings.presets_invalid"),
+        # Valid values keep the report clean.
+        ({"generation": {"defaultTopP": 0.95, "defaultTopK": 40}}, None),
+        ({"runBudget": {"maxTimeSec": 60, "maxCostUsd": 1.5}}, None),
+    ],
+)
+def test_oversized_stored_numbers_report_settings_issues_not_check_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scope: str, setting: dict, issue: str | None,
+) -> None:
+    agent, project = tmp_path / "agent", tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    path = agent / "settings.json" if scope == "global" else project / ".one" / "settings.json"
+    path.write_text(json.dumps(setting), encoding="utf-8")
+    monkeypatch.setenv("ONE_CODING_AGENT_DIR", str(agent))
+    report = DoctorEngine().check(project).to_json()
+    ids = {item["id"] for item in json.loads(report)["issues"]}
+    assert "check.failed" not in ids
+    assert (issue in ids) if issue else not ids & {"settings.invalid_value", "settings.run_budget_invalid",
+                                                   "settings.presets_invalid", "settings.nested_type"}
+
+
+def test_oversized_run_budget_is_a_repairable_settings_finding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The getter and the Doctor agree on an unusable `runBudget`, and the write stays repairable (#137 review P3)."""
+    agent, project = tmp_path / "agent", tmp_path / "project"
+    agent.mkdir()
+    (project / ".one").mkdir(parents=True)
+    global_path = agent / "settings.json"
+    global_path.write_text(json.dumps({"runBudget": {"maxTimeSec": 10 ** 400}}), encoding="utf-8")
+    monkeypatch.setenv("ONE_CODING_AGENT_DIR", str(agent))
+    manager = SettingsManager.read_only(str(project), str(agent))
+    # ValueError, not OverflowError: the caller can report it instead of crashing.
+    with pytest.raises(ValueError, match="global settings: runBudget.maxTimeSec must be a non-negative finite number"):
+        manager.get_run_limits()
+    issues = json.loads(DoctorEngine().check(project).to_json())["issues"]
+    assert ("settings.run_budget_invalid", "global") in {(i["id"], i["scope"]) for i in issues}
+    assert "check.failed" not in {i["id"] for i in issues}
+    writable = SettingsManager(str(project), str(agent))
+    assert writable.set_config_value("runBudget.maxTimeSec", 600) == "global"
+    assert json.loads(global_path.read_text(encoding="utf-8")) == {"runBudget": {"maxTimeSec": 600}}
+    assert writable.get_run_limits().max_time_sec == 600.0

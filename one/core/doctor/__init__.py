@@ -10,9 +10,18 @@ from pathlib import Path
 from one.config import VERSION, get_agent_dir_candidates
 from one.core.auth_storage import AuthStorage
 from one.core.model_registry import ModelRegistry
-from one.core.presets import PresetError, validate_preset_overrides
+from one.core.presets import validate_preset_overrides
 from one.core.run_context import RunLimits
-from one.core.settings_manager import DEFAULT_SETTINGS, SUBAGENT_TIMEOUT_CEILING_SEC, THINKING_LEVELS, SettingsManager
+from one.core.settings_manager import (
+    ASK_USER_TIMEOUT_MIN_SEC,
+    CONTEXT_POLICIES,
+    DEFAULT_SETTINGS,
+    PROVIDER_TIMEOUT_MIN_SEC,
+    SUBAGENT_TIMEOUT_CEILING_SEC,
+    THINKING_LEVELS,
+    SettingsManager,
+    validate_web_connect_settings,
+)
 from one.core.temperature import normalize_temperature
 
 from .migrations import migrate, version_error
@@ -144,7 +153,7 @@ class SettingsCheck(DoctorCheck):
             if isinstance(data.get("defaultMode"), str) and data["defaultMode"].lower() not in ("tui", "cli"):
                 invalid = True
             context = data.get("context")
-            if isinstance(context, dict) and isinstance(context.get("policy"), str) and context["policy"] not in ("endpoint-max", "provider-default"):
+            if isinstance(context, dict) and isinstance(context.get("policy"), str) and context["policy"] not in CONTEXT_POLICIES:
                 invalid = True
             generation = data.get("generation")
             if isinstance(generation, dict) and type(generation.get("maxOutputTokens")) is int and generation["maxOutputTokens"] <= 0:
@@ -157,18 +166,22 @@ class SettingsCheck(DoctorCheck):
                 marker = pruning.get("marker")
                 if isinstance(marker, str) and (not marker.strip() or len(marker.strip()) > 512):
                     invalid = True
-            # A webConnect.userAgent that the tool itself would reject is a
-            # known-setting value problem, not a type problem: the layer can
-            # hold a valid string that still cannot be sent as a header.
+            # A webConnect value the tool itself would reject is a known-setting
+            # value problem, not a type problem: the layer can hold a value with
+            # the right JSON type (an int like ``-5``, a string like a header
+            # containing CR/LF) that still cannot be used, so the whole group is
+            # validated with the tool's own rules rather than the type inventory.
+            # ``OverflowError`` is caught too: a stored 400-digit int or ``1e999``
+            # must report ``settings.invalid_value``, not abort the whole check as
+            # ``check.failed``.
             web_connect_layer = data.get("webConnect")
-            if isinstance(web_connect_layer, dict) and isinstance(web_connect_layer.get("userAgent"), str):
-                from one.tools.web_connect import validate_web_connect_user_agent
-
+            if isinstance(web_connect_layer, dict):
                 try:
-                    validate_web_connect_user_agent(web_connect_layer["userAgent"])
-                except ValueError:
+                    validate_web_connect_settings(web_connect_layer)
+                except (ValueError, OverflowError, TypeError):
                     invalid = True
-            for group, name, minimum in (("askUser", "timeoutSec", 0), ("providers", "timeoutSec", 10)):
+            for group, name, minimum in (("askUser", "timeoutSec", ASK_USER_TIMEOUT_MIN_SEC),
+                                         ("providers", "timeoutSec", PROVIDER_TIMEOUT_MIN_SEC)):
                 settings = data.get(group)
                 if isinstance(settings, dict) and type(settings.get(name)) is int and settings[name] < minimum:
                     invalid = True
@@ -195,7 +208,11 @@ class SettingsCheck(DoctorCheck):
                     if name in generation:
                         try:
                             validator(generation[name])
-                        except ValueError:
+                        except (TypeError, ValueError, OverflowError):
+                            # ``optional_top_p()`` calls ``float()``, which raises
+                            # ``OverflowError`` for an arbitrarily large stored int
+                            # (#137 review P3).  A stored value the runtime validator
+                            # cannot use is a settings finding, not a crashed check.
                             invalid = True
             tui = data.get("tui")
             if isinstance(tui, dict):
@@ -212,12 +229,18 @@ class SettingsCheck(DoctorCheck):
                     invalid = True
                 if scope == "project" and "manualBashMode" in tui:
                     issues.append(DoctorIssue("settings.manual_bash_ignored", "info", scope, ""))
-            for name, validator, error in (("runBudget", RunLimits.from_config, ValueError),
-                                           ("presets", validate_preset_overrides, PresetError)):
+            # ``RunLimits.from_config`` and ``validate_preset_overrides`` raise on a
+            # stored value the runtime getters would reject.  The catch is the same
+            # tuple used above for ``webConnect`` and ``subagents`` (#137 review P3):
+            # a stored value that raises ``OverflowError``/``TypeError`` must still be
+            # reported as a settings finding, never as a generic ``check.failed`` with
+            # no settings issues at all.
+            for name, validator in (("runBudget", RunLimits.from_config),
+                                    ("presets", validate_preset_overrides)):
                 if name in data:
                     try:
                         validator(data[name])
-                    except error:
+                    except (TypeError, ValueError, OverflowError):
                         issue_id = "settings.run_budget_invalid" if name == "runBudget" else "settings.presets_invalid"
                         issues.append(DoctorIssue(issue_id, "warning", scope, ""))
             if invalid:

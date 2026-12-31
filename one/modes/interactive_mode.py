@@ -16,6 +16,7 @@ from one.config import get_agent_dir
 from one.core.oauth import OAuthError, oauth_login_hint
 from one.core.provider_login import entry_id as fetched_entry_id
 from one.core.provider_login import run_oauth_login, validate_and_fetch
+from one.core.settings_manager import parse_config_value_text
 from one.core.types import ModelInfo
 from one.tools.common import sanitize_display_text
 
@@ -509,6 +510,20 @@ class InteractiveMode:
             if et == "turn_end" and event.get("ok") is False:
                 err = (event.get("error") or "Unknown error").strip()
                 print(f"[Error] {err}", flush=True)
+            if et == "warning":
+                # Issue #130: one short line per warning; the human sentence is
+                # ``message``, with the machine code as the last resort.  Never a
+                # traceback and never a raw object, so only a non-empty string
+                # counts as prose.
+                raw_code = event.get("warning")
+                code = raw_code if isinstance(raw_code, str) else ""
+                text = next(
+                    (v for v in (event.get("message"), event.get("reason")) if isinstance(v, str) and v.strip()),
+                    "",
+                )
+                # One line per warning: collapse embedded newlines so a multi-line
+                # sentence cannot spill extra lines into the plain transcript.
+                print(f"[Warning] {' '.join(sanitize_display_text(text or code or 'Warning').split())}", flush=True)
             if et == "tool_call_start":
                 timeout = event.get("effectiveTimeout")
                 suffix = f" (timeout {int(timeout)}s)" if isinstance(timeout, (int, float)) and timeout > 0 else ""
@@ -1215,12 +1230,17 @@ class InteractiveMode:
                     print(json.dumps({"key": key, "value": cur}, ensure_ascii=False, indent=2))
                     continue
                 key, raw = parts
-                val: Any = raw
                 try:
-                    val = json.loads(raw)
-                except Exception:
-                    pass
-                session.settings_manager.set_config_value(key, val)
+                    # Same raw-value rule as the CLI (#137 review C2): one shared
+                    # helper instead of a local ``json.loads`` with a bare
+                    # ``except: pass``.
+                    val = parse_config_value_text(session.settings_manager, key, raw)
+                    session.settings_manager.set_config_value(key, val)
+                except ValueError as exc:
+                    # A rejected value must not end the session: report the
+                    # sanitized rule and keep reading commands.
+                    print(sanitize_display_text(str(exc)))
+                    continue
                 print(f"Updated {key}.")
                 continue
             if line.strip() == "/subagents":

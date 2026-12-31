@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal
 from enum import StrEnum
 from fractions import Fraction
+from typing import Any
 from uuid import uuid4
 
 from one.core.provider_login import _redact_credentials
@@ -39,6 +40,21 @@ _TERMINAL = frozenset({NodeState.CANCELLED, NodeState.COMPLETED, NodeState.FAILE
                        NodeState.TIMED_OUT, NodeState.INTERRUPTED})
 
 
+def _is_finite_number(value: Any) -> bool:
+    """``math.isfinite`` that never raises: an arbitrarily large int is not finite.
+
+    ``math.isfinite(10**400)`` raises ``OverflowError``, so a plain finiteness
+    check is not total on a value that came from JSON settings.  RunLimits must
+    stay ValueError-only (#137 review P3): a stored ``runBudget.maxTimeSec`` too
+    large for a float is an invalid setting, not a crash, and the Doctor must be
+    able to report it as a settings issue.
+    """
+    try:
+        return bool(math.isfinite(value))
+    except (OverflowError, TypeError):
+        return False
+
+
 @dataclass(frozen=True, slots=True)
 class RunLimits:
     """Immutable limit snapshot; configuration is validated by from_config."""
@@ -54,7 +70,7 @@ class RunLimits:
             if type(value) is not int or value < 0:
                 raise ValueError(f"{name} must be a non-negative integer")
         if (isinstance(self.max_time_sec, bool) or not isinstance(self.max_time_sec, (int, float))
-                or not math.isfinite(self.max_time_sec) or self.max_time_sec < 0):
+                or not _is_finite_number(self.max_time_sec) or self.max_time_sec < 0):
             raise ValueError("max_time_sec must be a non-negative finite number")
         if (not isinstance(self.max_cost_usd, Decimal) or not self.max_cost_usd.is_finite()
                 or self.max_cost_usd < 0):
@@ -74,6 +90,10 @@ class RunLimits:
             value = config.get(name, 0)
             if type(value) is not int or value < 0:
                 raise ValueError(f"runBudget.{name} must be a non-negative integer")
+            if name == "maxTimeSec" and not _is_finite_number(value):
+                # ``maxTimeSec`` is held as a float, so an int that cannot become
+                # one is unusable; the message names the setting the user typed.
+                raise ValueError("runBudget.maxTimeSec must be a non-negative finite number")
             values[name] = value
         cost = config.get("maxCostUsd", 0)
         if isinstance(cost, bool) or not isinstance(cost, (int, float, Decimal)):
