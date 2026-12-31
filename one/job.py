@@ -60,8 +60,12 @@ def parse_pull_request_url(value: str) -> tuple[str, str, int] | None:
     """Parse a GitHub pull-request URL; return None for non-URLs."""
     if "://" not in value:
         return None
-    parsed = urlsplit(value)
-    if parsed.scheme != "https" or parsed.hostname not in {"github.com", "www.github.com"}:
+    try:
+        parsed = urlsplit(value)
+        hostname = parsed.hostname
+    except ValueError as exc:
+        raise JobError("Invalid GitHub pull-request URL.") from exc
+    if parsed.scheme != "https" or hostname not in {"github.com", "www.github.com"}:
         raise JobError("URL input must be an HTTPS GitHub pull-request URL.")
     if parsed.username or parsed.password or parsed.query or parsed.fragment:
         raise JobError("GitHub pull-request URL must not contain credentials, query parameters, or a fragment.")
@@ -106,7 +110,8 @@ def fetch_pull_request(owner: str, repository: str, number: int) -> PullRequest:
     except (OSError, json.JSONDecodeError) as exc:
         raise JobError(f"Cannot read GitHub pull request metadata: {exc}") from exc
 
-    base_ref = payload.get("base", {}).get("ref") if isinstance(payload, dict) else None
+    base = payload.get("base") if isinstance(payload, dict) else None
+    base_ref = base.get("ref") if isinstance(base, dict) else None
     if not isinstance(base_ref, str) or not base_ref or any(ord(char) < 32 for char in base_ref):
         raise JobError("GitHub returned an invalid pull-request base branch.")
     title = payload.get("title", "") if isinstance(payload, dict) else ""

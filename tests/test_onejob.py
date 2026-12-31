@@ -38,6 +38,7 @@ def test_parse_pull_request_url() -> None:
         "https://github.com/noxgle/one/pull/42?diff=split",
         "https://example.com/noxgle/one/pull/42",
         "https://github.com/../one/pull/42",
+        "https://[bad-url/noxgle/one/pull/42",
     ],
 )
 def test_parse_rejects_noncanonical_pull_request_urls(url: str) -> None:
